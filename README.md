@@ -1,4 +1,4 @@
-# DuneNetworkingApplication
+# DuneNetworkingApplicationInfrastructure
 
 Application-layer building blocks for the DuneNetworking library.
 
@@ -11,23 +11,15 @@ Provides abstractions for managing peers, sessions, and request/response correla
 | DuneApplication | Shared abstractions — peer management, sessions, request/response | netstandard2.1 |
 | DuneClient | Client connection manager with automatic reconnect | netstandard2.1 |
 | DuneServer | Server facade with peer and session management | netstandard2.1 |
-| DuneDemoServer | Demo server with 5-thread architecture | net8.0 |
 
 ## Dependencies
 
-All library projects reference `DunePresentation` from the sibling [DuneNetworking](../DuneNetworking) repository. Ensure that repository is present at `../DuneNetworking`.
+All projects reference `DunePresentation` from the sibling [DuneNetworking](../DuneNetworking) repository.
 
 ## Building
 
 ```bash
-dotnet build DuneNetworkingApplication.sln
-```
-
-## Running the Demo
-
-```bash
-dotnet run --project DuneDemoServer
-dotnet run --project DuneDemoServer -- 127.0.0.1 5000
+dotnet build DuneNetworkingApplicationInfrastructure.sln
 ```
 
 ## Architecture
@@ -60,14 +52,4 @@ DuneServer (server implementation)
 ├── DunePeerManager — peer lifecycle management
 ├── DuneSessionManager — session CRUD, peer-to-session mapping
 └── DuneSession — groups peers, tracks state
-
-DuneDemoServer (demo)
-├── 5-thread model:
-│   ├── Connection — accept loop
-│   ├── Receive — arm ReceiveAsync on each peer
-│   ├── Serialization — decrypt/deserialize incoming, serialize/encrypt outgoing
-│   ├── Processing — handle packets, produce responses
-│   └── Send — dequeue and send
-├── Ping/pong packet types
-└── BlockingCollection<T> queues between threads
 ```
