@@ -10,8 +10,6 @@ Project("{FAE04EC0-301F-11D3-BF4B-00C04F79EFBC}") = "DuneServer", "DuneServer\Du
 EndProject
 Project("{FAE04EC0-301F-11D3-BF4B-00C04F79EFBC}") = "DuneDemoServer", "DuneDemoServer\DuneDemoServer.csproj", "{51E9D321-4567-7D5E-CF6A-4D5E6F7A8B9C}"
 EndProject
-Project("{FAE04EC0-301F-11D3-BF4B-00C04F79EFBC}") = "DuneDemoHost", "DuneDemoHost\DuneDemoHost.csproj", "{61E9D321-5678-8E6F-DA7B-5E6F7A8B9C0D}"
-EndProject
 Global
 	GlobalSection(SolutionConfigurationPlatforms) = preSolution
 		Debug|Any CPU = Debug|Any CPU
@@ -34,9 +32,5 @@ Global
 		{51E9D321-4567-7D5E-CF6A-4D5E6F7A8B9C}.Debug|Any CPU.Build.0 = Debug|Any CPU
 		{51E9D321-4567-7D5E-CF6A-4D5E6F7A8B9C}.Release|Any CPU.ActiveCfg = Release|Any CPU
 		{51E9D321-4567-7D5E-CF6A-4D5E6F7A8B9C}.Release|Any CPU.Build.0 = Release|Any CPU
-		{61E9D321-5678-8E6F-DA7B-5E6F7A8B9C0D}.Debug|Any CPU.ActiveCfg = Debug|Any CPU
-		{61E9D321-5678-8E6F-DA7B-5E6F7A8B9C0D}.Debug|Any CPU.Build.0 = Debug|Any CPU
-		{61E9D321-5678-8E6F-DA7B-5E6F7A8B9C0D}.Release|Any CPU.ActiveCfg = Release|Any CPU
-		{61E9D321-5678-8E6F-DA7B-5E6F7A8B9C0D}.Release|Any CPU.Build.0 = Release|Any CPU
 	EndGlobalSection
 EndGlobal

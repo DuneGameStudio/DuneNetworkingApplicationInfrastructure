@@ -28,10 +28,10 @@ The server never auto-disconnects clients. Disconnect decisions are made by the 
 
 The server maintains a collection of all connected peers and provides:
 
-- **Broadcast** — send a packet to all connected peers
-- **Targeted send** — send a packet to a specific peer by ID
-- **Lookup** — find peers by predicate
-- **Disconnect** — disconnect a specific peer by ID with a reason
+* **Broadcast** — send a packet to all connected peers
+* **Targeted send** — send a packet to a specific peer by ID
+* **Lookup** — find peers by predicate
+* **Disconnect** — disconnect a specific peer by ID with a reason
 
 When a peer disconnects (by any means), it is automatically removed from the collection and a `PeerDisconnected` event fires.
 
@@ -41,10 +41,10 @@ Send and receive failures on individual peers fire `PeerSendFailed` and `PeerRec
 
 Sessions are groupings of peers with a shared context. The server provides:
 
-- **Create / destroy** sessions by name
-- **Assign peers** to sessions
-- **Move peers** between sessions
-- **Query** which session a peer belongs to, or get all sessions
+* **Create / destroy** sessions by name
+* **Assign peers** to sessions
+* **Move peers** between sessions
+* **Query** which session a peer belongs to, or get all sessions
 
 A peer can be in at most one session at a time. `AddPeerToSession` enforces this — if a peer is already in a different session, it is implicitly moved (removed from the old session, added to the new one). Destroying a session removes all its peers.
 
@@ -60,7 +60,8 @@ All public methods are synchronized. Events fire on the calling thread (the thre
 
 ## What Is Not Included
 
-- **Packet dispatch loop:** the consumer calls `Receive()` on each managed peer repeatedly
-- **Authentication:** handled by the application after connection
-- **Connection backpressure:** no built-in limits on concurrent connections or message rate
-- **Session-specific logic:** match rules, map transitions, chat moderation are consumer responsibilities
+* **Packet dispatch loop:** the consumer calls `Receive()` on each managed peer repeatedly
+* **Authentication:** handled by the application after connection
+* **Connection backpressure:** no built-in limits on concurrent connections or message rate
+* **Session-specific logic:** match rules, map transitions, chat moderation are consumer responsibilities
+

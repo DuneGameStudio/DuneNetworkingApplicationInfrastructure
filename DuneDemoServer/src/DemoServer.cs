@@ -110,7 +110,7 @@ namespace DuneDemoServer
             _serializeQueue.CompleteAdding();
             _sendQueue.CompleteAdding();
 
-            var allTasks = new List<Task?> { _connectionTask, _receiveTask, _serializationTask, _processingTask, _sendTask };
+            var allTasks = new List<Task> { _connectionTask!, _receiveTask!, _serializationTask!, _processingTask!, _sendTask! };
             var activeTasks = allTasks.Where(t => t != null).ToArray();
             if (activeTasks.Length > 0)
                 Task.WaitAll(activeTasks, TimeSpan.FromSeconds(10));

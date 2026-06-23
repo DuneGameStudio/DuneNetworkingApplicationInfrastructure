@@ -1,5 +1,0 @@
-<Solution>
-  <Project Path="DuneClient/DuneClient.csproj" />
-  <Project Path="DuneServer/DuneServer.csproj" />
-  <Project Path="DuneApplication/DuneApplication.csproj" />
-</Solution>
