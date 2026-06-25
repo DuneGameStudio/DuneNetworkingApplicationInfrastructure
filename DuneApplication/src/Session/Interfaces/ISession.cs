@@ -4,15 +4,39 @@ using DuneApplication.Peer.Interfaces;
 
 namespace DuneApplication.Session.Interfaces
 {
+    /// <summary>
+    /// A logical grouping of connected peers for coordinated interaction.
+    /// </summary>
+    /// <remarks>
+    /// <para>
+    /// Represents an isolated context (room, lobby, game instance) where peers
+    /// can interact. Manages peer membership and lifecycle state transitions.
+    /// </para>
+    /// </remarks>
     public interface ISession : IDisposable
     {
+        /// <summary>Gets a unique identifier for this session.</summary>
         Guid SessionId { get; }
+
+        /// <summary>Gets the display name of the session.</summary>
         string Name { get; }
+
+        /// <summary>Gets the current lifecycle state of the session.</summary>
         SessionState State { get; }
+
+        /// <summary>Gets the peers currently in this session.</summary>
         IReadOnlyCollection<IManagedPeer> Peers { get; }
+
+        /// <summary>Gets a dictionary for attaching arbitrary per-session state.</summary>
         IDictionary<string, object?> Metadata { get; }
+
+        /// <summary>Raised when the session state changes.</summary>
         event Action<SessionState>? StateChanged;
+
+        /// <summary>Raised when a peer joins the session.</summary>
         event Action<IManagedPeer>? PeerJoined;
+
+        /// <summary>Raised when a peer leaves the session.</summary>
         event Action<IManagedPeer>? PeerLeft;
     }
 }

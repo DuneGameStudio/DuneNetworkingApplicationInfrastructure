@@ -11,6 +11,18 @@ using DunePresentation.Peer.Interfaces;
 
 namespace DuneServer
 {
+    /// <summary>
+    /// Server facade combining peer management, session management, and connection handling.
+    /// </summary>
+    /// <remarks>
+    /// <para>
+    /// Composes <see cref="PeerServer"/>, <see cref="DunePeerManager"/>, and
+    /// <see cref="DuneSessionManager"/> into a single cohesive server API.
+    /// </para>
+    /// <para>
+    /// Automatically creates a default session for all new connections.
+    /// </para>
+    /// </remarks>
     public sealed class DuneServer : IPeerServer, IPeerManager, ISessionManager, IDisposable
     {
         private readonly PeerServer _peerServer;
@@ -20,6 +32,7 @@ namespace DuneServer
         private int _disposed;
 
         // IPeerServer passthrough
+        /// <inheritdoc />
         public bool IsListening => _peerServer.IsListening;
         public event Action<IPeer>? OnPeerConnected
         {
@@ -65,6 +78,7 @@ namespace DuneServer
             remove => _sessionManager.PeerMoved -= value;
         }
 
+        /// <summary>Creates a new server instance with a default session.</summary>
         public DuneServer()
         {
             _peerServer = new PeerServer(new PacketRegistry());
@@ -135,6 +149,9 @@ namespace DuneServer
         public ISession? GetSession(Guid sessionId)
             => _sessionManager.GetSession(sessionId);
 
+        /// <summary>
+        /// Releases all resources: stops listening, disconnects peers, destroys sessions. Idempotent.
+        /// </summary>
         public void Dispose()
         {
             if (Interlocked.Exchange(ref _disposed, 1) != 0) return;

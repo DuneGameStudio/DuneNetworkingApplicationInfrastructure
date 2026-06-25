@@ -5,6 +5,20 @@ using DuneApplication.Session.Interfaces;
 
 namespace DuneServer
 {
+    /// <summary>
+    /// Session manager that orchestrates session CRUD and peer-to-session mappings.
+    /// </summary>
+    /// <remarks>
+    /// <para>
+    /// Maintains two dictionaries: sessions keyed by <c>Guid</c> and a peer-to-session mapping.
+    /// All mutations are protected by a single lock.
+    /// </para>
+    /// <para>
+    /// <see cref="AddPeerToSession"/> and <see cref="MovePeer"/> handle the common case of
+    /// moving a peer that already belongs to a session — they remove the peer from the old session
+    /// and fire <see cref="PeerMoved"/> with both old and new session references.
+    /// </para>
+    /// </remarks>
     public sealed class DuneSessionManager : ISessionManager, IDisposable
     {
         private readonly Dictionary<Guid, DuneSession> _sessions = new Dictionary<Guid, DuneSession>();
@@ -12,6 +26,7 @@ namespace DuneServer
         private readonly object _lock = new object();
         private readonly DunePeerManager _peerManager;
 
+        /// <inheritdoc />
         public IReadOnlyCollection<ISession> Sessions
         {
             get
@@ -22,17 +37,29 @@ namespace DuneServer
                 }
             }
         }
+
+        /// <inheritdoc />
         public int SessionCount => _sessions.Count;
 
+        /// <inheritdoc />
         public event Action<ISession>? SessionCreated;
+
+        /// <inheritdoc />
         public event Action<ISession>? SessionDestroyed;
+
+        /// <inheritdoc />
         public event Action<IManagedPeer, ISession, ISession>? PeerMoved;
 
+        /// <summary>
+        /// Creates a new session manager backed by the specified peer manager.
+        /// </summary>
+        /// <param name="peerManager">The peer manager used to resolve peer references during add/move operations.</param>
         public DuneSessionManager(DunePeerManager peerManager)
         {
             _peerManager = peerManager;
         }
 
+        /// <inheritdoc />
         public ISession Create(string name, IDictionary<string, object?>? metadata = null)
         {
             var session = new DuneSession(name, metadata);
@@ -45,6 +72,7 @@ namespace DuneServer
             return session;
         }
 
+        /// <inheritdoc />
         public void Destroy(Guid sessionId)
         {
             DuneSession? session;
@@ -56,6 +84,7 @@ namespace DuneServer
             session!.Dispose();
         }
 
+        /// <inheritdoc />
         public void AddPeerToSession(Guid peerId, Guid sessionId)
         {
             IManagedPeer? peer;
@@ -98,6 +127,7 @@ namespace DuneServer
             }
         }
 
+        /// <inheritdoc />
         public void RemovePeerFromSession(Guid peerId)
         {
             Guid sessionId = Guid.Empty;
@@ -116,6 +146,7 @@ namespace DuneServer
             }
         }
 
+        /// <inheritdoc />
         public void MovePeer(Guid peerId, Guid newSessionId)
         {
             IManagedPeer? peer;
@@ -157,6 +188,7 @@ namespace DuneServer
             }
         }
 
+        /// <inheritdoc />
         public ISession? GetSessionForPeer(Guid peerId)
         {
             Guid sessionId = Guid.Empty;
@@ -169,6 +201,7 @@ namespace DuneServer
             }
         }
 
+        /// <inheritdoc />
         public ISession? GetSession(Guid sessionId)
         {
             DuneSession? session;
@@ -179,6 +212,11 @@ namespace DuneServer
             return session;
         }
 
+        /// <summary>
+        /// Handler invoked when a session is destroyed: removes the session from the collection,
+        /// clears all peer-to-session mappings pointing to it, and fires <see cref="SessionDestroyed"/>.
+        /// </summary>
+        /// <param name="session">The session that was destroyed.</param>
         private void OnSessionDestroyed(DuneSession session)
         {
             Guid sessionId = session.SessionId;
@@ -201,6 +239,9 @@ namespace DuneServer
             }
         }
 
+        /// <summary>
+        /// Disposes all sessions and clears all mappings. Idempotent.
+        /// </summary>
         public void Dispose()
         {
             lock (_lock)

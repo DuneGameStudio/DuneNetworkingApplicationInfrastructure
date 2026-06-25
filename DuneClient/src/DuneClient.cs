@@ -9,6 +9,15 @@ using DunePresentation.Peer.Interfaces;
 
 namespace DuneClient
 {
+    /// <summary>
+    /// Client connection manager with state tracking and automatic reconnection.
+    /// </summary>
+    /// <remarks>
+    /// <para>
+    /// Manages a single client connection with exponential backoff reconnection.
+    /// Fires events on state changes, connection success/failure, and disconnection.
+    /// </para>
+    /// </remarks>
     public class DuneClient : IConnectionManager, IDisposable
     {
         private readonly PeerClient _peerClient;
@@ -20,6 +29,7 @@ namespace DuneClient
         private string? _lastAddress;
         private int _lastPort;
 
+        /// <inheritdoc />
         public ConnectionState State
         {
             get => _state;
@@ -33,6 +43,7 @@ namespace DuneClient
             }
         }
 
+        /// <inheritdoc />
         public IManagedPeer? CurrentPeer
         {
             get
@@ -42,12 +53,25 @@ namespace DuneClient
             }
         }
 
+        /// <inheritdoc />
         public ReconnectPolicy ReconnectPolicy { get; set; }
 
+        /// <inheritdoc />
         public event Action<ConnectionState>? StateChanged;
+        /// <inheritdoc />
         public event Action<IManagedPeer>? PeerConnected;
+        /// <inheritdoc />
         public event Action<SocketError>? PeerDisconnected;
 
+        /// <summary>
+        /// Creates a new client connection manager.
+        /// </summary>
+        /// <remarks>
+        /// <para>
+        /// Initializes with a default empty reconnect policy (disabled).
+        /// Wire up events before calling <see cref="Connect"/>.
+        /// </para>
+        /// </remarks>
         public DuneClient()
         {
             _peerClient = new PeerClient(new PacketRegistry());
@@ -138,6 +162,7 @@ namespace DuneClient
             return TimeSpan.FromMilliseconds(delay);
         }
 
+        /// <inheritdoc />
         public void Connect(string address, int port)
         {
             lock (_lock)
@@ -152,6 +177,7 @@ namespace DuneClient
             _peerClient.ConnectAsync(address, port);
         }
 
+        /// <inheritdoc />
         public void Disconnect()
         {
             DuneManagedPeer? peer;
@@ -168,6 +194,9 @@ namespace DuneClient
             State = ConnectionState.Disconnected;
         }
 
+        /// <summary>
+        /// Releases all resources and unsubscribes from events. Idempotent.
+        /// </summary>
         public void Dispose()
         {
             if (Interlocked.Exchange(ref _disposed, 1) != 0) return;
