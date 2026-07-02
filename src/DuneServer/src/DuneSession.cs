@@ -33,19 +33,36 @@ namespace DuneServer
         /// <inheritdoc />
         public SessionState State
         {
-            get => _state;
+            get
+            {
+                lock (_lock) return _state;
+            }
             private set
             {
-                if (_state != value)
+                Action<SessionState>? handler = null;
+                SessionState newState = default;
+                lock (_lock)
                 {
-                    _state = value;
-                    StateChanged?.Invoke(_state);
+                    if (_state != value)
+                    {
+                        _state = value;
+                        newState = value;
+                        handler = StateChanged;
+                    }
                 }
+                handler?.Invoke(newState);
             }
         }
 
         /// <inheritdoc />
-        public IReadOnlyCollection<IManagedPeer> Peers => _peers;
+        public IReadOnlyCollection<IManagedPeer> Peers
+        {
+            get
+            {
+                lock (_lock)
+                    return new List<IManagedPeer>(_peers);
+            }
+        }
 
         /// <inheritdoc />
         public IDictionary<string, object?> Metadata { get; }
@@ -95,7 +112,7 @@ namespace DuneServer
         }
 
         /// <summary>Fired when the session is destroyed.</summary>
-        public event Action<DuneSession>? SessionDestroyed;
+        public event Action<ISession>? SessionDestroyed;
 
         /// <summary>
         /// Adds a peer to the session. Only adds if the peer is not already a member.

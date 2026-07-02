@@ -78,7 +78,7 @@ namespace DuneApplication.RequestResponse
                 correlationId = default;
                 return false;
             }
-            correlationId = new Guid(buffer);
+            correlationId = new Guid(buffer[..16]);
             return true;
         }
     }

@@ -1,6 +1,7 @@
 using System;
 using System.Net.Sockets;
 using System.Threading;
+using System.Threading.Tasks;
 using DuneApplication.Peer;
 using DuneApplication.Peer.Interfaces;
 using DunePresentation.Packet;
@@ -32,14 +33,24 @@ namespace DuneClient
         /// <inheritdoc />
         public ConnectionState State
         {
-            get => _state;
+            get
+            {
+                lock (_lock) return _state;
+            }
             private set
             {
-                if (_state != value)
+                Action<ConnectionState>? handler = null;
+                ConnectionState newState = default;
+                lock (_lock)
                 {
-                    _state = value;
-                    StateChanged?.Invoke(_state);
+                    if (_state != value)
+                    {
+                        _state = value;
+                        newState = value;
+                        handler = StateChanged;
+                    }
                 }
+                handler?.Invoke(newState);
             }
         }
 
@@ -64,7 +75,7 @@ namespace DuneClient
         public event Action<SocketError>? PeerDisconnected;
 
         /// <summary>
-        /// Creates a new client connection manager.
+        /// Creates a new client connection manager with a default packet registry.
         /// </summary>
         /// <remarks>
         /// <para>
@@ -73,8 +84,18 @@ namespace DuneClient
         /// </para>
         /// </remarks>
         public DuneClient()
+            : this(new PacketRegistry())
         {
-            _peerClient = new PeerClient(new PacketRegistry());
+        }
+
+        /// <summary>
+        /// Creates a new client connection manager with a custom packet registry.
+        /// </summary>
+        /// <param name="packetRegistry">The registry used for incoming packet handler lookup.</param>
+        /// <exception cref="ArgumentNullException">Thrown when <paramref name="packetRegistry"/> is null.</exception>
+        public DuneClient(PacketRegistry packetRegistry)
+        {
+            _peerClient = new PeerClient(packetRegistry ?? throw new ArgumentNullException(nameof(packetRegistry)));
             ReconnectPolicy = new ReconnectPolicy();
             _state = ConnectionState.Disconnected;
 
@@ -93,7 +114,7 @@ namespace DuneClient
                 _currentPeer = managed;
                 _reconnectAttempts = 0;
 
-                // Wire disconnect from Connection
+                // Wire disconnect from Connection BEFORE any state transition
                 peer.Connection.OnDisconnected += () =>
                 {
                     lock (_lock)
@@ -114,11 +135,16 @@ namespace DuneClient
 
         private void OnConnectFailed(SocketError error)
         {
+            if (Volatile.Read(ref _disposed) == 1)
+                return;
+
             string? address;
             int port;
+            int attempts;
             lock (_lock)
             {
                 _reconnectAttempts++;
+                attempts = _reconnectAttempts;
                 address = _lastAddress;
                 port = _lastPort;
             }
@@ -133,19 +159,21 @@ namespace DuneClient
             State = ConnectionState.Reconnecting;
             PeerDisconnected?.Invoke(error);
 
-            if (ReconnectPolicy.Enabled && _reconnectAttempts < ReconnectPolicy.MaxAttempts)
+            if (ReconnectPolicy.Enabled && attempts < ReconnectPolicy.MaxAttempts)
             {
-                var delay = CalculateReconnectDelay();
+                var delay = CalculateReconnectDelay(attempts);
                 System.Threading.Tasks.Task.Delay(delay).ContinueWith(_ =>
                 {
                     lock (_lock)
                     {
-                        if (_disposed == 0 && State != ConnectionState.Disconnected)
+                        if (_disposed != 0)
+                            return;
+                        if (_state != ConnectionState.Disconnected)
                             Connect(_lastAddress!, _lastPort);
                     }
-                }, System.Threading.CancellationToken.None,
-                   System.Threading.Tasks.TaskContinuationOptions.ExecuteSynchronously,
-                   System.Threading.Tasks.TaskScheduler.Default);
+                }, CancellationToken.None,
+                   TaskContinuationOptions.ExecuteSynchronously,
+                   TaskScheduler.Default);
             }
             else
             {
@@ -153,10 +181,10 @@ namespace DuneClient
             }
         }
 
-        private TimeSpan CalculateReconnectDelay()
+        private TimeSpan CalculateReconnectDelay(int attempts)
         {
             var delay = ReconnectPolicy.InitialDelay.TotalMilliseconds;
-            for (var i = 1; i < _reconnectAttempts; i++)
+            for (var i = 1; i < attempts; i++)
                 delay *= ReconnectPolicy.BackoffMultiplier;
             delay = Math.Min(delay, ReconnectPolicy.MaxDelay.TotalMilliseconds);
             return TimeSpan.FromMilliseconds(delay);
@@ -171,8 +199,8 @@ namespace DuneClient
 
                 _lastAddress = address;
                 _lastPort = port;
+                _reconnectAttempts = 0;
             }
-            _reconnectAttempts = 0;
             State = ConnectionState.Connecting;
             _peerClient.ConnectAsync(address, port);
         }

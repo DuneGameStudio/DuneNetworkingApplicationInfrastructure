@@ -1,5 +1,6 @@
 using System;
 using System.Collections.Generic;
+using System.Linq;
 using DuneApplication.Peer;
 using DuneApplication.Peer.Interfaces;
 
@@ -10,7 +11,7 @@ namespace DuneServer
     /// </summary>
     /// <remarks>
     /// <para>
-    /// Maintains a thread-safe list of <see cref="IManagedPeer"/> instances.
+    /// Maintains a thread-safe set of <see cref="IManagedPeer"/> instances.
     /// Fires <see cref="PeerConnected"/> and <see cref="PeerDisconnected"/> events
     /// when peers are added or removed.
     /// </para>
@@ -21,7 +22,7 @@ namespace DuneServer
     /// </remarks>
     public sealed class DunePeerManager : IPeerManager
     {
-        private readonly List<IManagedPeer> _peers = new List<IManagedPeer>();
+        private readonly HashSet<IManagedPeer> _peers = new HashSet<IManagedPeer>();
         private readonly object _lock = new object();
 
         /// <inheritdoc />
@@ -35,7 +36,13 @@ namespace DuneServer
         }
 
         /// <inheritdoc />
-        public int PeerCount => _peers.Count;
+        public int PeerCount
+        {
+            get
+            {
+                lock (_lock) return _peers.Count;
+            }
+        }
 
         /// <inheritdoc />
         public event Action<IManagedPeer>? PeerConnected;
@@ -49,7 +56,7 @@ namespace DuneServer
             IManagedPeer? peerToRemove = null;
             lock (_lock)
             {
-                peerToRemove = _peers.Find(p => p.PeerId == peerId);
+                peerToRemove = _peers.FirstOrDefault(p => p.PeerId == peerId);
                 if (peerToRemove != null)
                     peerToRemove.DisconnectAsync(reason);
             }
@@ -62,25 +69,27 @@ namespace DuneServer
         public IManagedPeer? FindByPredicate(Predicate<IManagedPeer> predicate)
         {
             lock (_lock)
-                return _peers.Find(predicate);
+                return _peers.FirstOrDefault(p => predicate(p));
         }
 
         /// <inheritdoc />
         public IReadOnlyCollection<IManagedPeer> FindByPredicateAll(Predicate<IManagedPeer> predicate)
         {
             lock (_lock)
-                return new List<IManagedPeer>(_peers.FindAll(predicate));
+                return _peers.Where(p => predicate(p)).ToList();
         }
 
         /// <summary>Adds a peer to the managed collection and fires <see cref="PeerConnected"/>.</summary>
         /// <param name="peer">The peer to add.</param>
         public void AddPeer(IManagedPeer peer)
         {
+            bool isNew = false;
             lock (_lock)
             {
-                _peers.Add(peer);
+                isNew = _peers.Add(peer);
             }
-            PeerConnected?.Invoke(peer);
+            if (isNew)
+                PeerConnected?.Invoke(peer);
         }
 
         /// <summary>Removes a peer from the managed collection and fires <see cref="PeerDisconnected"/>.</summary>

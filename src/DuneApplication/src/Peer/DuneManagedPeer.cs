@@ -31,7 +31,7 @@ namespace DuneApplication.Peer
         public TimeSpan Uptime => IsConnected ? DateTime.UtcNow - ConnectedAt : TimeSpan.Zero;
 
         /// <inheritdoc />
-        public IDictionary<string, object?> Metadata { get; } = new Dictionary<string, object?>();
+        public IDictionary<string, object?> Metadata { get; } = new System.Collections.Concurrent.ConcurrentDictionary<string, object?>();
 
         /// <summary>
         /// Creates a new managed peer wrapping the given peer.
@@ -47,7 +47,11 @@ namespace DuneApplication.Peer
 
         /// <inheritdoc />
         public void DisconnectAsync(DisconnectReason reason)
-            => _peer.DisconnectAsync();
+        {
+            // Store reason in metadata for upper layers that might need it
+            Metadata["DisconnectReason"] = reason;
+            _peer.DisconnectAsync();
+        }
 
         /// <summary>Releases the underlying peer. Idempotent.</summary>
         public void Dispose()

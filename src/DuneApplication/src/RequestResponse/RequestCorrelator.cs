@@ -2,6 +2,7 @@ using System;
 using System.Collections.Concurrent;
 using System.Collections.Generic;
 using System.Linq;
+using System.Threading;
 using DuneApplication.RequestResponse.Interfaces;
 using DunePresentation.Packet.Interfaces;
 using DunePresentation.Peer.Interfaces;
@@ -33,7 +34,7 @@ namespace DuneApplication.RequestResponse
         private readonly ICorrelationStrategy _strategy;
         private readonly ConcurrentDictionary<Guid, PendingEntry> _pending;
         private readonly Dictionary<Type, Type> _typePairs;
-        private bool _disposed;
+        private int _disposed;
 
         /// <summary>Non-generic callback wrapper — stores typed callback for later invocation.</summary>
         private abstract class CallbackTarget
@@ -146,7 +147,7 @@ namespace DuneApplication.RequestResponse
             where TRequest : class, ICorrelatedPacket, IPacket
             where TResponse : class, ICorrelatedPacket
         {
-            if (_disposed) throw new ObjectDisposedException(nameof(RequestCorrelator));
+            if (Volatile.Read(ref _disposed) == 1) throw new ObjectDisposedException(nameof(RequestCorrelator));
             _typePairs[typeof(TRequest)] = typeof(TResponse);
         }
 
@@ -155,7 +156,7 @@ namespace DuneApplication.RequestResponse
             where TRequest : class, ICorrelatedPacket, IPacket
             where TResponse : class, ICorrelatedPacket
         {
-            if (_disposed) throw new ObjectDisposedException(nameof(RequestCorrelator));
+            if (Volatile.Read(ref _disposed) == 1) throw new ObjectDisposedException(nameof(RequestCorrelator));
             if (request == null) throw new ArgumentNullException(nameof(request));
             if (onResponse == null) throw new ArgumentNullException(nameof(onResponse));
             if (timeout.TotalMilliseconds <= 0) throw new ArgumentOutOfRangeException(nameof(timeout), "Timeout must be positive.");
@@ -173,7 +174,23 @@ namespace DuneApplication.RequestResponse
 
             _pending[correlationId] = entry;
 
+            // Check connection state before attempting to serialize/send
+            if (!_peer.IsConnected)
+            {
+                _pending.TryRemove(correlationId, out _);
+                callback.InvokeFailure(correlationId, TimeSpan.Zero, CorrelationFailureReason.ConnectionLost);
+                return new CorrelationRequest(correlationId, request, null, false, now, TimeSpan.Zero);
+            }
+
             var segment = _peer.SerializeAndEncrypt(request);
+            if (segment.SegmentIndex == 0)
+            {
+                // Serialization failed — peer already fired OnSerializeFailed.
+                // Cancel this request so the caller isn't left hanging.
+                _pending.TryRemove(correlationId, out _);
+                callback.InvokeFailure(correlationId, TimeSpan.Zero, CorrelationFailureReason.SerializationError);
+                return new CorrelationRequest(correlationId, request, null, false, now, TimeSpan.Zero);
+            }
             _peer.Send(segment, ((IPacket)request).PacketSize);
 
             return new CorrelationRequest(correlationId, request, null, false, now, TimeSpan.Zero);
@@ -182,7 +199,7 @@ namespace DuneApplication.RequestResponse
         /// <inheritdoc />
         public bool CancelRequest(Guid correlationId)
         {
-            if (_disposed) throw new ObjectDisposedException(nameof(RequestCorrelator));
+            if (Volatile.Read(ref _disposed) == 1) throw new ObjectDisposedException(nameof(RequestCorrelator));
             if (!_pending.TryRemove(correlationId, out var entry))
                 return false;
 
@@ -193,11 +210,21 @@ namespace DuneApplication.RequestResponse
         /// <inheritdoc />
         public void ClearPendingRequests()
         {
-            if (_disposed) throw new ObjectDisposedException(nameof(RequestCorrelator));
+            CancelAllPending(CorrelationFailureReason.Cancelled);
+        }
+
+        /// <summary>
+        /// Cancels all pending requests with the specified failure reason.
+        /// </summary>
+        /// <param name="reason">The failure reason to use for all pending requests.</param>
+        /// <param name="checkDisposed">Whether to check the disposed flag. Set to false when called from Dispose.</param>
+        private void CancelAllPending(CorrelationFailureReason reason, bool checkDisposed = true)
+        {
+            if (checkDisposed && Volatile.Read(ref _disposed) == 1) throw new ObjectDisposedException(nameof(RequestCorrelator));
             var now = DateTime.UtcNow;
 
             foreach (var entry in _pending.Values)
-                entry.Callback.InvokeFailure(entry.Request.CorrelationId, now - entry.SentAt, CorrelationFailureReason.Cancelled);
+                entry.Callback.InvokeFailure(entry.Request.CorrelationId, now - entry.SentAt, reason);
 
             _pending.Clear();
         }
@@ -205,7 +232,7 @@ namespace DuneApplication.RequestResponse
         /// <inheritdoc />
         public void OnResponse(ICorrelatedPacket response)
         {
-            if (_disposed) throw new ObjectDisposedException(nameof(RequestCorrelator));
+            if (Volatile.Read(ref _disposed) == 1) throw new ObjectDisposedException(nameof(RequestCorrelator));
             if (response == null) throw new ArgumentNullException(nameof(response));
 
             if (!_pending.TryRemove(response.CorrelationId, out var entry))
@@ -227,7 +254,7 @@ namespace DuneApplication.RequestResponse
         /// <inheritdoc />
         public void OnConnectionLost()
         {
-            if (_disposed) throw new ObjectDisposedException(nameof(RequestCorrelator));
+            if (Volatile.Read(ref _disposed) == 1) throw new ObjectDisposedException(nameof(RequestCorrelator));
             var now = DateTime.UtcNow;
 
             foreach (var entry in _pending.Values)
@@ -239,7 +266,7 @@ namespace DuneApplication.RequestResponse
         /// <inheritdoc />
         public void ProcessTimeouts(DateTimeOffset now)
         {
-            if (_disposed) throw new ObjectDisposedException(nameof(RequestCorrelator));
+            if (Volatile.Read(ref _disposed) == 1) throw new ObjectDisposedException(nameof(RequestCorrelator));
 
             var expired = new List<Guid>();
             foreach (var kvp in _pending)
@@ -263,9 +290,11 @@ namespace DuneApplication.RequestResponse
         /// </summary>
         public void Dispose()
         {
-            if (_disposed) return;
-            ClearPendingRequests();
-            _disposed = true;
+            // Exchange first to prevent double-dispose, but ClearPendingRequests
+            // must be allowed to run even after the flag is set
+            if (Interlocked.Exchange(ref _disposed, 1) == 1) return;
+            // Use the shared logic with checkDisposed = false to bypass the disposed check
+            CancelAllPending(CorrelationFailureReason.Cancelled, checkDisposed: false);
         }
     }
 }

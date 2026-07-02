@@ -39,7 +39,13 @@ namespace DuneServer
         }
 
         /// <inheritdoc />
-        public int SessionCount => _sessions.Count;
+        public int SessionCount
+        {
+            get
+            {
+                lock (_lock) return _sessions.Count;
+            }
+        }
 
         /// <inheritdoc />
         public event Action<ISession>? SessionCreated;
@@ -87,7 +93,11 @@ namespace DuneServer
         /// <inheritdoc />
         public void AddPeerToSession(Guid peerId, Guid sessionId)
         {
-            IManagedPeer? peer;
+            // Resolve peer outside lock to avoid nested lock acquisition (SM → PM ordering risk)
+            var peer = _peerManager.FindByPredicate(p => p.PeerId == peerId);
+            if (peer == null)
+                return;
+
             DuneSession? oldSession;
             DuneSession? newSession;
             Guid? oldSessionId = null;
@@ -96,9 +106,6 @@ namespace DuneServer
             lock (_lock)
             {
                 if (!_sessions.TryGetValue(sessionId, out newSession))
-                    return;
-                peer = _peerManager.FindByPredicate(p => p.PeerId == peerId);
-                if (peer == null)
                     return;
 
                 if (_peerToSession.TryGetValue(peerId, out var currentSessionId))
@@ -130,14 +137,15 @@ namespace DuneServer
         /// <inheritdoc />
         public void RemovePeerFromSession(Guid peerId)
         {
+            // Resolve peer outside lock to avoid nested lock acquisition
+            var peer = _peerManager.FindByPredicate(p => p.PeerId == peerId);
+
             Guid sessionId = Guid.Empty;
-            IManagedPeer? peer;
             lock (_lock)
             {
                 if (!_peerToSession.TryGetValue(peerId, out sessionId))
                     return;
                 _peerToSession.Remove(peerId);
-                peer = _peerManager.FindByPredicate(p => p.PeerId == peerId);
                 if (peer != null)
                 {
                     _sessions.TryGetValue(sessionId, out var session);
@@ -149,7 +157,11 @@ namespace DuneServer
         /// <inheritdoc />
         public void MovePeer(Guid peerId, Guid newSessionId)
         {
-            IManagedPeer? peer;
+            // Resolve peer outside lock to avoid nested lock acquisition
+            var peer = _peerManager.FindByPredicate(p => p.PeerId == peerId);
+            if (peer == null)
+                return;
+
             DuneSession? oldSession;
             DuneSession? newSession;
             Guid oldSessionId = Guid.Empty;
@@ -158,9 +170,6 @@ namespace DuneServer
             lock (_lock)
             {
                 if (!_sessions.TryGetValue(newSessionId, out newSession))
-                    return;
-                peer = _peerManager.FindByPredicate(p => p.PeerId == peerId);
-                if (peer == null)
                     return;
 
                 if (_peerToSession.TryGetValue(peerId, out oldSessionId))
@@ -217,26 +226,22 @@ namespace DuneServer
         /// clears all peer-to-session mappings pointing to it, and fires <see cref="SessionDestroyed"/>.
         /// </summary>
         /// <param name="session">The session that was destroyed.</param>
-        private void OnSessionDestroyed(DuneSession session)
+        private void OnSessionDestroyed(ISession session)
         {
             Guid sessionId = session.SessionId;
             lock (_lock)
             {
                 _sessions.Remove(sessionId);
-            }
-            SessionDestroyed?.Invoke(session);
-
-            lock (_lock)
-            {
                 var peersToRemove = new List<Guid>();
                 foreach (var kvp in _peerToSession)
                 {
-                    if (kvp.Value == session.SessionId)
+                    if (kvp.Value == sessionId)
                         peersToRemove.Add(kvp.Key);
                 }
                 foreach (var peerId in peersToRemove)
                     _peerToSession.Remove(peerId);
             }
+            SessionDestroyed?.Invoke(session);
         }
 
         /// <summary>
