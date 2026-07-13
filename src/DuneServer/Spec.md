@@ -58,6 +58,15 @@ All new connections are automatically assigned to a default session named "defau
 
 All public methods are synchronized. Events fire on the calling thread (the thread that triggered the state change or error).
 
+### Five-Thread Pipeline
+
+The server uses `DuneServerPipeline` to run five dedicated threads connected by channels. See the infrastructure `docs/specs/Project-Spec.md` section 5 for the full threading model.
+
+**Key wiring responsibilities in `DuneServer`:**
+- `WirePeerCallbacks` wires receive and disconnect callbacks once per connection
+- `DuneServerPipeline.ProcessSend` wires send callbacks per-send (inside `Task.Run`) — no duplicate wiring
+- SAEA callbacks perform lightweight work only (channel write, flag clear, counter increment)
+
 ## What Is Not Included
 
 * **Packet dispatch loop:** the consumer calls `Receive()` on each managed peer repeatedly

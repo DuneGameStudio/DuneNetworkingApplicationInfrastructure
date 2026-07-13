@@ -1,4 +1,5 @@
 using System;
+using System.Collections.Concurrent;
 using System.Collections.Generic;
 using System.Linq;
 using DuneApplication.Peer;
@@ -11,38 +12,23 @@ namespace DuneServer
     /// </summary>
     /// <remarks>
     /// <para>
-    /// Maintains a thread-safe set of <see cref="IManagedPeer"/> instances.
+    /// Maintains a thread-safe set of <see cref="IManagedPeer"/> instances using ConcurrentDictionary.
     /// Fires <see cref="PeerConnected"/> and <see cref="PeerDisconnected"/> events
     /// when peers are added or removed.
     /// </para>
     /// <para>
-    /// <see cref="DisconnectPeer"/> disposes the peer outside the lock to avoid deadlocks
-    /// if the peer's dispose path tries to acquire the same lock.
+    /// All operations are lock-free using ConcurrentDictionary.
     /// </para>
     /// </remarks>
     public sealed class DunePeerManager : IPeerManager
     {
-        private readonly HashSet<IManagedPeer> _peers = new HashSet<IManagedPeer>();
-        private readonly object _lock = new object();
+        private readonly ConcurrentDictionary<Guid, IManagedPeer> _peers = new ConcurrentDictionary<Guid, IManagedPeer>();
 
         /// <inheritdoc />
-        public IReadOnlyCollection<IManagedPeer> Peers
-        {
-            get
-            {
-                lock (_lock)
-                    return new List<IManagedPeer>(_peers);
-            }
-        }
+        public IReadOnlyCollection<IManagedPeer> Peers => (IReadOnlyCollection<IManagedPeer>)_peers.Values;
 
         /// <inheritdoc />
-        public int PeerCount
-        {
-            get
-            {
-                lock (_lock) return _peers.Count;
-            }
-        }
+        public int PeerCount => _peers.Count;
 
         /// <inheritdoc />
         public event Action<IManagedPeer>? PeerConnected;
@@ -53,42 +39,44 @@ namespace DuneServer
         /// <inheritdoc />
         public void DisconnectPeer(Guid peerId, DisconnectReason reason)
         {
-            IManagedPeer? peerToRemove = null;
-            lock (_lock)
+            if (_peers.TryRemove(peerId, out var peerToRemove))
             {
-                peerToRemove = _peers.FirstOrDefault(p => p.PeerId == peerId);
-                if (peerToRemove != null)
-                    peerToRemove.DisconnectAsync(reason);
+                peerToRemove.DisconnectAsync(reason);
+                // Dispose outside to avoid deadlock if dispose calls back
+                peerToRemove.Dispose();
+                NotifyPeerDisconnected(peerToRemove, reason);
             }
-            // Dispose outside lock to avoid deadlocks
-            peerToRemove?.Dispose();
-            RemovePeer(peerToRemove!);
+        }
+
+        /// <inheritdoc />
+        public IManagedPeer? GetPeer(Guid peerId)
+        {
+            _peers.TryGetValue(peerId, out var peer);
+            return peer;
         }
 
         /// <inheritdoc />
         public IManagedPeer? FindByPredicate(Predicate<IManagedPeer> predicate)
         {
-            lock (_lock)
-                return _peers.FirstOrDefault(p => predicate(p));
+            foreach (var peer in _peers.Values)
+                if (predicate(peer)) return peer;
+            return null;
         }
 
         /// <inheritdoc />
         public IReadOnlyCollection<IManagedPeer> FindByPredicateAll(Predicate<IManagedPeer> predicate)
         {
-            lock (_lock)
-                return _peers.Where(p => predicate(p)).ToList();
+            var list = new List<IManagedPeer>();
+            foreach (var peer in _peers.Values)
+                if (predicate(peer)) list.Add(peer);
+            return list;
         }
 
         /// <summary>Adds a peer to the managed collection and fires <see cref="PeerConnected"/>.</summary>
         /// <param name="peer">The peer to add.</param>
         public void AddPeer(IManagedPeer peer)
         {
-            bool isNew = false;
-            lock (_lock)
-            {
-                isNew = _peers.Add(peer);
-            }
-            if (isNew)
+            if (_peers.TryAdd(peer.PeerId, peer))
                 PeerConnected?.Invoke(peer);
         }
 
@@ -96,13 +84,16 @@ namespace DuneServer
         /// <param name="peer">The peer to remove.</param>
         public void RemovePeer(IManagedPeer peer)
         {
-            bool removed = false;
-            lock (_lock)
-            {
-                removed = _peers.Remove(peer);
-            }
-            if (removed)
-                PeerDisconnected?.Invoke(peer, DisconnectReason.None);
+            if (_peers.TryRemove(peer.PeerId, out var removed))
+                PeerDisconnected?.Invoke(removed, DisconnectReason.None);
+        }
+
+        /// <summary>Notifies subscribers of peer disconnection with a specific reason.</summary>
+        /// <param name="peer">The peer that disconnected.</param>
+        /// <param name="reason">The disconnect reason.</param>
+        internal void NotifyPeerDisconnected(IManagedPeer peer, DisconnectReason reason)
+        {
+            PeerDisconnected?.Invoke(peer, reason);
         }
 
         /// <summary>
@@ -110,12 +101,9 @@ namespace DuneServer
         /// </summary>
         public void Dispose()
         {
-            lock (_lock)
-            {
-                foreach (var peer in _peers)
-                    peer.Dispose();
-                _peers.Clear();
-            }
+            foreach (var peer in _peers.Values)
+                peer.Dispose();
+            _peers.Clear();
         }
     }
 }

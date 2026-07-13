@@ -89,9 +89,11 @@ namespace DuneApplication.Tests
         {
             public bool IsConnected => true;
             public bool IsDisposed => false;
+            public bool ReceiveArmed => false;
+            public bool SendArmed => false;
             public event Action<ITransport>? OnPacketSent;
             public event Action<ITransport, Segment, TransportError>? OnPacketSendFailed;
-            public event Action<ITransport, SocketAsyncEventArgs, Segment>? OnPacketReceived;
+            public event Action<ITransport, Segment>? OnPacketReceived;
             public event Action<ITransport, TransportError>? OnPacketReceiveFailed;
             public void ReceiveAsync() { }
             public void SendAsync(Segment segment, int packetSize) { }
@@ -333,18 +335,28 @@ namespace DuneApplication.Tests
             correlator.Dispose();
         }
 
-        /// <summary>Verifies that <c>SendRequest</c> throws <c>InvalidOperationException</c> when correlation is not registered.</summary>
+        /// <summary>Verifies that <c>SendRequest</c> works without prior registration (generic constraints ensure type safety).</summary>
         [Fact]
-        public void SendRequest_ThrowsOnUnregisteredCorrelation()
+        public void SendRequest_WorksWithoutRegistration()
         {
             var peer = new MockPeer();
             var correlator = new RequestCorrelator(peer);
 
-            Assert.Throws<InvalidOperationException>(() =>
-                correlator.SendRequest<PingRequest, PongResponse>(
-                    new PingRequest { Text = "ping" },
-                    TimeSpan.FromSeconds(5),
-                    _ => { }));
+            bool callbackInvoked = false;
+            CorrelationResult<PongResponse>? result = null;
+            correlator.SendRequest<PingRequest, PongResponse>(
+                new PingRequest { Text = "ping" },
+                TimeSpan.FromSeconds(5),
+                r => { callbackInvoked = true; result = r; });
+
+            var correlationId = peer.SentPackets[0].CorrelationId!.Value;
+            var response = new PongResponse { Text = "pong", CorrelationId = correlationId };
+            correlator.OnResponse(response);
+
+            Assert.True(callbackInvoked);
+            Assert.NotNull(result);
+            Assert.True(result.Value.Success);
+            Assert.Single(peer.SentPackets);
 
             correlator.Dispose();
         }

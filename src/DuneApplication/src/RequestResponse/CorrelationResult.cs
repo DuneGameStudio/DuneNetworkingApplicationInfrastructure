@@ -67,4 +67,18 @@ namespace DuneApplication.RequestResponse
         public static CorrelationResult<T> CreateFailure(Guid correlationId, TimeSpan elapsed, CorrelationFailureReason reason) =>
             new CorrelationResult<T>(false, null, correlationId, elapsed, reason);
     }
+
+    /// <summary>
+    /// Non-generic factory methods for <see cref="CorrelationResult{Object}"/> used internally by <see cref="RequestCorrelator"/>.
+    /// </summary>
+    public static class CorrelationResult
+    {
+        /// <summary>Creates a success result with the given response (object type for internal use).</summary>
+        public static CorrelationResult<object> CreateSuccess(object response, Guid correlationId, TimeSpan elapsed) =>
+            new CorrelationResult<object>(true, response, correlationId, elapsed, null);
+
+        /// <summary>Creates a failure result with the given reason (object type for internal use).</summary>
+        public static CorrelationResult<object> CreateFailure(Guid correlationId, TimeSpan elapsed, CorrelationFailureReason reason) =>
+            new CorrelationResult<object>(false, null, correlationId, elapsed, reason);
+    }
 }

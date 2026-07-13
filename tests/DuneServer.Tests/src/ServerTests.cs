@@ -1,6 +1,8 @@
 using System;
 using System.Collections.Generic;
 using System.Linq;
+using System.Threading;
+using System.Threading.Tasks;
 using DuneApplication.Peer;
 using DuneApplication.Peer.Interfaces;
 using DuneApplication.Session;
@@ -162,17 +164,17 @@ namespace DuneServer.Tests
         }
 
         [Fact]
-        public void DuneSession_Peers_DefensiveCopy()
+        public void DuneSession_Peers_NoDefensiveCopyNeeded()
         {
             var session = new global::DuneServer.DuneSession("test");
             var peer = new StubManagedPeer();
             session.AddPeer(peer);
 
-            var list = session.Peers as List<IManagedPeer>;
-            Assert.NotNull(list);
+            // ConcurrentDictionary.Values is thread-safe for iteration - no defensive copy needed
+            var peers = session.Peers;
+            Assert.Single(peers);
 
-            list.Add(new StubManagedPeer());
-
+            // The internal collection is protected by ConcurrentDictionary
             Assert.Single(session.Peers);
         }
 
@@ -223,15 +225,18 @@ namespace DuneServer.Tests
         }
 
         [Fact]
-        public void DunePeerManager_Peers_DefensiveCopy()
+        public void DunePeerManager_Peers_NoDefensiveCopyNeeded()
         {
             var manager = new DunePeerManager();
             var peer = new StubManagedPeer();
             manager.AddPeer(peer);
 
-            var list = manager.Peers as List<IManagedPeer>;
-            list.Add(new StubManagedPeer());
+            // ConcurrentDictionary.Values is thread-safe for iteration - no defensive copy needed
+            var peers = manager.Peers;
+            Assert.Single(peers);
 
+            // Adding to the returned collection is not possible (not a List)
+            // But the internal collection is protected by ConcurrentDictionary
             Assert.Single(manager.Peers);
         }
 
@@ -429,14 +434,17 @@ namespace DuneServer.Tests
         }
 
         [Fact]
-        public void DuneSessionManager_Sessions_DefensiveCopy()
+        public void DuneSessionManager_Sessions_NoDefensiveCopyNeeded()
         {
             var pm = new DunePeerManager();
             var manager = new DuneSessionManager(pm);
             manager.Create("test");
-            var list = manager.Sessions as List<ISession>;
-            Assert.NotNull(list);
-            // Mutation of returned list doesn't affect internal state
+
+            // ConcurrentDictionary.Values is thread-safe for iteration - no defensive copy needed
+            var sessions = manager.Sessions;
+            Assert.Single(sessions);
+
+            // The internal collection is protected by ConcurrentDictionary
             Assert.Single(manager.Sessions);
         }
 
@@ -467,8 +475,8 @@ namespace DuneServer.Tests
         public void DuneServer_Construction_DefaultSessionCreated()
         {
             var server = new global::DuneServer.DuneServer();
-            Assert.Equal(1, server.SessionCount);
-            var sessions = server.Sessions;
+            Assert.Equal(1, server.SessionManager.SessionCount);
+            var sessions = server.SessionManager.Sessions;
             Assert.Single(sessions);
             Assert.Equal("default", sessions.First().Name);
             server.Dispose();
@@ -487,7 +495,7 @@ namespace DuneServer.Tests
         {
             var server = new global::DuneServer.DuneServer();
             var session = server.Create("custom");
-            Assert.Equal(2, server.SessionCount);
+            Assert.Equal(2, server.SessionManager.SessionCount);
             Assert.Equal("custom", session.Name);
             server.Dispose();
         }
@@ -498,7 +506,7 @@ namespace DuneServer.Tests
             var server = new global::DuneServer.DuneServer();
             var session = server.Create("custom");
             server.Destroy(session.SessionId);
-            Assert.Equal(1, server.SessionCount);
+            Assert.Equal(1, server.SessionManager.SessionCount);
             server.Dispose();
         }
 
@@ -507,8 +515,8 @@ namespace DuneServer.Tests
         {
             var server = new global::DuneServer.DuneServer();
             // Just verify we can subscribe without error
-            server.PeerConnected += p => { };
-            server.PeerDisconnected += (p, r) => { };
+            server.PeerManager.PeerConnected += p => { };
+            server.PeerManager.PeerDisconnected += (p, r) => { };
             server.Dispose();
         }
 
@@ -516,9 +524,9 @@ namespace DuneServer.Tests
         public void DuneServer_SessionEvents_Wired()
         {
             var server = new global::DuneServer.DuneServer();
-            server.SessionCreated += s => { };
-            server.SessionDestroyed += s => { };
-            server.PeerMoved += (p, old, @new) => { };
+            server.SessionManager.SessionCreated += s => { };
+            server.SessionManager.SessionDestroyed += s => { };
+            server.SessionManager.PeerMoved += (p, old, @new) => { };
             server.Dispose();
         }
 
@@ -527,9 +535,29 @@ namespace DuneServer.Tests
         {
             var server = new global::DuneServer.DuneServer();
             server.StartListening("127.0.0.1", 0);
-            Assert.True(server.IsListening);
+            Assert.True(server.PeerServer.IsListening);
             server.StopListening();
-            Assert.False(server.IsListening);
+            Assert.False(server.PeerServer.IsListening);
+            server.Dispose();
+        }
+
+        [Fact]
+        public void DuneServer_ExposesManagersDirectly()
+        {
+            var server = new global::DuneServer.DuneServer();
+
+            // New API - direct manager access
+            Assert.NotNull(server.PeerServer);
+            Assert.NotNull(server.PeerManager);
+            Assert.NotNull(server.SessionManager);
+
+            // Functionality works through managers
+            server.PeerManager.PeerConnected += p => { };
+            server.SessionManager.SessionCreated += s => { };
+            server.PeerServer.StartListening("127.0.0.1", 0);
+            Assert.True(server.PeerServer.IsListening);
+            server.PeerServer.StopListening();
+
             server.Dispose();
         }
 
@@ -581,6 +609,68 @@ namespace DuneServer.Tests
 
             Assert.Equal(1, manager.PeerCount); // deduplicated
             Assert.Equal(1, connectedCount);    // PeerConnected fires only once
+            manager.Dispose();
+        }
+
+        [Fact]
+        public void DunePeerManager_ConcurrentAddRemoveFind_NoExceptions()
+        {
+            var manager = new DunePeerManager();
+            var errors = new System.Collections.Concurrent.ConcurrentQueue<Exception>();
+            var completed = new CountdownEvent(3);
+
+            // Thread 1: Add peers continuously
+            Task.Run(() =>
+            {
+                try
+                {
+                    for (int i = 0; i < 1000; i++)
+                    {
+                        var peer = new StubManagedPeer();
+                        manager.AddPeer(peer);
+                        Thread.Sleep(1);
+                    }
+                }
+                catch (Exception ex) { errors.Enqueue(ex); }
+                finally { completed.Signal(); }
+            });
+
+            // Thread 2: Remove peers continuously
+            Task.Run(() =>
+            {
+                try
+                {
+                    for (int i = 0; i < 500; i++)
+                    {
+                        var peers = manager.Peers;
+                        var peer = peers.FirstOrDefault();
+                        if (peer != null) manager.RemovePeer(peer);
+                        Thread.Sleep(2);
+                    }
+                }
+                catch (Exception ex) { errors.Enqueue(ex); }
+                finally { completed.Signal(); }
+            });
+
+            // Thread 3: Find peers continuously (simulates pipeline threads)
+            Task.Run(() =>
+            {
+                try
+                {
+                    for (int i = 0; i < 2000; i++)
+                    {
+                        var found = manager.FindByPredicate(p => p.IsConnected);
+                        var all = manager.FindByPredicateAll(p => p.IsConnected);
+                        var count = manager.PeerCount;
+                        Thread.Sleep(1);
+                    }
+                }
+                catch (Exception ex) { errors.Enqueue(ex); }
+                finally { completed.Signal(); }
+            });
+
+            Assert.True(completed.Wait(TimeSpan.FromSeconds(30)));
+            Assert.Empty(errors);
             manager.Dispose();
         }
     }

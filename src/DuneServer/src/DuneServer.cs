@@ -2,10 +2,14 @@ using System;
 using System.Collections.Generic;
 using System.Net.Sockets;
 using System.Threading;
+using System.Threading.Tasks;
 using DuneApplication.Peer;
 using DuneApplication.Peer.Interfaces;
+using DuneApplication.RequestResponse.Interfaces;
 using DuneApplication.Session.Interfaces;
+using DunePresentation.Encryption.Interface;
 using DunePresentation.Packet;
+using DunePresentation.Packet.Interfaces;
 using DunePresentation.Peer;
 using DunePresentation.Peer.Interfaces;
 
@@ -13,85 +17,72 @@ namespace DuneServer
 {
     /// <summary>
     /// Server facade combining peer management, session management, and connection handling.
+    /// Uses a 5-thread pipeline architecture per Spec.md sections 4-13.
     /// </summary>
     /// <remarks>
     /// <para>
-    /// Composes <see cref="PeerServer"/>, <see cref="DunePeerManager"/>, and
-    /// <see cref="DuneSessionManager"/> into a single cohesive server API.
+    /// Composes <see cref="PeerServer"/>, <see cref="DunePeerManager"/>, <see cref="DuneSessionManager"/>,
+    /// and <see cref="DuneServerPipeline"/> into a single cohesive server API.
     /// </para>
     /// <para>
     /// Automatically creates a default session for all new connections.
     /// </para>
     /// </remarks>
-    public sealed class DuneServer : IPeerServer, IPeerManager, ISessionManager, IDisposable
+    public class DuneServer : IDisposable
     {
         private readonly PeerServer _peerServer;
         private readonly DunePeerManager _peerManager;
         private readonly DuneSessionManager _sessionManager;
         private readonly ISession _defaultSession;
+        private readonly DuneServerPipeline _pipeline;
+        private readonly CancellationTokenSource _shutdownCts = new CancellationTokenSource();
         private int _disposed;
 
-        // IPeerServer passthrough
-        /// <inheritdoc />
-        public bool IsListening => _peerServer.IsListening;
-        public event Action<IPeer>? OnPeerConnected
-        {
-            add => _peerServer.OnPeerConnected += value;
-            remove => _peerServer.OnPeerConnected -= value;
-        }
-        public event Action<SocketError>? OnAcceptFailed
-        {
-            add => _peerServer.OnAcceptFailed += value;
-            remove => _peerServer.OnAcceptFailed -= value;
-        }
+        /// <summary>Gets the underlying peer server for direct access.</summary>
+        public PeerServer PeerServer { get; }
 
-        // IPeerManager passthrough
-        public IReadOnlyCollection<IManagedPeer> Peers => _peerManager.Peers;
-        public int PeerCount => _peerManager.PeerCount;
-        public event Action<IManagedPeer>? PeerConnected
-        {
-            add => _peerManager.PeerConnected += value;
-            remove => _peerManager.PeerConnected -= value;
-        }
-        public event Action<IManagedPeer, DisconnectReason>? PeerDisconnected
-        {
-            add => _peerManager.PeerDisconnected += value;
-            remove => _peerManager.PeerDisconnected -= value;
-        }
+        /// <summary>Gets the peer manager for direct access.</summary>
+        public IPeerManager PeerManager { get; }
 
-        // ISessionManager passthrough
-        public IReadOnlyCollection<ISession> Sessions => _sessionManager.Sessions;
-        public int SessionCount => _sessionManager.SessionCount;
-        public event Action<ISession>? SessionCreated
-        {
-            add => _sessionManager.SessionCreated += value;
-            remove => _sessionManager.SessionCreated -= value;
-        }
-        public event Action<ISession>? SessionDestroyed
-        {
-            add => _sessionManager.SessionDestroyed += value;
-            remove => _sessionManager.SessionDestroyed -= value;
-        }
-        public event Action<IManagedPeer, ISession, ISession>? PeerMoved
-        {
-            add => _sessionManager.PeerMoved += value;
-            remove => _sessionManager.PeerMoved -= value;
-        }
+        /// <summary>Gets the session manager for direct access.</summary>
+        public ISessionManager SessionManager { get; }
 
-        /// <summary>Creates a new server instance with a default session.</summary>
+        /// <summary>Gets the default session for all new connections.</summary>
+        public ISession DefaultSession { get; }
+
+        /// <summary>Gets the pipeline for diagnostics and external enqueue.</summary>
+        public DuneServerPipeline Pipeline => _pipeline;
+
+        /// <summary>Creates a new server instance with a default session and pipeline.</summary>
         public DuneServer()
+            : this(new PacketRegistry())
         {
-            _peerServer = new PeerServer(new PacketRegistry());
+        }
+
+        /// <summary>Creates a server with a custom packet registry and optional encryption (for derived classes).</summary>
+        /// <param name="packetRegistry">Registry with registered packet handlers.</param>
+        /// <param name="encryptorFactory">Optional factory invoked per-connection to create encryptors.</param>
+        protected DuneServer(PacketRegistry packetRegistry, Func<IPacketEncryptor>? encryptorFactory = null)
+        {
+            _peerServer = new PeerServer(packetRegistry, encryptorFactory);
             _peerManager = new DunePeerManager();
             _sessionManager = new DuneSessionManager(_peerManager);
 
-            // Create default session for all new connections
             _defaultSession = _sessionManager.Create("default");
             ((DuneSession)_defaultSession).Activate();
+
+            // Create the 5-thread pipeline with HandlePacket extension point
+            _pipeline = new DuneServerPipeline(_peerManager, _sessionManager, _defaultSession, HandlePacket);
 
             // Wire up: when PeerServer accepts a connection
             _peerServer.OnPeerConnected += OnServerPeerConnected;
             _peerServer.OnAcceptFailed += OnServerAcceptFailed;
+
+            // Expose managers directly
+            PeerServer = _peerServer;
+            PeerManager = _peerManager;
+            SessionManager = _sessionManager;
+            DefaultSession = _defaultSession;
         }
 
         private void OnServerPeerConnected(IPeer peer)
@@ -99,68 +90,164 @@ namespace DuneServer
             var managedPeer = new DuneManagedPeer(peer);
             _peerManager.AddPeer(managedPeer);
             _sessionManager.AddPeerToSession(managedPeer.PeerId, _defaultSession.SessionId);
+
+            // Create a RequestCorrelator for this peer
+            _pipeline.GetOrCreateCorrelator(managedPeer.PeerId);
+
+            // Wire peer callbacks to feed the pipeline
+            WirePeerCallbacks(managedPeer);
+
+            // Hook for derived classes to perform per-peer initialization
+            OnPeerConnected?.Invoke(managedPeer);
         }
 
         private void OnServerAcceptFailed(SocketError error)
         {
-            // OnAcceptFailed is a passthrough event (add/remove only) —
-            // fire through the underlying PeerServer event directly
+            // OnAcceptFailed is a passthrough event - fire through the underlying PeerServer event directly
         }
 
-        // IPeerServer
-        public void StartListening(string address, int port)
-            => _peerServer.StartListening(address, port);
-
-        public void StopListening()
-            => _peerServer.StopListening();
-
-        public void AcceptConnection()
-            => _peerServer.AcceptConnection();
-
-        // IPeerManager
-        public void DisconnectPeer(Guid peerId, DisconnectReason reason)
-            => _peerManager.DisconnectPeer(peerId, reason);
-
-        public IManagedPeer? FindByPredicate(Predicate<IManagedPeer> predicate)
-            => _peerManager.FindByPredicate(predicate);
-
-        public IReadOnlyCollection<IManagedPeer> FindByPredicateAll(Predicate<IManagedPeer> predicate)
-            => _peerManager.FindByPredicateAll(predicate);
-
-        // ISessionManager
-        public ISession Create(string name, IDictionary<string, object?>? metadata = null)
-            => _sessionManager.Create(name, metadata);
-
-        public void Destroy(Guid sessionId)
-            => _sessionManager.Destroy(sessionId);
-
-        public void AddPeerToSession(Guid peerId, Guid sessionId)
-            => _sessionManager.AddPeerToSession(peerId, sessionId);
-
-        public void RemovePeerFromSession(Guid peerId)
-            => _sessionManager.RemovePeerFromSession(peerId);
-
-        public void MovePeer(Guid peerId, Guid newSessionId)
-            => _sessionManager.MovePeer(peerId, newSessionId);
-
-        public ISession? GetSessionForPeer(Guid peerId)
-            => _sessionManager.GetSessionForPeer(peerId);
-
-        public ISession? GetSession(Guid sessionId)
-            => _sessionManager.GetSession(sessionId);
+        // ═══════════════════════════════════════════════════════════════
+        //  EXTENSION POINTS FOR DERIVED CLASSES
+        // ═══════════════════════════════════════════════════════════════
 
         /// <summary>
-        /// Releases all resources: stops listening, disconnects peers, destroys sessions. Idempotent.
+        /// Called on the Processing thread after a packet is deserialized.
+        /// Derived classes can override to route packets to custom processing pipelines.
+        /// If the override returns <c>true</c>, the registered handler is NOT invoked.
+        /// </summary>
+        /// <param name="peerId">The peer that sent the packet.</param>
+        /// <param name="packet">The deserialized packet.</param>
+        /// <returns><c>true</c> if the packet was handled and the registered handler should be skipped; otherwise <c>false</c>.</returns>
+        protected virtual bool HandlePacket(Guid peerId, IPacket packet)
+        {
+            return false; // Base: always invoke registered handler
+        }
+
+        /// <summary>
+        /// Enqueues a response packet for serialization and sending through the pipeline.
+        /// Protected for use by derived classes.
+        /// </summary>
+        protected void EnqueueResponse(Guid peerId, IPacket packet)
+        {
+            _pipeline.EnqueueSerialize(peerId, packet);
+        }
+
+        /// <summary>
+        /// Signals the server to shut down gracefully. Idempotent.
+        /// </summary>
+        public void Stop()
+        {
+            _shutdownCts.Cancel();
+        }
+
+        /// <summary>
+        /// Gets the wait handle that is signaled when <see cref="Stop"/> is called.
+        /// Used by derived classes for blocking Run() loops.
+        /// </summary>
+        protected WaitHandle ShutdownWaitHandle => _shutdownCts.Token.WaitHandle;
+
+        /// <summary>
+        /// Fired when a new peer is connected and wired up. Derived classes can subscribe
+        /// via <see cref="OnPeerConnected"/> or override <see cref="OnServerPeerConnected"/>.
+        /// </summary>
+        protected event Action<DuneManagedPeer>? OnPeerConnected;
+
+        private void WirePeerCallbacks(DuneManagedPeer managedPeer)
+        {
+            var peer = managedPeer.Peer;
+
+            // OnPacketReceived: enqueue segment to S&C thread (SPEC R3 + C9)
+            // Transport.ReceiveArmed is cleared automatically by Transport.ProcessReceive
+            peer.Connection.Transport.OnPacketReceived += (transport, segment) =>
+            {
+                if (managedPeer.IsConnected)
+                {
+                    _pipeline.EnqueueDeserialize(managedPeer.PeerId, segment);
+                }
+                else
+                {
+                    segment.Release();
+                }
+            };
+
+            // OnPacketReceiveFailed: Transport clears _receiveInFlight internally — nothing to do
+            peer.Connection.Transport.OnPacketReceiveFailed += (transport, error) =>
+            {
+                // Transport already cleared ReceiveArmed
+            };
+
+            // Send callbacks are handled by DuneServerPipeline.ProcessSend (per-send lifecycle)
+            // Do NOT wire here to avoid duplicate handlers firing on every send.
+
+            // OnDisconnected: cleanup
+            peer.Connection.OnDisconnected += () =>
+            {
+                _peerManager.RemovePeer(managedPeer);
+                // Remove and dispose the correlator for this peer
+                _pipeline.RemoveCorrelator(managedPeer.PeerId);
+                // DisconnectReason is stored in metadata by DisconnectAsync
+                var reason = managedPeer.Metadata.TryGetValue("DisconnectReason", out var r) && r is DisconnectReason dr ? dr : DisconnectReason.None;
+                // Fire the event through the manager's internal method
+                _peerManager.NotifyPeerDisconnected(managedPeer, reason);
+            };
+        }
+
+        /// <summary>Starts listening for incoming connections.</summary>
+        public void StartListening(string address, int port) => _peerServer.StartListening(address, port);
+
+        /// <summary>Stops listening for incoming connections.</summary>
+        public void StopListening() => _peerServer.StopListening();
+
+        /// <summary>Accepts an incoming connection.</summary>
+        public void AcceptConnection() => _peerServer.AcceptConnection();
+
+        /// <summary>Starts the server pipeline (accept loop + 4 worker threads).</summary>
+        public void StartPipeline() => _pipeline.Start(_peerServer);
+
+        /// <summary>Disconnects a peer with the specified reason.</summary>
+        public void DisconnectPeer(Guid peerId, DisconnectReason reason) => _peerManager.DisconnectPeer(peerId, reason);
+
+        /// <summary>Creates a new session.</summary>
+        public ISession Create(string name, IDictionary<string, object?>? metadata = null) => _sessionManager.Create(name, metadata);
+
+        /// <summary>Destroys a session.</summary>
+        public void Destroy(Guid sessionId) => _sessionManager.Destroy(sessionId);
+
+        /// <summary>Adds a peer to a session.</summary>
+        public void AddPeerToSession(Guid peerId, Guid sessionId) => _sessionManager.AddPeerToSession(peerId, sessionId);
+
+        /// <summary>Removes a peer from its session.</summary>
+        public void RemovePeerFromSession(Guid peerId) => _sessionManager.RemovePeerFromSession(peerId);
+
+        /// <summary>Moves a peer to a different session.</summary>
+        public void MovePeer(Guid peerId, Guid newSessionId) => _sessionManager.MovePeer(peerId, newSessionId);
+
+        /// <summary>Gets the session for a peer.</summary>
+        public ISession? GetSessionForPeer(Guid peerId) => _sessionManager.GetSessionForPeer(peerId);
+
+        /// <summary>Gets a session by ID.</summary>
+        public ISession? GetSession(Guid sessionId) => _sessionManager.GetSession(sessionId);
+
+        /// <summary>
+        /// Releases all resources: stops pipeline, stops listening, disconnects peers, destroys sessions. Idempotent.
         /// </summary>
         public void Dispose()
         {
             if (Interlocked.Exchange(ref _disposed, 1) != 0) return;
+
+            // Cancel shutdown to unblock any waiting Run() loop
+            _shutdownCts.Cancel();
+
+            // Stop pipeline first (graceful shutdown with channel completion)
+            _pipeline.StopAsync().GetAwaiter().GetResult();
 
             _peerServer.OnPeerConnected -= OnServerPeerConnected;
             _peerServer.OnAcceptFailed -= OnServerAcceptFailed;
             _peerServer.Dispose();
             _peerManager.Dispose();
             _sessionManager.Dispose();
+            _pipeline.Dispose();
+            _shutdownCts.Dispose();
         }
     }
 }

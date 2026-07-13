@@ -40,6 +40,13 @@ namespace DuneApplication.Peer.Interfaces
         void DisconnectPeer(Guid peerId, DisconnectReason reason);
 
         /// <summary>
+        /// Gets the managed peer with the specified ID.
+        /// </summary>
+        /// <param name="peerId">The ID of the peer to retrieve.</param>
+        /// <returns>The matching peer, or null if not found.</returns>
+        IManagedPeer? GetPeer(Guid peerId);
+
+        /// <summary>
         /// Finds the first peer matching a predicate.
         /// </summary>
         /// <param name="predicate">The condition to match.</param>

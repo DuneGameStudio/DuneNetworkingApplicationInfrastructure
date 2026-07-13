@@ -27,6 +27,9 @@ namespace DuneApplication.Session.Interfaces
         /// <summary>Gets the peers currently in this session.</summary>
         IReadOnlyCollection<IManagedPeer> Peers { get; }
 
+        /// <summary>Gets the number of peers in this session.</summary>
+        int PeerCount { get; }
+
         /// <summary>Gets a dictionary for attaching arbitrary per-session state.</summary>
         IDictionary<string, object?> Metadata { get; }
 
@@ -38,5 +41,24 @@ namespace DuneApplication.Session.Interfaces
 
         /// <summary>Raised when a peer leaves the session.</summary>
         event Action<IManagedPeer>? PeerLeft;
+
+        /// <summary>Raised when the session is destroyed.</summary>
+        event Action<ISession>? SessionDestroyed;
+
+        /// <summary>
+        /// Adds a peer to the session.
+        /// </summary>
+        void AddPeer(IManagedPeer peer);
+
+        /// <summary>
+        /// Removes a peer from the session.
+        /// </summary>
+        /// <returns>True if the peer was removed; false if not a member.</returns>
+        bool RemovePeer(IManagedPeer peer);
+
+        /// <summary>
+        /// Checks if a peer is in this session.
+        /// </summary>
+        bool ContainsPeer(Guid peerId);
     }
 }

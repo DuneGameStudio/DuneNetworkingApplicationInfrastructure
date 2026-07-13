@@ -101,5 +101,12 @@ namespace DuneApplication.Session.Interfaces
         /// <param name="sessionId">The ID of the session to find.</param>
         /// <returns>The session, or null if not found.</returns>
         ISession? GetSession(Guid sessionId);
+
+        /// <summary>
+        /// Gets a session by name.
+        /// </summary>
+        /// <param name="name">The session name to find.</param>
+        /// <returns>The session, or null if not found.</returns>
+        ISession? GetSessionByName(string name);
     }
 }

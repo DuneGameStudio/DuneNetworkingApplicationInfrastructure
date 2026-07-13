@@ -19,13 +19,14 @@ namespace DuneApplication.RequestResponse
     /// and <see cref="ProcessTimeouts"/> at appropriate times.
     /// </para>
     /// <para>
-    /// Correlation pairs must be registered with <see cref="RegisterCorrelation{TRequest,TResponse}"/>
-    /// before sending requests. Internally uses a <see cref="ConcurrentDictionary{TKey,TValue}"/> for
-    /// O(1) lookup by correlation ID.
+    /// Callbacks are invoked synchronously from the consumer's calls — the consumer thread is the
+    /// callback thread. Uses <see cref="ConcurrentDictionary{TKey,TValue}"/> for O(pending requests,
+    /// ensuring thread-safe access from multiple consumer threads.
     /// </para>
     /// <para>
-    /// Callbacks are invoked synchronously from the consumer's calls — the consumer thread is the
-    /// callback thread. Use <see cref="CallbackTarget"/> to preserve type safety across generic boundaries.
+    /// Supports optional external send callback for integration with pipeline architectures
+    /// (e.g., 5-thread server pipeline). When set, <see cref="SendRequest"/> will use this callback
+    /// instead of directly serializing and sending via the peer.
     /// </para>
     /// </remarks>
     public class RequestCorrelator : IRequestCorrelator
@@ -33,47 +34,20 @@ namespace DuneApplication.RequestResponse
         private readonly IPeer _peer;
         private readonly ICorrelationStrategy _strategy;
         private readonly ConcurrentDictionary<Guid, PendingEntry> _pending;
-        private readonly Dictionary<Type, Type> _typePairs;
         private int _disposed;
 
-        /// <summary>Non-generic callback wrapper — stores typed callback for later invocation.</summary>
-        private abstract class CallbackTarget
-        {
-            /// <summary>Invokes the callback with a success result.</summary>
-            /// <param name="response">The response packet.</param>
-            /// <param name="correlationId">The correlation ID.</param>
-            /// <param name="elapsed">Time elapsed since the request was sent.</param>
-            public abstract void InvokeSuccess(object response, Guid correlationId, TimeSpan elapsed);
-
-            /// <summary>Invokes the callback with a failure result.</summary>
-            /// <param name="correlationId">The correlation ID.</param>
-            /// <param name="elapsed">Time elapsed since the request was sent.</param>
-            /// <param name="reason">The reason for failure.</param>
-            public abstract void InvokeFailure(Guid correlationId, TimeSpan elapsed, CorrelationFailureReason reason);
-        }
-
-        /// <summary>Typed callback wrapper that produces strongly-typed <see cref="CorrelationResult{T}"/>.</summary>
-        /// <typeparam name="T">The response packet type.</typeparam>
-        private sealed class CallbackTarget<T> : CallbackTarget where T : class, ICorrelatedPacket
-        {
-            private readonly Action<CorrelationResult<T>> _callback;
-
-            /// <summary>Creates a typed callback wrapper.</summary>
-            /// <param name="callback">The callback to invoke.</param>
-            public CallbackTarget(Action<CorrelationResult<T>> callback) => _callback = callback;
-
-            public override void InvokeSuccess(object response, Guid correlationId, TimeSpan elapsed) =>
-                _callback(CorrelationResult<T>.CreateSuccess((T)response, correlationId, elapsed));
-
-            public override void InvokeFailure(Guid correlationId, TimeSpan elapsed, CorrelationFailureReason reason) =>
-                _callback(CorrelationResult<T>.CreateFailure(correlationId, elapsed, reason));
-        }
+        /// <summary>
+        /// Optional callback for sending packets through a pipeline instead of direct peer.Send.
+        /// When set, SendRequest will invoke this callback instead of calling _peer.SerializeAndEncrypt/Send directly.
+        /// Signature: (packet) => void
+        /// </summary>
+        public Action<IPacket>? ExternalSendCallback { get; set; }
 
         /// <summary>Holds all state needed to track a pending request until completion, timeout, or cancellation.</summary>
         private sealed class PendingEntry
         {
-            /// <summary>The callback to invoke when the request completes or fails.</summary>
-            public CallbackTarget Callback { get; }
+            /// <summary>Stores callback as Action<object> where object is CorrelationResult{T}.</summary>
+            public Action<object> Callback { get; }
 
             /// <summary>The deadline after which the request is considered timed out.</summary>
             public DateTimeOffset Deadline { get; }
@@ -93,9 +67,10 @@ namespace DuneApplication.RequestResponse
             /// <param name="request">The request packet.</param>
             /// <param name="responseType">The expected response type.</param>
             /// <param name="sentAt">The time the request was sent.</param>
-            public PendingEntry(CallbackTarget callback, DateTimeOffset deadline, ICorrelatedPacket request, Type responseType, DateTime sentAt)
+            public PendingEntry(Action<CorrelationResult<object>> callback, DateTimeOffset deadline, ICorrelatedPacket request, Type responseType, DateTime sentAt)
             {
-                Callback = callback;
+                // Wrap the strongly-typed callback to accept object (boxed CorrelationResult{T})
+                Callback = obj => callback((CorrelationResult<object>)obj);
                 Deadline = deadline;
                 Request = request;
                 ResponseType = responseType;
@@ -114,7 +89,6 @@ namespace DuneApplication.RequestResponse
             _peer = peer ?? throw new ArgumentNullException(nameof(peer));
             _strategy = strategy ?? new CorrelationStrategy();
             _pending = new ConcurrentDictionary<Guid, PendingEntry>();
-            _typePairs = new Dictionary<Type, Type>();
         }
 
         /// <inheritdoc />
@@ -148,7 +122,8 @@ namespace DuneApplication.RequestResponse
             where TResponse : class, ICorrelatedPacket
         {
             if (Volatile.Read(ref _disposed) == 1) throw new ObjectDisposedException(nameof(RequestCorrelator));
-            _typePairs[typeof(TRequest)] = typeof(TResponse);
+            // No-op: registration not needed at runtime. Kept for API compatibility and documentation.
+            // Validation happens at SendRequest via generic constraints.
         }
 
         /// <inheritdoc />
@@ -161,16 +136,20 @@ namespace DuneApplication.RequestResponse
             if (onResponse == null) throw new ArgumentNullException(nameof(onResponse));
             if (timeout.TotalMilliseconds <= 0) throw new ArgumentOutOfRangeException(nameof(timeout), "Timeout must be positive.");
 
-            if (!_typePairs.TryGetValue(typeof(TRequest), out var expectedType) || expectedType != typeof(TResponse))
-                throw new InvalidOperationException("Correlation pair not registered. Call RegisterCorrelation<TRequest, TResponse> first.");
-
             var correlationId = _strategy.GenerateCorrelationId(request);
             request.CorrelationId = correlationId;
 
-            var callback = new CallbackTarget<TResponse>(onResponse);
+            // Wrap the strongly-typed callback to accept object (boxed CorrelationResult{T})
+            Action<CorrelationResult<object>> wrappedCallback = r => onResponse(new CorrelationResult<TResponse>(
+                r.Success,
+                r.Response as TResponse,
+                r.CorrelationId,
+                r.Elapsed,
+                r.FailureReason));
+
             var now = DateTime.UtcNow;
             var deadline = new DateTimeOffset(now) + timeout;
-            var entry = new PendingEntry(callback, deadline, request, typeof(TResponse), now);
+            var entry = new PendingEntry(wrappedCallback, deadline, request, typeof(TResponse), now);
 
             _pending[correlationId] = entry;
 
@@ -178,7 +157,14 @@ namespace DuneApplication.RequestResponse
             if (!_peer.IsConnected)
             {
                 _pending.TryRemove(correlationId, out _);
-                callback.InvokeFailure(correlationId, TimeSpan.Zero, CorrelationFailureReason.ConnectionLost);
+                wrappedCallback(CorrelationResult<object>.CreateFailure(correlationId, TimeSpan.Zero, CorrelationFailureReason.ConnectionLost));
+                return new CorrelationRequest(correlationId, request, null, false, now, TimeSpan.Zero);
+            }
+
+            // If an external send callback is set (e.g., for pipeline integration), use it
+            if (ExternalSendCallback != null)
+            {
+                ExternalSendCallback(request);
                 return new CorrelationRequest(correlationId, request, null, false, now, TimeSpan.Zero);
             }
 
@@ -188,7 +174,7 @@ namespace DuneApplication.RequestResponse
                 // Serialization failed — peer already fired OnSerializeFailed.
                 // Cancel this request so the caller isn't left hanging.
                 _pending.TryRemove(correlationId, out _);
-                callback.InvokeFailure(correlationId, TimeSpan.Zero, CorrelationFailureReason.SerializationError);
+                wrappedCallback(CorrelationResult<object>.CreateFailure(correlationId, TimeSpan.Zero, CorrelationFailureReason.SerializationError));
                 return new CorrelationRequest(correlationId, request, null, false, now, TimeSpan.Zero);
             }
             _peer.Send(segment, ((IPacket)request).PacketSize);
@@ -203,7 +189,7 @@ namespace DuneApplication.RequestResponse
             if (!_pending.TryRemove(correlationId, out var entry))
                 return false;
 
-            entry.Callback.InvokeFailure(entry.Request.CorrelationId, DateTime.UtcNow - entry.SentAt, CorrelationFailureReason.Cancelled);
+            entry.Callback(CorrelationResult<object>.CreateFailure(entry.Request.CorrelationId, DateTime.UtcNow - entry.SentAt, CorrelationFailureReason.Cancelled));
             return true;
         }
 
@@ -224,7 +210,7 @@ namespace DuneApplication.RequestResponse
             var now = DateTime.UtcNow;
 
             foreach (var entry in _pending.Values)
-                entry.Callback.InvokeFailure(entry.Request.CorrelationId, now - entry.SentAt, reason);
+                entry.Callback(CorrelationResult<object>.CreateFailure(entry.Request.CorrelationId, now - entry.SentAt, reason));
 
             _pending.Clear();
         }
@@ -241,13 +227,13 @@ namespace DuneApplication.RequestResponse
             if (entry.ResponseType.IsInstanceOfType(response))
             {
                 var elapsed = DateTime.UtcNow - entry.SentAt;
-                entry.Callback.InvokeSuccess(response, response.CorrelationId, elapsed);
+                entry.Callback(CorrelationResult<object>.CreateSuccess(response, response.CorrelationId, elapsed));
                 OnResponseReceived?.Invoke(new CorrelationRequest(response.CorrelationId, entry.Request, response, true, entry.SentAt, elapsed));
             }
             else
             {
                 var elapsed = DateTime.UtcNow - entry.SentAt;
-                entry.Callback.InvokeFailure(response.CorrelationId, elapsed, CorrelationFailureReason.Mismatch);
+                entry.Callback(CorrelationResult<object>.CreateFailure(response.CorrelationId, elapsed, CorrelationFailureReason.Mismatch));
             }
         }
 
@@ -258,7 +244,7 @@ namespace DuneApplication.RequestResponse
             var now = DateTime.UtcNow;
 
             foreach (var entry in _pending.Values)
-                entry.Callback.InvokeFailure(entry.Request.CorrelationId, now - entry.SentAt, CorrelationFailureReason.ConnectionLost);
+                entry.Callback(CorrelationResult<object>.CreateFailure(entry.Request.CorrelationId, now - entry.SentAt, CorrelationFailureReason.ConnectionLost));
 
             _pending.Clear();
         }
@@ -280,7 +266,7 @@ namespace DuneApplication.RequestResponse
                     var nowDt = now.DateTime;
                     var elapsed = nowDt - entry.SentAt;
                     OnRequestTimeout?.Invoke(new CorrelationRequest(entry.Request.CorrelationId, entry.Request, null, true, entry.SentAt, elapsed));
-                    entry.Callback.InvokeFailure(entry.Request.CorrelationId, elapsed, CorrelationFailureReason.Timeout);
+                    entry.Callback(CorrelationResult<object>.CreateFailure(entry.Request.CorrelationId, elapsed, CorrelationFailureReason.Timeout));
                 }
             }
         }
