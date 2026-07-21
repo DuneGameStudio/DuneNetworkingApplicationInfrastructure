@@ -29,6 +29,7 @@ namespace DuneClient
         private Task? _receiveTask;
         private Task? _processTask;
         private IPeer? _peer;
+        private int _stopped;
         private int _disposed;
 
         /// <summary>User handler invoked with deserialized packets on the Process thread.</summary>
@@ -78,7 +79,7 @@ namespace DuneClient
                     if (peer.IsConnected && !peer.Connection.Transport.ReceiveArmed)
                     {
                         // Arm receive — callback will enqueue to _processChannel
-                        peer.Connection.Transport.ReceiveAsync();
+                        Task.Run(() => peer.Connection.Transport.ReceiveAsync(), _cts.Token);
                     }
                 }
                 catch (OperationCanceledException) { break; }
@@ -117,6 +118,7 @@ namespace DuneClient
                 }
             }
             catch (OperationCanceledException) { }
+            catch (System.Threading.Channels.ChannelClosedException) { }
 
             // Drain remaining segments on shutdown
             while (reader.TryRead(out var segment))
@@ -128,6 +130,9 @@ namespace DuneClient
         /// <summary>Stops the pipeline. Call on disconnect. Idempotent.</summary>
         public void Stop()
         {
+            if (Interlocked.Exchange(ref _stopped, 1) == 1)
+                return;
+
             _processChannel?.Writer.Complete();
             _cts.Cancel();
             _peer = null;

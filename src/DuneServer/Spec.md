@@ -65,7 +65,9 @@ The server uses `DuneServerPipeline` to run five dedicated threads connected by 
 **Key wiring responsibilities in `DuneServer`:**
 - `WirePeerCallbacks` wires receive and disconnect callbacks once per connection
 - `DuneServerPipeline.ProcessSend` wires send callbacks per-send (inside `Task.Run`) — no duplicate wiring
-- SAEA callbacks perform lightweight work only (channel write, flag clear, counter increment)
+- Transport-level SAEA callbacks manage the I/O state machine (two-phase receive, send completion, in-flight flags) internally. Pipeline-level callbacks are signal-only — channel writes, handler unwiring, segment release on error.
+- Accept completion runs on whichever thread SAEA fires (Connection thread for sync, pool thread for async) — peer setup, manager add, and callback wiring all happen in the completion path. The Connection thread is signaled via semaphore to arm the next accept.
+- `Transport.ReceiveArmed` and `Transport.SendArmed` are the single source of truth for armed state — the Transport sets and clears the flags, the pipeline reads them.
 
 ## What Is Not Included
 

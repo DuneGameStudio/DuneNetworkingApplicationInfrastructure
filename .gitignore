@@ -37,6 +37,7 @@ obj/
 *.meta
 *.pdb
 *.DS_Store
+*.remember
 
 ### Windows ###
 # Windows thumbnail cache files

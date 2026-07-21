@@ -17,17 +17,19 @@ DuneClient -> DuneApplication -> DunePresentation (library)
 
 1. **Compose, don't replace.** Every abstraction wraps or references the presentation layer. The library adds structure on top of raw peer connections, it does not substitute for them.
 
-2. **No internal loops.** The library provides callbacks (no internal threads). The application decides when to accept, receive, serialize, process, and send.
+2. **No application-level loops.** The library provides callbacks (no internal threads). The application decides when to accept, receive, serialize, process, and send. The Transport's internal receive re-arm (`IssueReceive` → `OnPacketReceivedEventHandler` loop) is an implementation detail of the two-phase receive state machine, not an application dispatch loop.
 
 3. **No shared mutable state between threads.** Threads communicate exclusively through `Channel<T>` instances. No locks, no volatile fields, no concurrent collections shared across pipeline threads.
 
-4. **Single-flight semantics per connection.** Only one send and one receive operation may be in-flight per connection at any time. Enforced via `Interlocked.CompareExchange` in the transport layer and `volatile` flags on `DuneManagedPeer`.
+4. **Single-flight semantics per connection.** Only one send and one receive operation may be in-flight per connection at any time. Enforced by `Transport.ReceiveArmed` and `Transport.SendArmed` via `Interlocked.CompareExchange` — the Transport owns the flags; no shadow copies at any higher layer.
 
 5. **Segment ownership is explicit.** A segment rented by one thread is owned by that thread until explicitly released or transferred via a channel.
 
-6. **Callbacks are fire-and-forget.** Library callbacks signal the appropriate pipeline thread via a lightweight channel write and return immediately. They never do business work, block, hold locks, or call back into application processing logic.
+6. **Callbacks are two-tier.** Transport-level SAEA callbacks manage the I/O state machine (two-phase receive, send completion, in-flight flags) internally and expose clean events to the pipeline layer. Pipeline-level callbacks are signal-only — they enqueue to channels, unwire temporary handlers, and return immediately. Neither tier does business work.
 
-7. **No duplicate callback wiring.** Each lifecycle event has exactly one handler that manages its state. The lowest layer that owns the lifecycle wires the callbacks.
+7. **Segment lifecycle follows the path.** On send success, the Transport releases the segment (it owns the buffer layout). On send failure, ownership transfers to the pipeline via `OnPacketSendFailed` so the application can retry or discard. On receive, the segment flows: Transport → DeserializeChannel → S&C thread (decrypt/deserialize + release) → ProcessChannel.
+
+8. **No duplicate callback wiring.** Each lifecycle event has exactly one handler that manages its state. The lowest layer that owns the lifecycle wires the callbacks.
 
 ## Layer: Application (DuneApplication)
 
@@ -104,11 +106,20 @@ Composes `PeerServer`, `DunePeerManager`, `DuneSessionManager`, and `DuneServerP
 Five dedicated threads connected by `Channel<T>` instances:
 
 ```
-Thread 0: Connection  - accept loop, re-arms on each callback
-Thread 1: Receiving   - polls peers, arms ReceiveAsync via Task.Run
-Thread 2: S&C         - decrypt/deserialize inbound, serialize/encrypt outbound
+Thread 0: Connection  - semaphore-gated accept loop; completion runs
+                    on whichever thread SAEA fires (sync → connection
+                    thread, async → pool thread); semaphore signals
+                    next accept
+Thread 1: Receiving   - polls peers @ 50ms, reads Transport.ReceiveArmed
+                    (read-only, Transport owns the flag), arms
+                    ReceiveAsync via Task.Run to absorb sync completions
+Thread 2: S&C         - decrypt/deserialize inbound (releases receive
+                    segment), serialize/encrypt outbound (enqueues to
+                    SendChannel)
 Thread 3: Processing  - business logic, type dispatch, fires correlator
-Thread 4: Send        - transmits serialized segments via Task.Run
+Thread 4: Send        - transmits via Task.Run; Transport releases
+                    segment on success, pipeline handler releases on
+                    failure (ownership transferred via OnPacketSendFailed)
 ```
 
 Channels:
@@ -120,13 +131,13 @@ Channels:
 
 ### SAEA Signal Pattern
 
-SAEA callbacks never do business work. They perform lightweight signaling:
+SAEA callbacks operate at two tiers. **Transport-level** callbacks manage the I/O state machine — the two-phase receive (header → payload), segment reservation, segment release, and in-flight flag clearing. **Pipeline-level** callbacks are signal-only: they enqueue to channels, unwire temporary handlers, and return immediately.
 
-- **Receive completed:** callback writes segment directly to `DeserializeChannel` and clears receive-arm flag. The S&C thread consumes it.
-- **Receive failed:** callback clears receive-arm flag.
-- **Send completed:** Transport releases the segment. Callback clears send-arm flag.
-- **Send failed:** callback releases the segment and clears send-arm flag.
-- **Accept completed:** callback fires `OnPeerConnected`, which wraps the peer and wires callbacks. Connection thread re-arms the next accept.
+- **Receive completed:** Transport callback completes the two-phase receive state machine, clears `_receiveInFlight` internally, and fires `OnPacketReceived`. The pipeline handler enqueues `(peerId, segment)` to `DeserializeChannel`. The Receiving thread re-arms on its next poll cycle — neither the callback nor the Transport re-arms.
+- **Receive failed:** Transport callback clears `_receiveInFlight` internally and fires `OnPacketReceiveFailed`. The pipeline handler is a no-op.
+- **Send completed:** Transport callback releases the segment back to the send buffer and clears `_sendInFlight`, then fires `OnPacketSent`. The pipeline handler only unwires temporary per-send event handlers.
+- **Send failed:** Transport callback transfers segment ownership to the subscriber via `OnPacketSendFailed` and clears `_sendInFlight`. The pipeline handler releases the segment.
+- **Accept completed:** Accept completion runs on whichever thread the SAEA callback fires — the Connection thread for sync completions, a pool thread for async. The callback creates the `Connection`, wraps it in `Peer`, fires `OnPeerConnected` (peer manager add, correlator creation, callback wiring), then signals the Connection thread via semaphore to arm the next accept.
 
 ### DunePeerManager
 
@@ -150,7 +161,7 @@ Concrete implementation of `ISession`. Groups peers with a shared context. Provi
 
 - All public methods are synchronized where needed.
 - Pipeline threads communicate through `Channel<T>` only.
-- `DuneManagedPeer` arm flags use `volatile` for cross-thread visibility.
+- `Transport` in-flight flags use `Interlocked.CompareExchange` — single source of truth for `ReceiveArmed` / `SendArmed`.
 - Transport single-flight guards use `Interlocked.CompareExchange`.
 - Events fire on the calling thread (the thread that triggered the state change or error).
 

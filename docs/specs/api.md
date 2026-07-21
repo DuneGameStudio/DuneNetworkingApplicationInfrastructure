@@ -88,7 +88,7 @@ interface IManagedPeer : IDisposable
 
 ### `DuneManagedPeer`
 
-Concrete managed peer. Provides `volatile bool` arm flags used by the pipeline threading model.
+Concrete managed peer. Wraps a raw peer with a stable GUID identity, connection timestamp, uptime, and a mutable metadata dictionary. Does not maintain arm flags — the Transport owns `ReceiveArmed` and `SendArmed` as the single source of truth.
 
 **Namespace:** `DuneApplication.Peer`
 
@@ -100,16 +100,9 @@ new DuneManagedPeer(IPeer peer)
 | --------- | -------- | ------------------------------ |
 | `peer`    | `IPeer`  | Must not be null.              |
 
-#### Extra Properties
-
-| Property         | Type    | Description                                                                  |
-| ---------------- | ------- | ---------------------------------------------------------------------------- |
-| `ReceiveArmed`   | `bool`  | `true` while a receive operation is in-flight. `volatile` for cross-thread. |
-| `SendArmed`      | `bool`  | `true` while a send operation is in-flight. `volatile` for cross-thread.    |
-
 Implements `IManagedPeer`.
 
-**See also:** [`DuneServerPipeline`](#duneserverpipeline)
+**See also:** [`IManagedPeer`](#imanagedpeer), [`DuneServerPipeline`](#duneserverpipeline)
 
 ***
 
@@ -606,7 +599,7 @@ Creates a default session named "default" and starts a five-thread pipeline on `
 | `DisconnectPeer(Guid peerId, DisconnectReason reason)`     | Disconnects a peer by ID.                                |
 | `Dispose()`                                                | Stops pipeline, disposes all components. Idempotent.     |
 
-**> **Connection wiring:** `DuneServer` wires receive and disconnect callbacks once per connection. The pipeline wires send callbacks per-send (inside `Task.Run`) to avoid duplicate handlers.**
+**> **Connection wiring:** `DuneServer` wires receive and disconnect callbacks once per connection. The pipeline wires send callbacks per-send (inside `Task.Run`) to avoid duplicate handlers. `Transport.ReceiveArmed` / `SendArmed` are the single source of truth — the Transport sets/clears them, the pipeline reads them.**
 
 ***
 
@@ -635,11 +628,11 @@ new DuneServerPipeline(DunePeerManager peerManager, DuneSessionManager sessionMa
 
 | Thread | Name              | What It Does                                                     |
 | ------ | ----------------- | ---------------------------------------------------------------- |
-| 0      | Connection        | Accept loop; re-arms `AcceptConnection()` per callback.           |
-| 1      | Receiving         | Polls peers at 50ms; arms `ReceiveAsync()` via `Task.Run`.       |
-| 2      | Serialization & Cryptography | Decrypt/deserialize inbound, serialize/encrypt outbound. |
+| 0      | Connection        | Semaphore-gated accept loop; completion runs on whichever thread SAEA fires, signals via semaphore |
+| 1      | Receiving         | Polls peers at 50ms; reads `Transport.ReceiveArmed` (read-only), arms `ReceiveAsync()` via `Task.Run` |
+| 2      | Serialization & Cryptography | Decrypt/deserialize inbound (releases segment), serialize/encrypt outbound. |
 | 3      | Processing        | Type dispatch, correlator matching, handler invocation.           |
-| 4      | Send              | Transmits segments via `Task.Run`; manages send-arm flags.        |
+| 4      | Send              | Transmits segments via `Task.Run`; Transport releases on success, pipeline handler releases on failure |
 
 ***
 
@@ -699,30 +692,35 @@ new DuneSession(string name, ISessionManager manager, IDictionary<string, object
 ### Server Peer Connection
 
 ```
-ServerConnector accepts connection
+ServerConnector accepts connection (sync → connection thread, async → pool thread)
   -> PeerServer wraps as IPeer
   -> DuneServer wraps as DuneManagedPeer
   -> PeerManager.AddPeer() -> fires PeerConnected
   -> SessionManager.AddPeerToSession() -> fires PeerJoined
   -> Pipeline.GetOrCreateCorrelator() -> creates RequestCorrelator
   -> WirePeerCallbacks() -> wires OnPacketReceived, OnPacketReceiveFailed, OnDisconnected
+  -> semaphore signals Connection thread to arm next accept
 ```
 
 ### Inbound Packet (Server)
 
 ```
-SAEA callback fires
-  -> EnqueueDeserialize(peerId, segment) -> DeserializeChannel
-  -> S&C thread: DecryptAndDeserialize(segment)
+Transport SAEA callback fires
+  -> Transport.ProcessReceive() completes two-phase receive, clears _receiveInFlight
+  -> OnPacketReceived event fires with segment
+  -> Pipeline handler: EnqueueDeserialize(peerId, segment) -> DeserializeChannel
+  -> S&C thread: DecryptAndDeserialize(segment) — segment released inside
     -> returns (packet, handler)
     -> enqueues to ProcessChannel
   -> Processing thread: calls handler(packet)
     -> if ICorrelatedPacket: feeds correlator, fires callback
     -> if business logic: enqueues response to SerializeChannel
-  -> S&C thread: SerializeAndEncrypt(response)
+  -> S&C thread: SerializeAndEncrypt(response) — rents new segment
     -> enqueues (peerId, segment, size) to SendChannel
-  -> Send thread: peer.Send(segment, size)
+  -> Send thread: peer.Send(segment, size) via Task.Run
     -> Transport.SendAsync() -> socket
+      -> success: Transport releases segment, clears _sendInFlight
+      -> failure: ownership to OnPacketSendFailed, pipeline releases
 ```
 
 ### Client Connection

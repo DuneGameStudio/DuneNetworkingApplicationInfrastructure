@@ -12,6 +12,9 @@ using DunePresentation.Packet;
 using DunePresentation.Packet.Interfaces;
 using DunePresentation.Peer;
 using DunePresentation.Peer.Interfaces;
+using DuneTransport.BufferManager;
+using DuneTransport.Transport;
+using DuneTransport.Transport.Interface;
 
 namespace DuneServer
 {
@@ -76,7 +79,6 @@ namespace DuneServer
 
             // Wire up: when PeerServer accepts a connection
             _peerServer.OnPeerConnected += OnServerPeerConnected;
-            _peerServer.OnAcceptFailed += OnServerAcceptFailed;
 
             // Expose managers directly
             PeerServer = _peerServer;
@@ -99,11 +101,6 @@ namespace DuneServer
 
             // Hook for derived classes to perform per-peer initialization
             OnPeerConnected?.Invoke(managedPeer);
-        }
-
-        private void OnServerAcceptFailed(SocketError error)
-        {
-            // OnAcceptFailed is a passthrough event - fire through the underlying PeerServer event directly
         }
 
         // ═══════════════════════════════════════════════════════════════
@@ -155,10 +152,11 @@ namespace DuneServer
         private void WirePeerCallbacks(DuneManagedPeer managedPeer)
         {
             var peer = managedPeer.Peer;
+            var transport = peer.Connection.Transport;
 
             // OnPacketReceived: enqueue segment to S&C thread (SPEC R3 + C9)
             // Transport.ReceiveArmed is cleared automatically by Transport.ProcessReceive
-            peer.Connection.Transport.OnPacketReceived += (transport, segment) =>
+            Action<ITransport, Segment> onPacketReceived = (t, segment) =>
             {
                 if (managedPeer.IsConnected)
                 {
@@ -169,19 +167,24 @@ namespace DuneServer
                     segment.Release();
                 }
             };
+            transport.OnPacketReceived += onPacketReceived;
 
             // OnPacketReceiveFailed: Transport clears _receiveInFlight internally — nothing to do
-            peer.Connection.Transport.OnPacketReceiveFailed += (transport, error) =>
-            {
-                // Transport already cleared ReceiveArmed
-            };
+            Action<ITransport, TransportError> onReceiveFailed = (t, error) => { };
+            transport.OnPacketReceiveFailed += onReceiveFailed;
 
-            // Send callbacks are handled by DuneServerPipeline.ProcessSend (per-send lifecycle)
-            // Do NOT wire here to avoid duplicate handlers firing on every send.
+            // OnPacketSendFailed: release segment (ownership transferred by Transport on error)
+            // Wired once per peer — no per-send closure allocation
+            Action<ITransport, Segment, TransportError> onSendFailed = (t, seg, error) => seg.Release();
+            transport.OnPacketSendFailed += onSendFailed;
 
-            // OnDisconnected: cleanup
+            // OnDisconnected: cleanup — unwire all transport handlers
             peer.Connection.OnDisconnected += () =>
             {
+                transport.OnPacketReceived -= onPacketReceived;
+                transport.OnPacketReceiveFailed -= onReceiveFailed;
+                transport.OnPacketSendFailed -= onSendFailed;
+
                 _peerManager.RemovePeer(managedPeer);
                 // Remove and dispose the correlator for this peer
                 _pipeline.RemoveCorrelator(managedPeer.PeerId);
@@ -242,7 +245,6 @@ namespace DuneServer
             _pipeline.StopAsync().GetAwaiter().GetResult();
 
             _peerServer.OnPeerConnected -= OnServerPeerConnected;
-            _peerServer.OnAcceptFailed -= OnServerAcceptFailed;
             _peerServer.Dispose();
             _peerManager.Dispose();
             _sessionManager.Dispose();

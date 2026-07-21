@@ -51,24 +51,9 @@ namespace DuneServer
         private readonly SemaphoreSlim _acceptSemaphore = new SemaphoreSlim(0, 1);
         private PeerServer? _peerServer;
 
-        // Diagnostic: capture thread IDs to validate enqueue path (SPEC R3)
-        private volatile int _lastEnqueueThread;
-        private volatile int _receivingThread;
-        private volatile int _errorCount;
-
-        /// <summary>Thread ID that last called EnqueueDeserialize (SAEA callback or Receiving thread).</summary>
-        public int LastEnqueueThread => _lastEnqueueThread;
-
-        /// <summary>Thread ID of the Receiving thread.</summary>
-        public int ReceivingThread => _receivingThread;
-
-        /// <summary>Total number of pipeline errors encountered (swallowed exceptions).</summary>
-        public int ErrorCount => _errorCount;
-
         private void LogPipelineError(string method, Guid peerId, Exception ex)
         {
             Debug.WriteLine($"Pipeline error in {method}: peer {peerId}: {ex.Message}", "DuneServerPipeline");
-            Interlocked.Increment(ref _errorCount);
         }
 
         // Thread indices
@@ -97,10 +82,10 @@ namespace DuneServer
             _packetHandler = packetHandler;
 
             // Unbounded channels per Spec.md section 10
-            _deserializeChannel = Channel.CreateUnbounded<ValueTuple<Guid, Segment>>(new UnboundedChannelOptions() { SingleReader = true, SingleWriter = true });
-            _processChannel = Channel.CreateUnbounded<ValueTuple<Guid, IPacket, Action<IPacket>>>(new UnboundedChannelOptions() { SingleReader = true, SingleWriter = true });
-            _serializeChannel = Channel.CreateUnbounded<ValueTuple<Guid, IPacket>>(new UnboundedChannelOptions() { SingleReader = true, SingleWriter = true });
-            _sendChannel = Channel.CreateUnbounded<ValueTuple<Guid, Segment, int>>(new UnboundedChannelOptions() { SingleReader = true, SingleWriter = true });
+            _deserializeChannel = Channel.CreateUnbounded<ValueTuple<Guid, Segment>>(new UnboundedChannelOptions() { SingleReader = true });
+            _processChannel = Channel.CreateUnbounded<ValueTuple<Guid, IPacket, Action<IPacket>>>(new UnboundedChannelOptions() { SingleReader = true });
+            _serializeChannel = Channel.CreateUnbounded<ValueTuple<Guid, IPacket>>(new UnboundedChannelOptions() { SingleReader = true });
+            _sendChannel = Channel.CreateUnbounded<ValueTuple<Guid, Segment, int>>(new UnboundedChannelOptions() { SingleReader = true });
         }
 
         /// <summary>
@@ -108,7 +93,6 @@ namespace DuneServer
         /// </summary>
         public void EnqueueDeserialize(Guid peerId, Segment segment)
         {
-            _lastEnqueueThread = Thread.CurrentThread.ManagedThreadId; // Diagnostic: capture enqueue thread
             _deserializeChannel.Writer.TryWrite(new ValueTuple<Guid, Segment>(peerId, segment));
         }
 
@@ -258,7 +242,6 @@ namespace DuneServer
         /// </summary>
         private void ReceiveThreadLoop(CancellationToken token)
         {
-            _receivingThread = Thread.CurrentThread.ManagedThreadId; // Diagnostic: capture Receiving thread ID
             const int PollIntervalMs = 50; // Per spec: fixed interval polling
 
             while (!token.IsCancellationRequested)
@@ -328,33 +311,35 @@ namespace DuneServer
             {
                 try
                 {
-                    // Process inbound: wait for either channel
+                    // Wait for data on either channel
                     var inboundTask = deserializeReader.WaitToReadAsync(token).AsTask();
                     var outboundTask = serializeReader.WaitToReadAsync(token).AsTask();
 
-                    var completed = Task.WhenAny(inboundTask, outboundTask).GetAwaiter().GetResult();
+                    Task.WhenAny(inboundTask, outboundTask).GetAwaiter().GetResult();
 
-                    if (completed == inboundTask && inboundTask.Result)
+                    // Drain both channels — the one that triggered WhenAny may have
+                    // woken, but the other might also have data ready. TryRead is
+                    // non-blocking and returns false immediately if empty.
+                    bool gotInbound = false;
+                    while (deserializeReader.TryRead(out var inItem))
                     {
-                        // Inbound path: decrypt & deserialize
-                        while (deserializeReader.TryRead(out var item))
-                        {
-                            var peerId = item.Item1;
-                            var segment = item.Item2;
-                            ProcessInbound(peerId, segment);
-                        }
+                        gotInbound = true;
+                        ProcessInbound(inItem.Item1, inItem.Item2);
                     }
 
-                    if (completed == outboundTask && outboundTask.Result)
+                    bool gotOutbound = false;
+                    while (serializeReader.TryRead(out var outItem))
                     {
-                        // Outbound path: serialize & encrypt
-                        while (serializeReader.TryRead(out var item))
-                        {
-                            var peerId = item.Item1;
-                            var packet = item.Item2;
-                            ProcessOutbound(peerId, packet);
-                        }
+                        gotOutbound = true;
+                        ProcessOutbound(outItem.Item1, outItem.Item2);
                     }
+
+                    // If both channels returned nothing, they're likely completed.
+                    // WaitToReadAsync on a completed channel returns false immediately
+                    // without registering cancellation, causing a tight spin.
+                    // Break to let the outer while-check fire.
+                    if (!gotInbound && !gotOutbound)
+                        break;
                 }
                 catch (OperationCanceledException)
                 {
@@ -373,7 +358,7 @@ namespace DuneServer
 
         private void ProcessInbound(Guid peerId, Segment segment)
         {
-            var peer = _peerManager.FindByPredicate(p => p.PeerId == peerId);
+            var peer = _peerManager.GetPeer(peerId);
             if (peer == null || !peer.IsConnected)
             {
                 // Peer gone - release segment
@@ -407,7 +392,7 @@ namespace DuneServer
 
         private void ProcessOutbound(Guid peerId, IPacket packet)
         {
-            var peer = _peerManager.FindByPredicate(p => p.PeerId == peerId);
+            var peer = _peerManager.GetPeer(peerId);
             if (peer == null || !peer.IsConnected)
             {
                 return; // Peer gone - packet dropped
@@ -546,7 +531,7 @@ namespace DuneServer
         {
             return _correlators.GetOrAdd(peerId, id =>
             {
-                var peer = _peerManager.FindByPredicate(p => p.PeerId == id);
+                var peer = _peerManager.GetPeer(id);
                 if (peer == null || !peer.IsConnected)
                     return null!;
                 var correlator = new RequestCorrelator(peer.Peer);
@@ -613,7 +598,7 @@ namespace DuneServer
         {
             try
             {
-                var peer = _peerManager.FindByPredicate(p => p.PeerId == peerId);
+                var peer = _peerManager.GetPeer(peerId);
                 if (peer == null || !peer.IsConnected)
                 {
                     segment.Release();
@@ -631,32 +616,13 @@ namespace DuneServer
                     return;
                 }
 
-                // SPEC: "in a new task calling send async on the socket passing in the packet"
+                // Offload to pool thread so sync completions don't block the send thread.
+                // Segment lifecycle: Transport releases on success, persistent OnPacketSendFailed
+                // handler (wired per-peer in WirePeerCallbacks) releases on error.
                 Task.Run(() =>
                 {
                     try
                     {
-                        // Use local functions for callbacks to capture peerId and transport
-                        Action<ITransport> onSent = null!;
-                        Action<ITransport, Segment, TransportError> onSendFailed = null!;
-
-                        onSent = (t) =>
-                        {
-                            // Transport.SendArmed cleared by ProcessSend clearing _sendInFlight
-                            transport.OnPacketSent -= onSent;
-                            transport.OnPacketSendFailed -= onSendFailed;
-                        };
-
-                        onSendFailed = (t, seg, error) =>
-                        {
-                            transport.OnPacketSent -= onSent;
-                            transport.OnPacketSendFailed -= onSendFailed;
-                            seg.Release();
-                        };
-
-                        transport.OnPacketSent += onSent;
-                        transport.OnPacketSendFailed += onSendFailed;
-
                         managedPeer.Peer.Send(segment, packetSize);
                     }
                     catch (Exception ex)

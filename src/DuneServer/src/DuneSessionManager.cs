@@ -21,6 +21,9 @@ namespace DuneServer
         private readonly DunePeerManager _peerManager;
         private readonly ConcurrentDictionary<Guid, DuneSession> _sessions = new ConcurrentDictionary<Guid, DuneSession>();
 
+        /// <summary>Reverse index: peerId → sessionId for O(1) GetSessionForPeer.</summary>
+        private readonly ConcurrentDictionary<Guid, Guid> _peerToSession = new ConcurrentDictionary<Guid, Guid>();
+
         /// <inheritdoc />
         public IReadOnlyCollection<ISession> Sessions => (IReadOnlyCollection<ISession>)_sessions.Values;
 
@@ -63,6 +66,9 @@ namespace DuneServer
             if (_sessions.TryRemove(sessionId, out var session))
             {
                 session.SessionDestroyed -= OnSessionDestroyed;
+                // Remove all peer→session mappings for this session
+                foreach (var peer in session.Peers)
+                    _peerToSession.TryRemove(peer.PeerId, out _);
                 session.Dispose();
                 SessionDestroyed?.Invoke(session);
             }
@@ -72,7 +78,7 @@ namespace DuneServer
         public void AddPeerToSession(Guid peerId, Guid sessionId)
         {
             if (!_sessions.TryGetValue(sessionId, out var session)) return;
-            var peer = _peerManager.FindByPredicate(p => p.PeerId == peerId);
+            var peer = _peerManager.GetPeer(peerId);
             if (peer == null) return;
 
             // Remove from old session if any (DuneSession tracks its own peers)
@@ -80,12 +86,15 @@ namespace DuneServer
             if (oldSession != null && oldSession != session)
             {
                 ((DuneSession)oldSession).RemovePeer(peer);
+                _peerToSession.TryRemove(peerId, out _);
                 session.AddPeer(peer);
+                _peerToSession[peerId] = sessionId;
                 PeerMoved?.Invoke(peer, oldSession, session);
             }
             else
             {
                 session.AddPeer(peer);
+                _peerToSession[peerId] = sessionId;
             }
         }
 
@@ -95,8 +104,9 @@ namespace DuneServer
             var session = GetSessionForPeer(peerId);
             if (session != null)
             {
-                var peer = _peerManager.FindByPredicate(p => p.PeerId == peerId);
+                var peer = _peerManager.GetPeer(peerId);
                 if (peer != null) ((DuneSession)session).RemovePeer(peer);
+                _peerToSession.TryRemove(peerId, out _);
             }
         }
 
@@ -104,26 +114,26 @@ namespace DuneServer
         public void MovePeer(Guid peerId, Guid newSessionId)
         {
             if (!_sessions.TryGetValue(newSessionId, out var newSession)) return;
-            var peer = _peerManager.FindByPredicate(p => p.PeerId == peerId);
+            var peer = _peerManager.GetPeer(peerId);
             if (peer == null) return;
 
             var oldSession = GetSessionForPeer(peerId);
             if (oldSession != null && oldSession != newSession)
             {
                 ((DuneSession)oldSession).RemovePeer(peer);
+                _peerToSession.TryRemove(peerId, out _);
             }
             newSession.AddPeer(peer);
+            _peerToSession[peerId] = newSessionId;
             PeerMoved?.Invoke(peer, oldSession!, newSession);
         }
 
         /// <inheritdoc />
         public ISession? GetSessionForPeer(Guid peerId)
         {
-            // Search sessions for peer (no separate dict needed)
-            foreach (var session in _sessions.Values)
-            {
-                if (((DuneSession)session).ContainsPeer(peerId)) return session;
-            }
+            if (_peerToSession.TryGetValue(peerId, out var sessionId)
+                && _sessions.TryGetValue(sessionId, out var session))
+                return session;
             return null;
         }
 
@@ -154,6 +164,7 @@ namespace DuneServer
             foreach (var session in _sessions.Values)
                 session.Dispose();
             _sessions.Clear();
+            _peerToSession.Clear();
         }
     }
 }
