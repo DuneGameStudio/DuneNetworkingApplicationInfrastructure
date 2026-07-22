@@ -93,11 +93,18 @@ namespace DuneServer
             _peerManager.AddPeer(managedPeer);
             _sessionManager.AddPeerToSession(managedPeer.PeerId, _defaultSession.SessionId);
 
+            // Wire the peer into the supervisor (pipeline token + send-work notification) before
+            // any send and before creating the correlator so EnqueueSend can wake the supervisor.
+            _pipeline.WirePeer(managedPeer);
+
             // Create a RequestCorrelator for this peer
             _pipeline.GetOrCreateCorrelator(managedPeer.PeerId);
 
             // Wire peer callbacks to feed the pipeline
             WirePeerCallbacks(managedPeer);
+
+            // Arm the initial receive via the supervisor (deterministic, no polling delay).
+            _pipeline.RequestReceiveArm(managedPeer.PeerId);
 
             // Hook for derived classes to perform per-peer initialization
             OnPeerConnected?.Invoke(managedPeer);
@@ -154,13 +161,15 @@ namespace DuneServer
             var peer = managedPeer.Peer;
             var transport = peer.Connection.Transport;
 
-            // OnPacketReceived: enqueue segment to S&C thread (SPEC R3 + C9)
-            // Transport.ReceiveArmed is cleared automatically by Transport.ProcessReceive
+            // OnPacketReceived: the transport clears _receiveInFlight internally before invoking
+            // this callback, so we can safely re-arm the next receive here (callback-chained receive).
             Action<ITransport, Segment> onPacketReceived = (t, segment) =>
             {
                 if (managedPeer.IsConnected)
                 {
                     _pipeline.EnqueueDeserialize(managedPeer.PeerId, segment);
+                    // Re-arm the next receive — offloaded so SAEA can't complete synchronously here.
+                    managedPeer.ArmReceive();
                 }
                 else
                 {
@@ -169,12 +178,21 @@ namespace DuneServer
             };
             transport.OnPacketReceived += onPacketReceived;
 
-            // OnPacketReceiveFailed: Transport clears _receiveInFlight internally — nothing to do
-            Action<ITransport, TransportError> onReceiveFailed = (t, error) => { };
+            // OnPacketReceiveFailed: the receive loop has stopped. Ask the supervisor to re-arm the
+            // peer only for recoverable failures; terminal failures imply the peer is going away
+            // (handled by the disconnect path below).
+            Action<ITransport, TransportError> onReceiveFailed = (t, error) =>
+            {
+                if (!IsRecoverableReceiveError(error)) return;
+                if (managedPeer.IsConnected)
+                    _pipeline.RequestReceiveArm(managedPeer.PeerId);
+            };
             transport.OnPacketReceiveFailed += onReceiveFailed;
 
-            // OnPacketSendFailed: release segment (ownership transferred by Transport on error)
-            // Wired once per peer — no per-send closure allocation
+            // OnPacketSendFailed: the per-peer send loop on DuneManagedPeer owns retry/release
+            // policy based on the error type. This peer-wired handler is left in place for any
+            // transport that fires the event outside the loop's own subscription (defense in depth):
+            // it releases the segment. Idempotent.
             Action<ITransport, Segment, TransportError> onSendFailed = (t, seg, error) => seg.Release();
             transport.OnPacketSendFailed += onSendFailed;
 
@@ -194,6 +212,14 @@ namespace DuneServer
                 _peerManager.NotifyPeerDisconnected(managedPeer, reason);
             };
         }
+
+        /// <summary>
+        /// Determines whether a transport receive failure is recoverable — i.e. the peer is still
+        /// connected and the receive loop can be safely re-armed. Terminal errors (socket errors,
+        /// disconnect, dispose) are handled by the disconnect path, not re-armed here.
+        /// </summary>
+        private static bool IsRecoverableReceiveError(TransportError error) =>
+            error == TransportError.PoolExhausted || error == TransportError.ReceiveAlreadyPending;
 
         /// <summary>Starts listening for incoming connections.</summary>
         public void StartListening(string address, int port) => _peerServer.StartListening(address, port);

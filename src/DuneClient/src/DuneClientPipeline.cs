@@ -1,33 +1,43 @@
 using System;
+using System.Diagnostics;
 using System.Threading;
 using System.Threading.Channels;
 using System.Threading.Tasks;
+using DuneApplication.Peer;
 using DunePresentation.Packet.Interfaces;
 using DunePresentation.Peer.Interfaces;
 using DuneTransport.BufferManager;
+using DuneTransport.Transport;
 using DuneTransport.Transport.Interface;
 
 namespace DuneClient
 {
     /// <summary>
-    /// Client-side receive pipeline — enforces the threading model.
+    /// Client-side receive pipeline — callback-chained receive with wake-on-demand re-arm.
     /// </summary>
     /// <remarks>
     /// <para>
-    /// Thread 1: Receive — polls and arms ReceiveAsync on the connected peer.
-    /// Thread 2: Process — dequeues segments, decrypts, deserializes, fires user handler.
+    /// Thread 1 (Process): dequeues received segments, decrypts/deserializes, fires the user handler.
     /// </para>
     /// <para>
-    /// SAEA callbacks only signal (enqueue segment to channel). All decryption,
-    /// deserialization, and user handler invocation happens on the Process thread.
+    /// Receive is SAEA-callback-chained per peer: the transport's <c>OnPacketReceived</c> handler
+    /// enqueues the segment to the Process channel and immediately re-arms receive. The initial arm
+    /// happens on <see cref="Start"/> (offloaded so SAEA cannot complete synchronously on the
+    /// arming thread). A recoverable failure re-arms inline; a terminal failure stops the loop
+    /// (the disconnect path tears the pipeline down).
+    /// </para>
+    /// <para>
+    /// Outbound sends are routed through <see cref="DuneManagedPeer.EnqueueSend"/> (the same
+    /// per-peer ordered, single-flight send loop the server uses), typically via a
+    /// <c>RequestCorrelator.ExternalSendCallback</c> set by <c>DuneClient</c>.
     /// </para>
     /// </remarks>
     public sealed class DuneClientPipeline : IDisposable
     {
         private CancellationTokenSource _cts = new CancellationTokenSource();
         private Channel<Segment>? _processChannel;
-        private Task? _receiveTask;
         private Task? _processTask;
+        private DuneManagedPeer? _managedPeer;
         private IPeer? _peer;
         private int _stopped;
         private int _disposed;
@@ -36,10 +46,10 @@ namespace DuneClient
         public Action<IPacket>? PacketHandler { get; set; }
 
         /// <summary>
-        /// Starts the pipeline for the given peer. Wires transport events.
-        /// Call after connection is established. Stops any previously started pipeline.
+        /// Starts the pipeline for the given managed peer. Wires transport events, arms the
+        /// initial receive, and launches the Process task. Stops any previously started pipeline.
         /// </summary>
-        public void Start(IPeer peer)
+        public void Start(DuneManagedPeer managedPeer)
         {
             if (Volatile.Read(ref _disposed) == 1) return;
 
@@ -49,46 +59,54 @@ namespace DuneClient
             _cts = new CancellationTokenSource();
             _processChannel?.Writer.Complete();
 
-            _peer = peer;
+            _peer = managedPeer.Peer;
+            _managedPeer = managedPeer;
+
+            // Wire the managed peer into the supervisor-less client model: provide the pipeline
+            // token and a send-work callback. The client has no supervisor thread, but the send
+            // loop is self-starting on EnqueueSend via a no-op notification (the loop starts
+            // itself through the peer's StartSendLoop guarded flag). We pass a callback that
+            // directly starts the loop — equivalent to the supervisor's StartSend path.
+            managedPeer.ConfigurePipeline(_cts.Token, p => p.StartSendLoop());
+
             _processChannel = Channel.CreateUnbounded<Segment>(
                 new UnboundedChannelOptions { SingleReader = true, SingleWriter = false });
 
-            var transport = peer.Connection.Transport;
+            var transport = _peer.Connection.Transport;
 
-            // Wire OnPacketReceived → enqueue to process channel (signal-only, no work)
+            // Wire OnPacketReceived → enqueue to process channel + re-arm receive (callback-chained).
             transport.OnPacketReceived += OnPacketReceived;
+            transport.OnPacketReceiveFailed += OnReceiveFailed;
 
-            _receiveTask = Task.Run(() => ReceiveLoop(peer), _cts.Token);
-            _processTask = Task.Run(() => ProcessLoop(peer), _cts.Token);
+            // Arm the first receive (offloaded in ArmReceive so SAEA can't complete synchronously here).
+            managedPeer.ArmReceive();
+
+            _processTask = Task.Run(() => ProcessLoop(_peer), _cts.Token);
         }
 
         private void OnPacketReceived(ITransport transport, Segment segment)
         {
-            // Signal-only: enqueue to process thread, do NOT decrypt/deserialize here
+            // Enqueue to the process thread, then re-arm the next receive (callback-chained).
             _processChannel?.Writer.TryWrite(segment);
+            if (_managedPeer != null && _managedPeer.IsConnected)
+                _managedPeer.ArmReceive();
         }
 
-        private void ReceiveLoop(IPeer peer)
+        private void OnReceiveFailed(ITransport transport, TransportError error)
         {
-            const int PollIntervalMs = 50;
-
-            while (!_cts.Token.IsCancellationRequested)
-            {
-                try
-                {
-                    if (peer.IsConnected && !peer.Connection.Transport.ReceiveArmed)
-                    {
-                        // Arm receive — callback will enqueue to _processChannel
-                        Task.Run(() => peer.Connection.Transport.ReceiveAsync(), _cts.Token);
-                    }
-                }
-                catch (OperationCanceledException) { break; }
-                catch { /* continue polling */ }
-
-                try { _cts.Token.WaitHandle.WaitOne(PollIntervalMs); }
-                catch (OperationCanceledException) { break; }
-            }
+            // Re-arm only on recoverable errors while still connected; terminal errors leave the
+            // loop stopped for the disconnect path to tear down.
+            if (!IsRecoverableReceiveError(error)) return;
+            if (_managedPeer != null && _managedPeer.IsConnected)
+                _managedPeer.ArmReceive();
         }
+
+        /// <summary>
+        /// Determines whether a transport receive failure is recoverable (peer still connected,
+        /// receive loop can be safely re-armed).
+        /// </summary>
+        private static bool IsRecoverableReceiveError(TransportError error) =>
+            error == TransportError.PoolExhausted || error == TransportError.ReceiveAlreadyPending;
 
         private async Task ProcessLoop(IPeer peer)
         {
@@ -118,7 +136,7 @@ namespace DuneClient
                 }
             }
             catch (OperationCanceledException) { }
-            catch (System.Threading.Channels.ChannelClosedException) { }
+            catch (ChannelClosedException) { }
 
             // Drain remaining segments on shutdown
             while (reader.TryRead(out var segment))
@@ -133,9 +151,25 @@ namespace DuneClient
             if (Interlocked.Exchange(ref _stopped, 1) == 1)
                 return;
 
+            // Unwire transport events before completing the channel.
+            if (_peer != null)
+            {
+                try
+                {
+                    var transport = _peer.Connection.Transport;
+                    transport.OnPacketReceived -= OnPacketReceived;
+                    transport.OnPacketReceiveFailed -= OnReceiveFailed;
+                }
+                catch (Exception ex)
+                {
+                    Debug.WriteLine($"DuneClientPipeline.Stop | {ex.Message}", "error");
+                }
+            }
+
             _processChannel?.Writer.Complete();
             _cts.Cancel();
             _peer = null;
+            _managedPeer = null;
         }
 
         public void Dispose()

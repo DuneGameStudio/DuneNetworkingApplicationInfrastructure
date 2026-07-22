@@ -1,0 +1,797 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!--
+  Test Manifest for DuneNetworkingApplicationInfrastructure
+
+  This manifest defines the COMPLETE STANDARD SET of tests that MUST exist
+  for each test project in this solution. It serves as the authoritative
+  specification for test coverage - not a tracking document.
+
+  Tests are organized by project, then by class/category, then by individual test method.
+  Each test documents: name, purpose (what it verifies), and function (how it verifies).
+
+  BUILD PREREQUISITES (external sibling repos):
+    The solution depends on types defined outside this repository, reachable via
+    relative ProjectReferences (..\..\..\). Test projects will not build until these
+    sibling repos are present alongside this one:
+      - DuneNetworkingApplicationDemo  -> DemoPackets (PingRequest/PongResponse/LoginRequest/...)
+      - DuneNetworking                 -> DunePresentation (PeerServer, PacketRegistry, IPacketEncryptor),
+                                         DuneTransport (TransportError, Segment)
+    Tests that assert properties from these libs must reach them through the exposed facade
+    properties (e.g. server.PeerServer.IsListening), since the facades do not re-expose
+    every underlying member directly.
+
+  Last updated: 2026-07-22
+  Solution: DuneNetworkingApplicationInfrastructure
+-->
+
+<testManifest>
+
+  <!-- ============================================================
+       DuneApplication.Tests - Core application primitives
+       Project: tests/DuneApplication.Tests/DuneApplication.Tests.csproj
+       References: DuneApplication, DemoPackets
+       ============================================================ -->
+
+  <testProject name="DuneApplication.Tests" assembly="DuneApplication.Tests">
+
+    <!-- CorrelationStrategy Tests -->
+    <testClass name="CorrelationStrategyTests" category="RequestResponse">
+      <test name="GenerateCorrelationId_Unique"
+            purpose="Verifies GenerateCorrelationId produces unique GUIDs for different request instances"
+            function="Calls GenerateCorrelationId twice with same request type, asserts IDs differ and are non-empty" />
+      <test name="GenerateCorrelationId_UniqueAcrossTypes"
+            purpose="Verifies GenerateCorrelationId produces unique IDs across different request types"
+            function="Generates IDs for PingRequest, LoginRequest, SessionCommand in loop, asserts all 300 unique" />
+      <test name="Matches_SameIds"
+            purpose="Verifies Matches returns true when request and response have identical CorrelationId"
+            function="Creates PingRequest and PongResponse with same CorrelationId, asserts Matches returns true" />
+      <test name="Matches_DifferentIds"
+            purpose="Verifies Matches returns false when CorrelationIds differ"
+            function="Creates request and response with different CorrelationIds, asserts Matches returns false" />
+      <test name="Matches_DifferentRequestResponseTypes"
+            purpose="Verifies Matches works across different request/response type pairs"
+            function="Tests PingRequest/PongResponse, LoginRequest/LoginResponse, SessionCommand/SessionCommand with same ID" />
+    </testClass>
+
+    <!-- CorrelatedPacketBase Tests -->
+    <testClass name="CorrelatedPacketBaseTests" category="RequestResponse">
+      <test name="TryWriteCorrelationId_TooSmall"
+            purpose="Verifies TryWriteCorrelationId returns false when buffer is too small (less than 16 bytes)"
+            function="Calls TryWriteCorrelationId with 15-byte buffer, asserts false returned" />
+      <test name="TryWriteCorrelationId_Success"
+            purpose="Verifies TryWriteCorrelationId writes 16 bytes correctly to sufficient buffer"
+            function="Calls TryWriteCorrelationId with 32-byte buffer, asserts true returned and 16 bytes written" />
+      <test name="TryReadCorrelationId_TooSmall"
+            purpose="Verifies TryReadCorrelationId returns false when buffer is too small"
+            function="Calls TryReadCorrelationId with 15-byte buffer, asserts false returned" />
+      <test name="TryReadCorrelationId_Success"
+            purpose="Verifies TryReadCorrelationId correctly reads CorrelationId from buffer"
+            function="Writes GUID to 32-byte buffer, calls TryReadCorrelationId, asserts true and correct GUID read" />
+      <test name="TryReadCorrelationId_RoundTrip"
+            purpose="Verifies write-then-read round-trip preserves CorrelationId exactly"
+            function="Writes CorrelationId to buffer, reads back, asserts original and read GUIDs match" />
+    </testClass>
+
+    <!-- CorrelationResult Tests -->
+    <testClass name="CorrelationResultTests" category="RequestResponse">
+      <test name="CreateSuccess_PopulatesAllFields"
+            purpose="Verifies CreateSuccess creates a result with Success=true, correct Response, CorrelationId, and null FailureReason"
+            function="Calls CreateSuccess with PongResponse, asserts all success fields populated correctly" />
+      <test name="CreateFailure_PopulatesAllFields"
+            purpose="Verifies CreateFailure creates a result with Success=false, null Response, correct CorrelationId and FailureReason"
+            function="Calls CreateFailure with CorrelationFailureReason.Timeout, asserts failure fields populated correctly" />
+      <test name="CreateSuccess_ElapsedTimePreserved"
+            purpose="Verifies elapsed time is correctly stored in successful result"
+            function="Calls CreateSuccess with specific TimeSpan, asserts Elapsed matches" />
+      <test name="CreateFailure_ElapsedTimePreserved"
+            purpose="Verifies elapsed time is correctly stored in failure result"
+            function="Calls CreateFailure with specific TimeSpan, asserts Elapsed matches" />
+    </testClass>
+
+    <!-- CorrelationFailureReason Enum Tests -->
+    <testClass name="CorrelationFailureReasonTests" category="RequestResponse">
+      <test name="EnumValues_AreStable"
+            purpose="Verifies the public CorrelationFailureReason enum exposes exactly the documented members in order (wire/serialization contract)"
+            function="Reads Enum.GetValues, asserts the set is exactly {Timeout, ConnectionLost, SerializationError, Mismatch, Cancelled} and underlying values are stable" />
+      <test name="CreateFailure_EachReasonRoundTrips"
+            purpose="Verifies CreateFailure preserves every enum value in FailureReason (including SerializationError and Mismatch, which no other test exercises)"
+            function="Calls CreateFailure once per enum value, asserts result.FailureReason equals the input for all five reasons (Timeout, ConnectionLost, SerializationError, Mismatch, Cancelled)" />
+      <test name="OnResponse_MismatchFailsCorrelation"
+            purpose="Verifies a response whose type does not match the request is failed with CorrelationFailureReason.Mismatch"
+            function="Sends request expecting PongResponse, supplies response of wrong type with matching CorrelationId, asserts callback receives CreateFailure with Mismatch" />
+      <test name="SendRequest_SerializationErrorFailsRequest"
+            purpose="Verifies a request whose serialization throws is failed with CorrelationFailureReason.SerializationError"
+            function="Sets ExternalSendCallback to throw, sends a request, asserts callback receives CreateFailure with SerializationError (no request bytes emitted to transport)" />
+    </testClass>
+
+    <!-- CorrelationRequest Tests -->
+    <testClass name="CorrelationRequestTests" category="RequestResponse">
+      <test name="Constructor_PopulatesAllFields"
+            purpose="Verifies constructor correctly populates all fields"
+            function="Creates CorrelationRequest with all parameters, asserts each field accessible" />
+      <test name="IsTimedOut_FalseWhenNotTimedOut"
+            purpose="Verifies IsTimedOut property returns false for active requests"
+            function="Creates request with future deadline, asserts IsTimedOut is false" />
+    </testClass>
+
+    <!-- ReconnectPolicy Tests -->
+    <testClass name="ReconnectPolicyTests" category="Peer">
+      <test name="DefaultConstructor_AllFieldsDefault"
+            purpose="Verifies struct default initialization zeros all fields"
+            function="Creates default ReconnectPolicy, asserts Enabled=false, MaxAttempts=0, all TimeSpans zero, BackoffMultiplier=0" />
+      <test name="Constructor_ClampsMaxAttemptsToMinimum"
+            purpose="Verifies MaxAttempts is clamped to minimum of 1"
+            function="Creates policy with maxAttempts=0, asserts MaxAttempts=1" />
+      <test name="Constructor_ClampsInitialDelayToDefault"
+            purpose="Verifies InitialDelay defaults to 1 second when zero/negative provided"
+            function="Creates policy with TimeSpan.Zero initial delay, asserts InitialDelay=1 second" />
+      <test name="Constructor_ClampsMaxDelayToDefault"
+            purpose="Verifies MaxDelay defaults to 30 seconds when zero/negative provided"
+            function="Creates policy with TimeSpan.Zero max delay, asserts MaxDelay=30 seconds" />
+      <test name="Constructor_ClampsBackoffMultiplierLow"
+            purpose="Verifies BackoffMultiplier clamped to 0.1 minimum"
+            function="Creates policy with backoffMultiplier=0.01, asserts BackoffMultiplier=0.1" />
+      <test name="Constructor_ClampsBackoffMultiplierHigh"
+            purpose="Verifies BackoffMultiplier clamped to 10.0 maximum"
+            function="Creates policy with backoffMultiplier=100, asserts BackoffMultiplier=10.0" />
+      <test name="Constructor_ValidValuesPreserved"
+            purpose="Verifies valid constructor arguments are preserved without clamping"
+            function="Creates policy with valid values (enabled=true, maxAttempts=3, etc.), asserts all match" />
+    </testClass>
+
+    <!-- DuneManagedPeer Tests -->
+    <testClass name="DuneManagedPeerTests" category="Peer">
+      <test name="Constructor_NullPeer_ThrowsArgumentNullException"
+            purpose="Verifies constructor throws when IPeer is null"
+            function="Calls new DuneManagedPeer(null), asserts ArgumentNullException" />
+      <test name="Constructor_UniquePeerId"
+            purpose="Verifies each instance gets a unique PeerId"
+            function="Creates two instances with different mock peers, asserts PeerIds differ and non-empty" />
+      <test name="Constructor_ConnectedAtSet"
+            purpose="Verifies ConnectedAt is set to approximately current UTC time"
+            function="Creates peer, asserts ConnectedAt within 100ms of UtcNow" />
+      <test name="Uptime_WhenConnected_ReturnsPositiveDuration"
+            purpose="Verifies Uptime returns positive duration when peer is connected"
+            function="Creates connected peer, asserts Uptime >= TimeSpan.Zero" />
+      <test name="Uptime_WhenDisconnected_ReturnsZero"
+            purpose="Verifies Uptime returns TimeSpan.Zero when peer is disconnected"
+            function="Creates peer with IsConnected=false, asserts Uptime == TimeSpan.Zero" />
+      <test name="Dispose_Idempotent"
+            purpose="Verifies Dispose can be called multiple times without exception"
+            function="Calls Dispose twice, asserts no exception" />
+      <test name="Dispose_DrainsOutboundQueue"
+            purpose="Verifies Dispose releases all segments in outbound queue"
+            function="Enqueues several items via EnqueueSend, calls Dispose, verifies all segments released" />
+      <test name="Metadata_ReadWrite"
+            purpose="Verifies Metadata dictionary allows read/write of arbitrary values"
+            function="Sets Metadata[key] = value, asserts retrieval returns value" />
+      <test name="EnqueueSend_AfterDispose_ReleasesSegment"
+            purpose="Verifies EnqueueSend releases segment immediately when peer disposed"
+            function="Disposes peer, calls EnqueueSend, verifies segment.Release called" />
+      <test name="EnqueueSend_WhenDisconnected_ReleasesSegment"
+            purpose="Verifies EnqueueSend releases segment when peer not connected"
+            function="Creates peer with IsConnected=false, calls EnqueueSend, verifies segment released" />
+      <test name="EnqueueSend_QueuesItemAndNotifies"
+            purpose="Verifies EnqueueSend queues item and invokes notify callback"
+            function="Creates peer with mock notify callback, calls EnqueueSend, verifies callback invoked and item queued" />
+      <test name="ArmReceive_AfterDispose_NoOp"
+            purpose="Verifies ArmReceive does nothing when peer disposed"
+            function="Disposes peer, calls ArmReceive, verifies no exception and no ReceiveAsync called" />
+      <test name="ArmReceive_WhenDisconnected_NoOp"
+            purpose="Verifies ArmReceive does nothing when peer not connected"
+            function="Creates disconnected peer, calls ArmReceive, verifies no ReceiveAsync called" />
+      <test name="StartSendLoop_AfterDispose_NoOp"
+            purpose="Verifies StartSendLoop does nothing when peer disposed"
+            function="Disposes peer, calls StartSendLoop, verifies no loop started" />
+      <test name="StartSendLoop_WhenDisconnected_NoOp"
+            purpose="Verifies StartSendLoop does nothing when peer not connected"
+            function="Creates disconnected peer, calls StartSendLoop, verifies no loop started" />
+      <test name="StartSendLoop_OnlyOneLoopRuns"
+            purpose="Verifies only one send loop runs concurrently per peer"
+            function="Calls StartSendLoop multiple times, verifies send loop flag prevents duplicate" />
+      <test name="ConfigurePipeline_SetsTokenAndCallback"
+            purpose="Verifies ConfigurePipeline stores pipeline token and notify callback"
+            function="Calls ConfigurePipeline with token and callback, verifies EnqueueSend uses callback" />
+      <test name="SendLoopCoreAsync_HandlesTransientRetries"
+            purpose="Verifies send loop retries transient errors (SendAlreadyPending, PoolExhausted) up to MaxTransientRetries"
+            function="Mocks transport to return transient errors, verifies retry count and backoff" />
+      <test name="SendLoopCoreAsync_StopsOnTerminalError"
+            purpose="Verifies send loop stops and releases segment on terminal transport error"
+            function="Mocks transport to return terminal error, verifies loop stops and segment released" />
+      <test name="SendLoopCoreAsync_DrainIdleRaceCondition"
+            purpose="Verifies drain/idle race handling: trailing item picked up after flag cleared"
+            function="Enqueues item during drain window, verifies loop reclaims flag and processes item" />
+      <test name="SendLoopCoreAsync_CancellationStopsLoop"
+            purpose="Verifies pipeline cancellation token stops send loop cleanly"
+            function="Cancels token, verifies loop exits and disposes cleanly" />
+      <test name="IsConnected_ReturnsPeerConnectionState"
+            purpose="Verifies IsConnected reflects underlying peer connection state"
+            function="Changes peer.IsConnected, verifies managed peer reflects change" />
+    </testClass>
+
+    <!-- ICorrelationStrategy Interface Contract Tests -->
+    <testClass name="ICorrelationStrategyTests" category="RequestResponse">
+      <test name="GenerateCorrelationId_ReturnsNonEmptyGuid"
+            purpose="Verifies strategy generates non-empty GUIDs"
+            function="Calls GenerateCorrelationId, asserts result != Guid.Empty" />
+      <test name="Matches_Commutative"
+            purpose="Verifies Matches(a,b) == Matches(b,a)"
+            function="Tests with same and different correlation IDs" />
+    </testClass>
+
+    <!-- IRequestCorrelator Interface Contract Tests -->
+    <testClass name="IRequestCorrelatorContractTests" category="RequestResponse">
+      <test name="SendRequest_ThrowsOnNullRequest"
+            purpose="Verifies SendRequest throws ArgumentNullException for null request"
+            function="Calls SendRequest with null request, asserts ArgumentNullException" />
+      <test name="SendRequest_ThrowsOnNullCallback"
+            purpose="Verifies SendRequest throws ArgumentNullException for null callback"
+            function="Calls SendRequest with null callback, asserts ArgumentNullException" />
+      <test name="SendRequest_ThrowsOnNonPositiveTimeout"
+            purpose="Verifies SendRequest throws ArgumentOutOfRangeException for zero/negative timeout"
+            function="Calls SendRequest with TimeSpan.Zero, asserts ArgumentOutOfRangeException" />
+      <test name="SendRequest_ThrowsWhenDisposed"
+            purpose="Verifies SendRequest throws ObjectDisposedException after Dispose"
+            function="Disposes correlator, calls SendRequest, asserts ObjectDisposedException" />
+      <test name="OnResponse_ThrowsOnNullResponse"
+            purpose="Verifies OnResponse throws ArgumentNullException for null response"
+            function="Calls OnResponse with null, asserts ArgumentNullException" />
+      <test name="OnResponse_UnknownCorrelationId_NoOp"
+            purpose="Verifies OnResponse with unknown correlation ID is no-op (no exception)"
+            function="Calls OnResponse with random CorrelationId, asserts no exception and no callback" />
+      <test name="ProcessTimeouts_ThrowsWhenDisposed"
+            purpose="Verifies ProcessTimeouts throws ObjectDisposedException after Dispose"
+            function="Disposes correlator, calls ProcessTimeouts, asserts ObjectDisposedException" />
+      <test name="CancelRequest_ReturnsFalseForUnknownId"
+            purpose="Verifies CancelRequest returns false for non-existent correlation ID"
+            function="Calls CancelRequest with random GUID, asserts false returned" />
+      <test name="ClearPendingRequests_CancelsAll"
+            purpose="Verifies ClearPendingRequests invokes all callbacks with Cancelled reason"
+            function="Adds pending requests, calls ClearPendingRequests, verifies all callbacks fired with Cancelled" />
+      <test name="Dispose_CancelsAllPending"
+            purpose="Verifies Dispose cancels all pending requests with Cancelled reason"
+            function="Adds pending requests, disposes correlator, verifies callbacks fired with Cancelled" />
+      <test name="Dispose_Idempotent"
+            purpose="Verifies Dispose can be called multiple times"
+            function="Calls Dispose twice, asserts no exception" />
+      <test name="ExternalSendCallback_UsedWhenSet"
+            purpose="Verifies ExternalSendCallback is invoked instead of direct peer.Send when set"
+            function="Sets ExternalSendCallback, calls SendRequest, verifies callback invoked not peer.Send" />
+    </testClass>
+
+  </testProject>
+
+  <!-- ============================================================
+       DuneClient.Tests - Client connection management
+       Project: tests/DuneClient.Tests/DuneClient.Tests.csproj
+       References: DuneClient
+       ============================================================ -->
+
+  <testProject name="DuneClient.Tests" assembly="DuneClient.Tests">
+
+    <!-- DuneClient Lifecycle Tests -->
+    <testClass name="DuneClientLifecycleTests" category="Client">
+      <test name="Constructor_NullPacketRegistry_ThrowsArgumentNullException"
+            purpose="Verifies constructor throws when PacketRegistry is null"
+            function="Calls new DuneClient(null), asserts ArgumentNullException" />
+      <test name="Constructor_InitialStateIsDisconnected"
+            purpose="Verifies initial State is ConnectionState.Disconnected"
+            function="Creates client, asserts State == Disconnected" />
+      <test name="Connect_SetsStateToConnecting"
+            purpose="Verifies Connect immediately sets State to Connecting"
+            function="Calls Connect, asserts State == Connecting" />
+      <test name="Connect_NonExistentServer_FailsToFailedMaxRetries"
+            purpose="Verifies connection to non-existent server transitions to FailedMaxRetries when reconnect disabled"
+            function="Connects to unused port with reconnect disabled, waits for state change, asserts FailedMaxRetries" />
+      <test name="StateChanged_FiresOnTransition"
+            purpose="Verifies StateChanged event fires on state transitions"
+            function="Subscribes to StateChanged, calls Connect, verifies Connecting state received" />
+      <test name="Disconnect_SetsStateToDisconnected"
+            purpose="Verifies Disconnect sets State to Disconnected"
+            function="Calls Disconnect, asserts State == Disconnected" />
+      <test name="Dispose_Idempotent"
+            purpose="Verifies Dispose can be called multiple times"
+            function="Calls Dispose twice, asserts no exception" />
+      <test name="Connect_Disconnect_Connect_Cycle"
+            purpose="Verifies multiple connect/disconnect cycles work correctly"
+            function="Performs Disconnect-Connect-Disconnect-Connect cycle, verifies states" />
+      <test name="ReconnectPolicy_AccessibleAndSettable"
+            purpose="Verifies ReconnectPolicy property can be read and written"
+            function="Reads default policy, sets new policy, asserts values match" />
+      <test name="CurrentPeer_IsNullBeforeConnect"
+            purpose="Verifies CurrentPeer returns null before any connection"
+            function="Creates client, asserts CurrentPeer == null" />
+      <test name="PeerConnected_EventSubscribable"
+            purpose="Verifies PeerConnected event can be subscribed without error"
+            function="Subscribes to PeerConnected, asserts no exception" />
+      <test name="PeerDisconnected_EventSubscribable"
+            purpose="Verifies PeerDisconnected event can be subscribed without error"
+            function="Subscribes to PeerDisconnected, asserts no exception" />
+      <test name="Connect_AfterDispose_NoOp"
+            purpose="Verifies Connect after Dispose does nothing and state remains Disconnected"
+            function="Disposes client, calls Connect, asserts State == Disconnected" />
+      <test name="Disconnect_AfterDispose_NoOp"
+            purpose="Verifies Disconnect after Dispose does not throw"
+            function="Disposes client, calls Disconnect, asserts no exception" />
+      <test name="Dispose_WhenConnecting_NoException"
+            purpose="Verifies Dispose during connection attempt does not throw"
+            function="Starts Connect, immediately calls Dispose, asserts no exception" />
+      <test name="Reconnect_Disabled_GoesToFailedMaxRetries"
+            purpose="Verifies failed connection with reconnect disabled goes to FailedMaxRetries"
+            function="Connects with disabled reconnect, waits for terminal state, verifies state progression" />
+      <test name="Pipeline_StartsOnPeerConnected"
+            purpose="Verifies Pipeline.Start is called with managed peer when connection established"
+            function="Sets Pipeline property, connects, verifies pipeline started with correct peer" />
+      <test name="Pipeline_StopsOnDisconnect"
+            purpose="Verifies Pipeline.Stop is called when peer disconnects"
+            function="Sets Pipeline, connects then disconnects, verifies pipeline stopped" />
+      <test name="Correlator_CreatedOnConnect"
+            purpose="Verifies RequestCorrelator is created and accessible via Correlator property on connect"
+            function="Connects, asserts Correlator property non-null" />
+      <test name="Correlator_DisposedOnDisconnect"
+            purpose="Verifies correlator is disposed and cleared on disconnect"
+            function="Connects, disconnects, asserts Correlator property null" />
+      <test name="Correlator_OnConnectionLost_FailsPendingRequests"
+            purpose="Verifies correlator OnConnectionLost fails pending requests with ConnectionLost"
+            function="Connects, sends request, simulates disconnect, verifies callback gets ConnectionLost" />
+      <test name="ExternalSendCallback_RoutesThroughManagedPeer"
+            purpose="Verifies correlator ExternalSendCallback uses managed peer EnqueueSend"
+            function="Connects, sends request via correlator, verifies EnqueueSend called on managed peer" />
+      <test name="Reconnect_Enabled_RetriesWithBackoff"
+            purpose="Verifies reconnection attempts with exponential backoff when enabled"
+            function="Sets enabled reconnect policy, connects to unavailable server, verifies retry timing" />
+    </testClass>
+
+    <!-- DuneClientPipeline Tests -->
+    <testClass name="DuneClientPipelineTests" category="Client">
+      <test name="Start_NullManagedPeer_NoOp"
+            purpose="Verifies Start handles null managed peer gracefully"
+            function="Calls Start(null), verifies no exception" />
+      <test name="Start_ConfiguresManagedPeerWithTokenAndCallback"
+            purpose="Verifies Start calls ConfigurePipeline with cancellation token and StartSendLoop callback"
+            function="Starts pipeline with mock peer, verifies ConfigurePipeline called correctly" />
+      <test name="Start_WiresTransportEvents"
+            purpose="Verifies Start subscribes to OnPacketReceived and OnPacketReceiveFailed"
+            function="Starts pipeline, verifies transport event handlers attached" />
+      <test name="Start_ArmsInitialReceive"
+            purpose="Verifies Start calls ArmReceive on managed peer"
+            function="Starts pipeline, verifies ArmReceive called once" />
+      <test name="Start_LaunchesProcessTask"
+            purpose="Verifies Start launches the ProcessLoop task"
+            function="Starts pipeline, verifies process task running" />
+      <test name="OnPacketReceived_EnqueuesSegmentAndReArms"
+            purpose="Verifies OnPacketReceived enqueues segment to process channel and re-arms receive"
+            function="Invokes OnPacketReceived callback, verifies segment enqueued and ArmReceive called" />
+      <test name="OnPacketReceived_WhenDisconnected_ReleasesSegment"
+            purpose="Verifies OnPacketReceived releases segment if peer disconnected"
+            function="Disconnects peer, invokes callback, verifies segment released" />
+      <test name="OnReceiveFailed_ReArmsOnRecoverableError"
+            purpose="Verifies OnReceiveFailed re-arms receive for PoolExhausted and ReceiveAlreadyPending"
+            function="Invokes OnReceiveFailed with recoverable errors, verifies ArmReceive called" />
+      <test name="OnReceiveFailed_DoesNotReArmOnTerminalError"
+            purpose="Verifies OnReceiveFailed does not re-arm for terminal errors"
+            function="Invokes OnReceiveFailed with socket error, verifies ArmReceive NOT called" />
+      <test name="ProcessLoop_DeserializesAndInvokesHandler"
+            purpose="Verifies ProcessLoop decrypts/deserializes packets and invokes PacketHandler"
+            function="Enqueues encrypted segment, verifies handler invoked with decrypted packet" />
+      <test name="ProcessLoop_HandlesDeserializeFailure"
+            purpose="Verifies ProcessLoop handles deserialize failures gracefully"
+            function="Enqueues invalid segment, verifies no crash and segment released" />
+      <test name="Stop_UnwiresTransportEvents"
+            purpose="Verifies Stop unsubscribes from transport events"
+            function="Starts then stops pipeline, verifies event handlers removed" />
+      <test name="Stop_CompletesProcessChannel"
+            purpose="Verifies Stop completes the process channel"
+            function="Stops pipeline, verifies channel writer completed" />
+      <test name="Stop_CancelsCancellationToken"
+            purpose="Verifies Stop cancels the pipeline cancellation token"
+            function="Stops pipeline, verifies token cancelled" />
+      <test name="Stop_Idempotent"
+            purpose="Verifies Stop can be called multiple times"
+            function="Calls Stop twice, verifies no exception" />
+      <test name="Dispose_StopsPipeline"
+            purpose="Verifies Dispose calls Stop"
+            function="Starts pipeline, disposes, verifies pipeline stopped" />
+      <test name="Dispose_Idempotent"
+            purpose="Verifies Dispose can be called multiple times"
+            function="Disposes pipeline twice, verifies no exception" />
+    </testClass>
+
+  </testProject>
+
+  <!-- ============================================================
+       DuneServer.Tests - Server peer/session management & pipeline
+       Project: tests/DuneServer.Tests/DuneServer.Tests.csproj
+       References: DuneServer
+       ============================================================ -->
+
+  <testProject name="DuneServer.Tests" assembly="DuneServer.Tests">
+
+    <!-- DuneSession Tests -->
+    <testClass name="DuneSessionTests" category="Server.Session">
+      <test name="Constructor_Defaults"
+            purpose="Verifies constructor sets name, Created state, empty peers, non-empty metadata, unique SessionId"
+            function="Creates session, asserts all default values" />
+      <test name="Activate_TransitionsToActive"
+            purpose="Verifies Activate transitions state to Active"
+            function="Creates session, calls Activate, asserts State == Active" />
+      <test name="End_TransitionsToEnding"
+            purpose="Verifies End transitions state to Ending"
+            function="Creates session, calls End, asserts State == Ending" />
+      <test name="Destroy_TransitionsToDestroyedAndFiresEvent"
+            purpose="Verifies Destroy transitions to Destroyed and fires SessionDestroyed"
+            function="Subscribes to SessionDestroyed, calls Destroy, asserts state and event fired" />
+      <test name="StateChanged_OnlyOnValueChange"
+            purpose="Verifies StateChanged event only fires when state actually changes"
+            function="Calls Activate twice, asserts event fired only once" />
+      <test name="AddPeer_FiresPeerJoined"
+            purpose="Verifies AddPeer adds peer and fires PeerJoined"
+            function="Adds peer, asserts peer in session and PeerJoined fired with correct peer" />
+      <test name="AddPeer_Duplicate_NoSecondFire"
+            purpose="Verifies adding same peer twice only fires PeerJoined once"
+            function="Adds same peer twice, asserts PeerJoined fired once and PeerCount=1" />
+      <test name="RemovePeer_Success"
+            purpose="Verifies RemovePeer removes peer and fires PeerLeft"
+            function="Adds then removes peer, asserts removal successful and PeerLeft fired" />
+      <test name="RemovePeer_NotMember"
+            purpose="Verifies RemovePeer returns false and does not fire PeerLeft for non-member"
+            function="Removes peer not in session, asserts false returned and PeerLeft not fired" />
+      <test name="Peers_IterationDuringMutationIsSafe"
+            purpose="Verifies the Peers collection (a live ConcurrentDictionary.Values view) enumerates without throwing under concurrent add/remove"
+            function="Iterates Peers while concurrently adding/removing peers; asserts enumeration completes and every yielded peer is a member at moment of access (does not assert a stable snapshot, since the property returns a live view by design)" />
+      <test name="Dispose_CallsDestroy"
+            purpose="Verifies Dispose transitions state to Destroyed"
+            function="Creates session, calls Dispose, asserts State == Destroyed" />
+      <test name="StateTransition_CreatedToDestroyed_Directly"
+            purpose="Verifies session can go directly from Created to Destroyed"
+            function="Creates session, calls Destroy without Activate, asserts State == Destroyed" />
+      <test name="Metadata_PersistsCustomValues"
+            purpose="Verifies constructor metadata parameter populates Metadata dictionary"
+            function="Creates session with metadata, asserts values accessible" />
+      <test name="ContainsPeer_ReturnsTrueForMember"
+            purpose="Verifies ContainsPeer returns true for peer in session"
+            function="Adds peer, calls ContainsPeer, asserts true" />
+      <test name="ContainsPeer_ReturnsFalseForNonMember"
+            purpose="Verifies ContainsPeer returns false for peer not in session"
+            function="Calls ContainsPeer with random GUID, asserts false" />
+      <test name="PeerCount_ReflectsActualCount"
+            purpose="Verifies PeerCount matches actual number of peers"
+            function="Adds/removes peers, asserts PeerCount matches" />
+    </testClass>
+
+    <!-- DunePeerManager Tests -->
+    <testClass name="DunePeerManagerTests" category="Server.PeerManager">
+      <test name="AddPeer_FiresPeerConnected"
+            purpose="Verifies AddPeer adds peer and fires PeerConnected"
+            function="Adds peer, asserts PeerConnected fired with correct peer and PeerCount=1" />
+      <test name="RemovePeer_FiresPeerDisconnected"
+            purpose="Verifies RemovePeer removes peer and fires PeerDisconnected with reason"
+            function="Adds then removes peer, asserts PeerDisconnected fired with DisconnectReason.None" />
+      <test name="RemovePeer_NotMember"
+            purpose="Verifies RemovePeer does nothing for non-member peer"
+            function="Removes unknown peer, asserts PeerDisconnected not fired and PeerCount=0" />
+      <test name="Peers_IterationDuringMutationIsSafe"
+            purpose="Verifies the Peers collection enumerates without throwing under concurrent add/remove"
+            function="Iterates Peers while concurrently adding/removing peers; asserts enumeration completes and yielded peers are members at moment of access (live view, not a snapshot)" />
+      <test name="DisconnectPeer_ByGuid"
+            purpose="Verifies DisconnectPeer finds peer by ID, disconnects, disposes, and removes"
+            function="Adds peer, calls DisconnectPeer with ID, asserts peer disconnected, disposed, and removed" />
+      <test name="DisconnectPeer_NotFound_NoOp"
+            purpose="Verifies DisconnectPeer with unknown ID does not throw"
+            function="Calls DisconnectPeer with random GUID, asserts no exception" />
+      <test name="FindByPredicate_Match"
+            purpose="Verifies FindByPredicate returns first matching peer"
+            function="Adds peer, searches by PeerId, asserts correct peer returned" />
+      <test name="FindByPredicate_NoMatch"
+            purpose="Verifies FindByPredicate returns null when no match"
+            function="Adds peer, searches by different ID, asserts null returned" />
+      <test name="FindByPredicateAll_ReturnsAllMatches"
+            purpose="Verifies FindByPredicateAll returns all matching peers"
+            function="Adds two connected peers, searches IsConnected=true, asserts both returned" />
+      <test name="Dispose_DisposesAllPeers"
+            purpose="Verifies Dispose calls Dispose on all managed peers"
+            function="Adds peer, disposes manager, asserts peer disposed" />
+      <test name="AddPeer_DuplicateBehavior"
+            purpose="Verifies duplicate AddPeer is ignored and PeerConnected fires only once"
+            function="Adds same peer twice, asserts PeerCount=1 and PeerConnected fired once" />
+      <test name="ConcurrentAddRemoveFind_NoExceptions"
+            purpose="Verifies thread-safety under concurrent add/remove/find operations (STRESS test; gate behind [Trait(Category,long-running)] so it is opt-out in fast CI)"
+            function="Runs 3 parallel tasks (add, remove, find) for a bounded window (default ~3s, extend to 30s only as an opt-in long-running variant), asserts no exceptions, no duplicate peer additions, and PeerCount consistent across tasks" />
+      <test name="GetPeer_ReturnsPeerById"
+            purpose="Verifies GetPeer returns correct peer for known ID"
+            function="Adds peer, calls GetPeer with ID, asserts correct peer returned" />
+      <test name="GetPeer_ReturnsNullForUnknownId"
+            purpose="Verifies GetPeer returns null for unknown ID"
+            function="Calls GetPeer with random GUID, asserts null" />
+      <test name="NotifyPeerDisconnected_InternalMethod"
+            purpose="Verifies internal NotifyPeerDisconnected fires PeerDisconnected with specific reason"
+            function="Calls NotifyPeerDisconnected directly via InternalsVisibleTo grant to DuneServer.Tests (prefer over reflection); verifies PeerDisconnected fires with the supplied reason" />
+      <test name="PeerCount_ReflectsActualCount"
+            purpose="Verifies PeerCount property matches actual peer count"
+            function="Adds/removes peers, asserts PeerCount accurate" />
+    </testClass>
+
+    <!-- DuneSessionManager Tests -->
+    <testClass name="DuneSessionManagerTests" category="Server.SessionManager">
+      <test name="Create_FiresSessionCreated"
+            purpose="Verifies Create adds session and fires SessionCreated"
+            function="Calls Create, asserts SessionCreated fired and session returned" />
+      <test name="Destroy_RemovesSession"
+            purpose="Verifies Destroy removes session from manager"
+            function="Creates session, destroys it, asserts GetSession returns null" />
+      <test name="AddPeerToSession_AddsPeer"
+            purpose="Verifies AddPeerToSession adds peer to session and updates reverse mapping"
+            function="Creates session, adds peer, asserts peer in session and GetSessionForPeer returns session" />
+      <test name="AddPeerToSession_MoveFromOtherSession"
+            purpose="Verifies AddPeerToSession moves peer from old session and fires PeerMoved"
+            function="Adds peer to session A, then to session B, asserts moved and PeerMoved fired" />
+      <test name="AddPeerToSession_PeerNotFound_NoOp"
+            purpose="Verifies AddPeerToSession with unknown peer ID does nothing"
+            function="Calls AddPeerToSession with random GUID, asserts no exception" />
+      <test name="RemovePeerFromSession_RemovesPeer"
+            purpose="Verifies RemovePeerFromSession removes peer and clears mapping"
+            function="Adds peer to session, removes it, asserts peer removed and GetSessionForPeer returns null" />
+      <test name="MovePeer_MovesPeer"
+            purpose="Verifies MovePeer moves peer between sessions and fires PeerMoved"
+            function="Adds peer to session A, moves to B, asserts moved and PeerMoved fired with correct sessions" />
+      <test name="GetSessionForPeer_Unmapped"
+            purpose="Verifies GetSessionForPeer returns null for peer not in any session"
+            function="Calls GetSessionForPeer with random GUID, asserts null" />
+      <test name="GetSession_ReturnsSessionById"
+            purpose="Verifies GetSession returns correct session by ID"
+            function="Creates session, calls GetSession with ID, asserts correct session; unknown ID returns null" />
+      <test name="Sessions_IterationDuringMutationIsSafe"
+            purpose="Verifies the Sessions collection enumerates without throwing under concurrent create/destroy"
+            function="Iterates Sessions while concurrently creating/destroying sessions; asserts enumeration completes and yielded sessions are members at moment of access (live view, not a snapshot)" />
+      <test name="SessionCount_ReflectsActualCount"
+            purpose="Verifies SessionCount matches number of sessions"
+            function="Creates multiple sessions, asserts count increments correctly" />
+      <test name="Dispose_ClearsAllSessions"
+            purpose="Verifies Dispose destroys all sessions and clears collections"
+            function="Creates sessions, disposes manager, asserts Sessions empty" />
+      <test name="Create_WithMetadata"
+            purpose="Verifies Create with metadata parameter populates session Metadata"
+            function="Creates session with metadata dict, asserts values accessible in session.Metadata" />
+      <test name="Destroy_NonExistent_NoOp"
+            purpose="Verifies Destroy with non-existent session ID does not throw"
+            function="Calls Destroy with random GUID, asserts no exception" />
+      <test name="GetSessionByName_ReturnsCorrectSession"
+            purpose="Verifies GetSessionByName finds session by name"
+            function="Creates sessions with different names, searches by name, asserts correct session" />
+      <test name="GetSessionByName_ReturnsNullForUnknown"
+            purpose="Verifies GetSessionByName returns null for unknown name"
+            function="Searches for non-existent name, asserts null" />
+      <test name="SessionCreatedEvent_FiredOnCreate"
+            purpose="Verifies SessionCreated event fires with new session"
+            function="Subscribes to SessionCreated, creates session, verifies event fired" />
+      <test name="SessionDestroyedEvent_FiredOnDestroy"
+            purpose="Verifies SessionDestroyed event fires when session destroyed"
+            function="Subscribes to SessionDestroyed, destroys session, verifies event fired" />
+      <test name="PeerMovedEvent_FiredOnMove"
+            purpose="Verifies PeerMoved fires with peer, old session, new session"
+            function="Moves peer, verifies event args correct" />
+      <test name="ConcurrentSessionOperations_NoExceptions"
+            purpose="Verifies thread-safety under concurrent session create/destroy/peer operations"
+            function="Runs parallel tasks creating/destroying sessions and moving peers" />
+    </testClass>
+
+    <!-- DuneServerPipeline Tests -->
+    <testClass name="DuneServerPipelineTests" category="Server.Pipeline">
+      <test name="Constructor_CreatesChannelsAndTasks"
+            purpose="Verifies constructor initializes all channels and task array"
+            function="Creates pipeline, verifies internal channels non-null" />
+      <test name="Start_LaunchesFourTasks"
+            purpose="Verifies Start launches the 4 worker tasks: Connection (which also drives the accept loop via the accept semaphore), Serialization, Processing, Supervisor"
+            function="Starts pipeline, verifies _pipelineTasks array has 4 non-null tasks; note DuneServer.cs comments call this a '5-thread pipeline' because the accept loop runs on the Connection worker, but only 4 tasks are stored" />
+      <test name="Start_WiresPeerServerEvents"
+            purpose="Verifies Start subscribes to PeerServer OnPeerConnected and OnAcceptFailed"
+            function="Starts pipeline, verifies event handlers attached" />
+      <test name="Start_PrimesAcceptSemaphore"
+            purpose="Verifies Start releases accept semaphore to prime connection loop"
+            function="Starts pipeline, verifies semaphore count allows first accept" />
+      <test name="StopAsync_CancelsTokenAndCompletesChannels"
+            purpose="Verifies StopAsync cancels shutdown token and completes all producer channels"
+            function="Starts pipeline, stops it, verifies token cancelled and channels completed" />
+      <test name="StopAsync_WaitsForAllTasks"
+            purpose="Verifies StopAsync awaits all pipeline tasks completion"
+            function="Starts pipeline, stops it, verifies all tasks completed" />
+      <test name="EnqueueDeserialize_WritesToDeserializeChannel"
+            purpose="Verifies EnqueueDeserialize writes peerId+segment to deserialize channel"
+            function="Calls EnqueueDeserialize, verifies item in channel" />
+      <test name="EnqueueSerialize_WritesToSerializeChannel"
+            purpose="Verifies EnqueueSerialize writes peerId+packet to serialize channel"
+            function="Calls EnqueueSerialize, verifies item in channel" />
+      <test name="RequestReceiveArm_WritesToSupervisorChannel"
+            purpose="Verifies RequestReceiveArm writes ReArmReceive work to supervisor channel"
+            function="Calls RequestReceiveArm, verifies SupervisorWork with ReArmReceive in channel" />
+      <test name="WirePeer_ConfiguresPeerWithTokenAndCallback"
+            purpose="Verifies WirePeer calls ConfigurePipeline with shutdown token and supervisor callback"
+            function="Calls WirePeer with mock peer, verifies ConfigurePipeline called correctly" />
+      <test name="GetOrCreateCorrelator_CreatesCorrelatorForPeer"
+            purpose="Verifies GetOrCreateCorrelator creates RequestCorrelator for peer"
+            function="Calls GetOrCreateCorrelator, verifies correlator created and cached" />
+      <test name="GetOrCreateCorrelator_ReturnsExistingCorrelator"
+            purpose="Verifies subsequent calls return same correlator instance"
+            function="Calls twice, asserts same instance returned" />
+      <test name="GetOrCreateCorrelator_WiresExternalSendCallback"
+            purpose="Verifies correlator ExternalSendCallback routes to EnqueueSerialize"
+            function="Gets correlator, invokes ExternalSendCallback, verifies EnqueueSerialize called" />
+      <test name="RemoveCorrelator_RemovesAndDisposesCorrelator"
+            purpose="Verifies RemoveCorrelator removes from dictionary and disposes"
+            function="Gets correlator, removes it, verifies removed and disposed" />
+    </testClass>
+
+    <!-- Connection Thread (Task 0) Tests -->
+    <testClass name="ConnectionThreadTests" category="Server.Pipeline.Connection">
+      <test name="ConnectionThreadLoop_AcceptsConnections"
+            purpose="Verifies connection thread loops accepting connections"
+            function="Starts pipeline, triggers accept, verifies PeerServer.AcceptConnection called" />
+      <test name="ConnectionThreadLoop_HandlesAcceptFailure"
+            purpose="Verifies accept failure releases semaphore and retries after delay"
+            function="Mocks PeerServer to throw on AcceptConnection, verifies semaphore released and retry" />
+      <test name="ConnectionThreadLoop_CancellationStopsLoop"
+            purpose="Verifies cancellation token stops connection loop"
+            function="Cancels token, verifies loop exits cleanly" />
+    </testClass>
+
+    <!-- Serialization Thread (Task 1) Tests -->
+    <testClass name="SerializationThreadTests" category="Server.Pipeline.Serialization">
+      <test name="SerializationThreadLoop_ProcessesInbound"
+            purpose="Verifies inbound segments decrypted/deserialized and sent to process channel"
+            function="Enqueues segment, verifies ProcessInbound called and packet enqueued to process channel" />
+      <test name="SerializationThreadLoop_ProcessesOutbound"
+            purpose="Verifies outbound packets serialized and sent to peer EnqueueSend"
+            function="Enqueues packet, verifies ProcessOutbound called and peer.EnqueueSend invoked" />
+      <test name="SerializationThreadLoop_HandlesDeserializeFailure"
+            purpose="Verifies deserialize failure releases segment and logs error"
+            function="Enqueues invalid segment, verifies segment released and error logged" />
+      <test name="SerializationThreadLoop_HandlesSerializeFailure"
+            purpose="Verifies serialize failure triggers OnSerializeFailed and packet dropped"
+            function="Enqueues packet that fails serialization, verifies peer event fired" />
+      <test name="SerializationThreadLoop_DrainsOnShutdown"
+            purpose="Verifies remaining items drained and released on shutdown"
+            function="Enqueues items, stops pipeline, verifies segments released" />
+    </testClass>
+
+    <!-- Processing Thread (Task 2) Tests -->
+    <testClass name="ProcessingThreadTests" category="Server.Pipeline.Processing">
+      <test name="ProcessingThreadLoop_DispatchesPackets"
+            purpose="Verifies packets dispatched to correlator or handler"
+            function="Enqueues packet, verifies ProcessPacket called" />
+      <test name="ProcessingThreadLoop_CorrelatedPacketsToCorrelator"
+            purpose="Verifies ICorrelatedPacket responses routed to correlator"
+            function="Enqueues correlated packet, verifies correlator.OnResponse called" />
+      <test name="ProcessingThreadLoop_NonCorrelatedToHandler"
+            purpose="Verifies non-correlated packets invoke registered handler"
+            function="Enqueues plain packet, verifies handler invoked" />
+      <test name="ProcessingThreadLoop_PacketHandlerExtensionPoint"
+            purpose="Verifies HandlePacket extension point can intercept packets"
+            function="Creates pipeline with packetHandler returning true, verifies handler NOT invoked" />
+      <test name="ProcessingThreadLoop_TimeoutSweepsCorrelators"
+            purpose="Verifies periodic ProcessTimeouts called on all correlators (deterministic via injectable now)"
+            function="Drive the pipeline's timeout sweep with a controlled now value, verifies each peer's correlator.ProcessTimeouts(now) is invoked and expired requests are failed with Timeout" />
+      <test name="ProcessingThreadLoop_CancellationStopsLoop"
+            purpose="Verifies cancellation stops processing loop"
+            function="Cancels token, verifies loop exits" />
+    </testClass>
+
+    <!-- Supervisor Thread (Task 3) Tests -->
+    <testClass name="SupervisorThreadTests" category="Server.Pipeline.Supervisor">
+      <test name="SupervisorLoop_ReArmsReceiveOnWork"
+            purpose="Verifies ReArmReceive work item calls managedPeer.ArmReceive"
+            function="Enqueues ReArmReceive work, verifies ArmReceive called on peer" />
+      <test name="SupervisorLoop_StartsSendLoopOnWork"
+            purpose="Verifies StartSendLoop work item calls managedPeer.StartSendLoop"
+            function="Enqueues StartSendLoop work, verifies StartSendLoop called on peer" />
+      <test name="SupervisorLoop_IgnoresDisconnectedPeers"
+            purpose="Verifies supervisor skips work for disconnected/missing peers"
+            function="Enqueues work for disconnected peer, verifies no action taken" />
+      <test name="SupervisorLoop_CancellationStopsLoop"
+            purpose="Verifies cancellation stops supervisor loop"
+            function="Cancels token, verifies loop exits" />
+      <test name="SupervisorLoop_NeverPolls"
+            purpose="Verifies supervisor uses WaitToReadAsync (no polling)"
+            function="Verifies no busy-wait or polling in supervisor implementation" />
+    </testClass>
+
+    <!-- DuneServer Facade Tests -->
+    <testClass name="DuneServerFacadeTests" category="Server.Facade">
+      <test name="Constructor_DefaultSessionCreated"
+            purpose="Verifies constructor creates default session named default and activates it"
+            function="Creates server, asserts server.SessionManager.SessionCount=1, server.DefaultSession.Name=default and State=Active" />
+      <test name="Dispose_Idempotent"
+            purpose="Verifies Dispose can be called multiple times"
+            function="Disposes server twice, asserts no exception" />
+      <test name="CreateSession_AddsCustomSession"
+            purpose="Verifies Create adds session and increments count"
+            function="Creates server, calls Create(custom), asserts server.SessionManager.SessionCount=2 and new session Name matches" />
+      <test name="DestroySession_RemovesSession"
+            purpose="Verifies Destroy removes session and decrements count"
+            function="Creates session, destroys it, asserts server.SessionManager.SessionCount=1 (default remains)" />
+      <test name="PeerEvents_Wired"
+            purpose="Verifies PeerManager events subscribable"
+            function="Subscribes to PeerConnected/PeerDisconnected, asserts no exception" />
+      <test name="SessionEvents_Wired"
+            purpose="Verifies SessionManager events subscribable"
+            function="Subscribes to SessionCreated/SessionDestroyed/PeerMoved, asserts no exception" />
+      <test name="StartListening_AndStopListening"
+            purpose="Verifies StartListening/StopListening control PeerServer listening state"
+            function="Starts listening, asserts server.PeerServer.IsListening=true; stops, asserts server.PeerServer.IsListening=false (facade does not re-expose IsListening)" />
+      <test name="ExposesManagersDirectly"
+            purpose="Verifies PeerServer, PeerManager, SessionManager exposed as public properties"
+            function="Creates server, asserts all three managers accessible and functional" />
+      <test name="StartPipeline_StartsPipeline"
+            purpose="Verifies StartPipeline calls pipeline.Start"
+            function="Creates server, calls StartPipeline, verifies pipeline tasks running" />
+      <test name="Stop_CancelsShutdownToken"
+            purpose="Verifies Stop cancels shutdown cancellation token"
+            function="Uses a test-only derived DuneServer subclass to access protected ShutdownWaitHandle; calls Stop, verifies handle signaled, otherwise observes shutdown via server.Pipeline/PeerServer post-states" />
+      <test name="DisconnectPeer_DelegatesToPeerManager"
+            purpose="Verifies DisconnectPeer calls PeerManager.DisconnectPeer"
+            function="Calls DisconnectPeer, verifies peer disconnected" />
+      <test name="AddPeerToSession_DelegatesToSessionManager"
+            purpose="Verifies AddPeerToSession calls SessionManager.AddPeerToSession"
+            function="Adds peer to session via facade, verifies peer in session" />
+      <test name="RemovePeerFromSession_DelegatesToSessionManager"
+            purpose="Verifies RemovePeerFromSession calls SessionManager.RemovePeerFromSession"
+            function="Removes peer via facade, verifies peer removed from session" />
+      <test name="MovePeer_DelegatesToSessionManager"
+            purpose="Verifies MovePeer calls SessionManager.MovePeer"
+            function="Moves peer via facade, verifies peer in new session" />
+      <test name="GetSessionForPeer_DelegatesToSessionManager"
+            purpose="Verifies GetSessionForPeer calls SessionManager.GetSessionForPeer"
+            function="Calls facade method, verifies correct session returned" />
+      <test name="GetSession_DelegatesToSessionManager"
+            purpose="Verifies GetSession calls SessionManager.GetSession"
+            function="Calls facade method, verifies correct session returned" />
+      <test name="OnServerPeerConnected_CreatesManagedPeerAndWiresPipeline"
+            purpose="Verifies peer connection creates DuneManagedPeer, adds to managers, wires pipeline, creates correlator"
+            function="Triggers OnPeerConnected, verifies all wiring steps completed" />
+      <test name="WirePeerCallbacks_CallbackChainedReceive"
+            purpose="Verifies OnPacketReceived callback enqueues to pipeline and re-arms receive"
+            function="Invokes callback, verifies EnqueueDeserialize and ArmReceive called" />
+      <test name="WirePeerCallbacks_ReceiveFailedReArmsViaSupervisor"
+            purpose="Verifies OnPacketReceiveFailed calls RequestReceiveArm for recoverable errors"
+            function="Invokes callback with recoverable error, verifies RequestReceiveArm called" />
+      <test name="WirePeerCallbacks_DisconnectedCleansUp"
+            purpose="Verifies OnDisconnected removes peer, removes correlator, notifies peer manager"
+            function="Invokes disconnect callback, verifies cleanup steps" />
+      <test name="HandlePacket_ExtensionPoint"
+            purpose="Verifies derived classes can override HandlePacket to intercept packets"
+            function="Creates derived server overriding HandlePacket, sends packet, verifies override called" />
+      <test name="EnqueueResponse_RoutesToPipeline"
+            purpose="Verifies EnqueueResponse calls pipeline.EnqueueSerialize"
+            function="Calls EnqueueResponse, verifies pipeline serialize channel receives packet" />
+    </testClass>
+
+    <!-- DuneManagedPeer Server Integration Tests -->
+    <testClass name="DuneManagedPeerServerIntegrationTests" category="Server.PeerIntegration">
+      <test name="EnqueueSend_WakesSupervisorViaPipelineCallback"
+            purpose="Verifies EnqueueSend invokes pipeline supervisor notification callback"
+            function="Creates peer wired to pipeline, calls EnqueueSend, verifies supervisor channel receives StartSendLoop" />
+      <test name="ArmReceive_CalledByPipelineOnReceive"
+            purpose="Verifies pipeline OnPacketReceived callback calls ArmReceive"
+            function="Simulates packet received, verifies ArmReceive called on managed peer" />
+      <test name="SendLoopCoreAsync_RespectsSingleFlight"
+            purpose="Verifies send loop respects transport single-flight contract"
+            function="Mocks transport to track concurrent sends, verifies only one in-flight at a time" />
+      <test name="SendLoopCoreAsync_RetriesTransientErrors"
+            purpose="Verifies send loop retries SendAlreadyPending and PoolExhausted with backoff"
+            function="Mocks transport to return transient errors, verifies retry count and delay" />
+      <test name="SendLoopCoreAsync_StopsOnTerminalError"
+            purpose="Verifies send loop stops and releases segment on terminal error"
+            function="Mocks transport to return terminal error, verifies loop stops and segment released" />
+      <test name="SendLoopCoreAsync_DrainsQueueOnDisconnect"
+            purpose="Verifies send loop drains remaining queue when peer disconnects"
+            function="Enqueues multiple items, disconnects peer, verifies all segments released" />
+      <test name="ConfigurePipeline_BeforeEnqueueSend"
+            purpose="Verifies ConfigurePipeline must be called before EnqueueSend for supervisor wake"
+            function="Calls EnqueueSend before ConfigurePipeline, verifies no supervisor wake (or handles gracefully)" />
+      <test name="Dispose_DrainsOutboundQueue"
+            purpose="Verifies Dispose releases all queued segments"
+            function="Enqueues items, disposes peer, verifies all segments released" />
+    </testClass>
+
+  </testProject>
+
+</testManifest>

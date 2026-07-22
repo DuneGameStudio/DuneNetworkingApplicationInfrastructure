@@ -25,6 +25,7 @@ namespace DuneClient
         private readonly PeerClient _peerClient;
         private DuneManagedPeer? _currentPeerClientPeer;
         private DuneClientPipeline? _pipeline;
+        private DuneApplication.RequestResponse.RequestCorrelator? _currentCorrelator;
         private readonly object _lock = new object();
         private ConnectionState _state;
         private int _disposed;
@@ -65,6 +66,14 @@ namespace DuneClient
                     return _currentPeerClientPeer;
             }
         }
+
+        /// <summary>
+        /// Gets the request correlator for the current connection, or null if not connected.
+        /// Outbound requests sent via the correlator are routed through the managed peer's
+        /// ordered, single-flight send queue.
+        /// </summary>
+        public DuneApplication.RequestResponse.RequestCorrelator? Correlator
+            => Volatile.Read(ref _currentCorrelator);
 
         /// <summary>
         /// Gets or sets the client receive pipeline.
@@ -158,13 +167,29 @@ namespace DuneClient
                     }
                     // Stop pipeline on disconnect
                     _pipeline?.Stop();
+                    // Fail and clear the correlator so pending requests report ConnectionLost.
+                    var corr = Interlocked.Exchange(ref _currentCorrelator, null);
+                    corr?.OnConnectionLost();
+                    corr?.Dispose();
                     State = ConnectionState.Disconnected;
                     PeerDisconnected?.Invoke(SocketError.Success);
                 };
             }
 
-            // Start pipeline if configured
-            _pipeline?.Start(peer);
+            // Create a per-connection request correlator whose outbound sends route through the
+            // managed peer's ordered, single-flight send queue (symmetric with the server).
+            var correlator = new DuneApplication.RequestResponse.RequestCorrelator(managed.Peer);
+            correlator.ExternalSendCallback = packet =>
+            {
+                var segment = managed.Peer.SerializeAndEncrypt(packet);
+                if (segment.SegmentIndex != 0)
+                    managed.EnqueueSend(packet, segment, ((DunePresentation.Packet.Interfaces.IPacket)packet).PacketSize);
+                // On serialize failure the peer fires OnSerializeFailed; segment already released.
+            };
+            Volatile.Write(ref _currentCorrelator, correlator);
+
+            // Start pipeline if configured (pipeline arms receive + runs the process loop).
+            _pipeline?.Start(managed);
 
             State = ConnectionState.Connected;
             PeerConnected?.Invoke(managed);
@@ -261,6 +286,10 @@ namespace DuneClient
                 }
                 _reconnectAttempts = 0;
             }
+            // Clear and dispose the correlator so pending requests fail with ConnectionLost.
+            var correlator = Interlocked.Exchange(ref _currentCorrelator, null);
+            correlator?.OnConnectionLost();
+            correlator?.Dispose();
             State = ConnectionState.Disconnected;
         }
 
@@ -286,6 +315,9 @@ namespace DuneClient
                     _currentPeerClientPeer = null;
                 }
             }
+            // Clear and dispose any active correlator.
+            var correlator = Interlocked.Exchange(ref _currentCorrelator, null);
+            correlator?.Dispose();
         }
     }
 }
