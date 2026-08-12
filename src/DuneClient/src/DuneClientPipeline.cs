@@ -1,5 +1,4 @@
 using System;
-using System.Diagnostics;
 using System.Threading;
 using System.Threading.Channels;
 using System.Threading.Tasks;
@@ -7,6 +6,7 @@ using DuneApplication.Peer;
 using DunePresentation.Packet.Interfaces;
 using DunePresentation.Peer.Interfaces;
 using DuneTransport.BufferManager;
+
 using DuneTransport.Transport;
 using DuneTransport.Transport.Interface;
 
@@ -62,15 +62,12 @@ namespace DuneClient
             _peer = managedPeer.Peer;
             _managedPeer = managedPeer;
 
-            // Wire the managed peer into the supervisor-less client model: provide the pipeline
-            // token and a send-work callback. The client has no supervisor thread, but the send
-            // loop is self-starting on EnqueueSend via a no-op notification (the loop starts
-            // itself through the peer's StartSendLoop guarded flag). We pass a callback that
-            // directly starts the loop — equivalent to the supervisor's StartSend path.
-            managedPeer.ConfigurePipeline(_cts.Token, p => p.StartSendLoop());
+            // Wire the managed peer: provide the pipeline token. The send loop is
+            // callback-chained — EnqueueSend arms directly, no supervisor needed.
+            managedPeer.ConfigurePipeline(_cts.Token);
 
-            _processChannel = Channel.CreateUnbounded<Segment>(
-                new UnboundedChannelOptions { SingleReader = true, SingleWriter = false });
+            _processChannel = Channel.CreateBounded<Segment>(new BoundedChannelOptions(1024)
+                { SingleReader = true, SingleWriter = false, FullMode = BoundedChannelFullMode.Wait });
 
             var transport = _peer.Connection.Transport;
 
@@ -86,8 +83,12 @@ namespace DuneClient
 
         private void OnPacketReceived(ITransport transport, Segment segment)
         {
-            // Enqueue to the process thread, then re-arm the next receive (callback-chained).
-            _processChannel?.Writer.TryWrite(segment);
+            if (_processChannel == null ||
+                !_processChannel.Writer.TryWrite(segment))
+            {
+                segment.Release();  // Channel completed or null — release pooled segment
+                return;
+            }
             if (_managedPeer != null && _managedPeer.IsConnected)
                 _managedPeer.ArmReceive();
         }
@@ -160,16 +161,21 @@ namespace DuneClient
                     transport.OnPacketReceived -= OnPacketReceived;
                     transport.OnPacketReceiveFailed -= OnReceiveFailed;
                 }
-                catch (Exception ex)
-                {
-                    Debug.WriteLine($"DuneClientPipeline.Stop | {ex.Message}", "error");
-                }
+                catch { }
             }
 
             _processChannel?.Writer.Complete();
             _cts.Cancel();
             _peer = null;
             _managedPeer = null;
+        }
+
+        /// <summary>Stops the pipeline and awaits the process loop to exit. Idempotent.</summary>
+        public async Task StopAsync()
+        {
+            Stop();
+            if (_processTask != null)
+                await _processTask.ConfigureAwait(false);
         }
 
         public void Dispose()

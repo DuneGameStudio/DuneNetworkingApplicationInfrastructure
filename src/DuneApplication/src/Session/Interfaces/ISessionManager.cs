@@ -34,9 +34,8 @@ namespace DuneApplication.Session.Interfaces
         /// Creates a new session with the given name.
         /// </summary>
         /// <param name="name">The display name for the session.</param>
-        /// <param name="metadata">Optional metadata to attach to the session.</param>
         /// <returns>The created session.</returns>
-        ISession Create(string name, IDictionary<string, object?>? metadata = null);
+        ISession Create(string name);
 
         /// <summary>
         /// Destroys the specified session.

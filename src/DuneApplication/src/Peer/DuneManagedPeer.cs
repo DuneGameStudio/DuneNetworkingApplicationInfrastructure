@@ -1,6 +1,5 @@
 using System;
 using System.Collections.Generic;
-using System.Diagnostics;
 using System.Threading;
 using System.Threading.Channels;
 using System.Threading.Tasks;
@@ -13,23 +12,22 @@ using DuneTransport.Transport.Interface;
 namespace DuneApplication.Peer
 {
     /// <summary>
-    /// Managed peer implementation that wraps an <see cref="IPeer"/> with identity, metadata,
+    /// Managed peer implementation that wraps an <see cref="IPeer"/> with identity
     /// and the callback-chained send/receive loops.
     /// </summary>
     /// <remarks>
     /// <para>
-    /// The send loop drains a per-peer bounded outbound queue and transmits packets one at a
-    /// time, awaiting <c>Transport.OnPacketSent</c> between sends. This preserves per-peer
-    /// send ordering and respects the transport's single-flight contract
-    /// (<c>TransportError.SendAlreadyPending</c>). The loop self-terminates when the queue
-    /// drains and is restarted by the owning pipeline's supervisor on demand — so no Task
-    /// lingers while the peer is idle.
+    /// Both send and receive are SAEA callback-chained. <see cref="ArmReceive"/> is called by
+    /// the supervisor (or on connect) to start the receive loop; while data flows, the
+    /// <c>OnPacketReceived</c> callback re-arms immediately. A recoverable failure stops the
+    /// loop and the supervisor re-arms on demand.
     /// </para>
     /// <para>
-    /// <see cref="ArmReceive"/> arms the initial receive offloaded to a Task so SAEA cannot
-    /// complete synchronously on the arming thread. While data flows, the receive is re-armed
-    /// inside the <c>OnPacketReceived</c> callback (self-chaining); the supervisor only calls
-    /// <see cref="ArmReceive"/> again when a recoverable failure stops the loop.
+    /// The send loop drains a per-peer bounded outbound queue and transmits one at a time.
+    /// <see cref="EnqueueSend"/> attempts to arm directly. <c>OnPacketSent</c> re-arms the
+    /// next item. <c>OnPacketSendFailed</c> retries transient errors with backoff or releases
+    /// and re-arms on terminal failure. No dedicated thread or TCS — the loop self-terminates
+    /// when the queue drains.
     /// </para>
     /// </remarks>
     public class DuneManagedPeer : IManagedPeer
@@ -66,24 +64,26 @@ namespace DuneApplication.Peer
                 FullMode = BoundedChannelFullMode.Wait
             });
 
-        /// <summary>0/1 guard ensuring at most one send-loop Task is active per peer.</summary>
-        private int _sendLoopRunning;
-        /// <summary>Maximum consecutive transient retries before releasing the packet and stopping.</summary>
+        /// <summary>Send state machine: Idle, InFlight, or Retrying.</summary>
+        private const int SendStateIdle = 0;
+        private const int SendStateInFlight = 1;
+        private const int SendStateRetrying = 2;
+        private int _sendState; // 0 = Idle
+
+        /// <summary>Item currently being sent — held for retry without re-queuing.</summary>
+        private OutboundSendItem _currentItem;
+        /// <summary>Transient retry counter for <see cref="_currentItem"/>.</summary>
+        private int _retryCount;
+        /// <summary>Maximum consecutive transient retries before releasing the packet and moving on.</summary>
         private const int MaxTransientRetries = 8;
         /// <summary>Brief backoff between transient send retries to avoid a tight loop on a persistently exhausted pool.</summary>
         private static readonly TimeSpan TransientBackoff = TimeSpan.FromMilliseconds(2);
 
         /// <summary>
-        /// Cancellation token supplied by the owning pipeline so shutdown can stop the send
-        /// loop and pending <c>WaitToReadAsync</c>.
+        /// Cancellation token supplied by the owning pipeline so shutdown can stop background
+        /// tasks (ArmSend offload, retry backoff).
         /// </summary>
         private CancellationToken _pipelineToken = CancellationToken.None;
-
-        /// <summary>
-        /// Callback invoked when new send work is enqueued on an idle peer. The owning pipeline's
-        /// supervisor uses it to (re)start the send loop. May be null in test contexts.
-        /// </summary>
-        private Action<DuneManagedPeer>? _notifySendWork;
 
         /// <inheritdoc />
         public Guid PeerId => _peerId;
@@ -101,7 +101,7 @@ namespace DuneApplication.Peer
         public TimeSpan Uptime => IsConnected ? DateTime.UtcNow - ConnectedAt : TimeSpan.Zero;
 
         /// <inheritdoc />
-        public IDictionary<string, object?> Metadata { get; } = new System.Collections.Concurrent.ConcurrentDictionary<string, object?>();
+        public DisconnectReason DisconnectReason { get; private set; }
 
         /// <summary>
         /// Creates a new managed peer wrapping the given peer.
@@ -116,16 +116,17 @@ namespace DuneApplication.Peer
         }
 
         /// <summary>
-        /// Configures the peer's send loop with the owning pipeline's cancellation token and
-        /// the supervisor work-available callback. Call once when the peer is wired into a
-        /// pipeline, before any <see cref="EnqueueSend"/>/<see cref="ArmReceive"/>.
+        /// Configures the peer with the owning pipeline's cancellation token and wires
+        /// persistent transport send handlers for the callback-chained send loop. Call once
+        /// when the peer is wired into a pipeline, before any <see cref="EnqueueSend"/>/<see cref="ArmReceive"/>.
         /// </summary>
         /// <param name="pipelineToken">Token cancelled on pipeline shutdown.</param>
-        /// <param name="notifySendWork">Callback the peer invokes to signal the supervisor that send work is queued.</param>
-        public void ConfigurePipeline(CancellationToken pipelineToken, Action<DuneManagedPeer>? notifySendWork)
+        /// <inheritdoc cref="IManagedPeer.ConfigurePipeline"/>
+        public void ConfigurePipeline(CancellationToken pipelineToken)
         {
             _pipelineToken = pipelineToken;
-            _notifySendWork = notifySendWork;
+            _peer.Connection.Transport.OnPacketSent += OnPacketSent;
+            _peer.Connection.Transport.OnPacketSendFailed += OnPacketSendFailed;
         }
 
         /// <inheritdoc />
@@ -150,8 +151,9 @@ namespace DuneApplication.Peer
                 return;
             }
 
-            // Wake the supervisor to (re)start the send loop if it's not already running.
-            _notifySendWork?.Invoke(this);
+            // Attempt to arm directly — no supervisor round-trip.
+            // The state machine serializes concurrent invocations.
+            ArmSend();
         }
 
         /// <inheritdoc />
@@ -169,216 +171,104 @@ namespace DuneApplication.Peer
                 {
                     transport.ReceiveAsync();
                 }
-                catch (Exception ex)
+                catch
                 {
-                    Debug.WriteLine($"ArmReceive | {ex.Message}", "error");
+                    // Ignore - receive arm failure handled by disconnect path
                 }
             }, _pipelineToken);
         }
 
         /// <summary>
-        /// Starts the peer's send loop. Called (offloaded) by the supervisor. No-op if a send
-        /// loop is already running. The loop self-terminates when the queue drains.
+        /// Arms the next send from the outbound queue. Safe to call from any thread — the
+        /// state machine and transport's single-flight guard serialize concurrent invocations.
+        /// Offloads the actual <c>Send</c> to a pool thread so SAEA cannot complete
+        /// synchronously on the calling thread.
         /// </summary>
-        public void StartSendLoop()
+        private void ArmSend()
         {
-            if (Volatile.Read(ref _disposed) == 1) return;
-            if (Interlocked.CompareExchange(ref _sendLoopRunning, 1, 0) != 0) return;
-            if (!_peer.IsConnected) { _sendLoopRunning = 0; return; }
+            if (Interlocked.CompareExchange(ref _sendState, SendStateInFlight, SendStateIdle) != SendStateIdle)
+                return; // Send already in flight or retrying
 
-            // Run the loop on the thread pool; the supervisor invoked us already offloaded, but
-            // we detach so the supervisor is never blocked waiting on send completion.
-            _ = Task.Run(SendLoopCoreAsync, _pipelineToken);
+            if (Volatile.Read(ref _disposed) == 1 || !_peer.IsConnected)
+            {
+                Interlocked.Exchange(ref _sendState, SendStateIdle);
+                return;
+            }
+
+            // If retrying, _currentItem is already set. Otherwise read from queue.
+            if (_currentItem.Segment.SegmentIndex == 0 && !_outboundQueue.Reader.TryRead(out _currentItem))
+            {
+                Interlocked.Exchange(ref _sendState, SendStateIdle);
+                return; // Queue empty — stay idle
+            }
+            else if (_currentItem.Segment.SegmentIndex == 0)
+            {
+                // Fresh item from queue — reset retry count.
+                // (When retrying, SegmentIndex != 0 — do NOT reset.)
+                _retryCount = 0;
+            }
+
+            // Offload to prevent SAEA sync completion stack overflow.
+            Task.Run(() =>
+            {
+                try
+                {
+                    _peer.Send(_currentItem.Segment, _currentItem.PacketSize);
+                }
+                catch
+                {
+                    // Safety net: if Send somehow throws, release and reset.
+                    _currentItem.Segment.Release();
+                    _currentItem = default;
+                    Interlocked.Exchange(ref _sendState, SendStateIdle);
+                }
+            }, _pipelineToken);
         }
 
         /// <summary>
-        /// Core send loop: read outstanding items one at a time, send, await completion, repeat.
-        /// Self-terminates when the queue drains — sets <see cref="_sendLoopRunning"/> back to 0 and
-        /// returns so no Task lingers while the peer is idle. The supervisor / direct caller restarts
-        /// the loop when new work arrives.
+        /// <c>OnPacketSent</c> SAEA handler — transport already released the segment.
+        /// Resets state and re-arms the next item from the queue.
         /// </summary>
-        /// <remarks>
-        /// <para>
-        /// Race safety for the drain/idle boundary: after draining, the loop clears the flag and
-        /// then does one last non-blocking <c>TryRead</c>. If an enqueue landed in the window
-        /// between the last read and clearing the flag (where the enqueue's start request would have
-        /// been a no-op since the flag was still 1), this trailing read reclaims the flag and keeps
-        /// going — no item is stranded. A enqueue that lands after the flag is clear is handled by a
-        /// fresh <see cref="StartSendLoop"/> via the same flag's <c>CompareExchange</c>.
-        /// </para>
-        /// </remarks>
-        private async Task SendLoopCoreAsync()
+        private void OnPacketSent(ITransport t)
         {
-            var reader = _outboundQueue.Reader;
-            var transport = _peer.Connection.Transport;
-
-            try
-            {
-                while (!Volatile.Read(ref _disposed).Equals(1) && _peer.IsConnected)
-                {
-                    // Wait for the first item of a burst (parked, no spinning, while idle).
-                    if (!await reader.WaitToReadAsync(_pipelineToken).ConfigureAwait(false))
-                        break; // channel completed (shutdown) or cancelled
-
-                    // Drain the burst non-blockingly. When TryRead returns false the queue is empty.
-                    while (reader.TryRead(out var item))
-                    {
-                        if (!_peer.IsConnected)
-                        {
-                            item.Segment.Release();
-                            continue;
-                        }
-
-                        bool keep = await SendOnceAsync(transport, item).ConfigureAwait(false);
-                        if (!keep)
-                        {
-                            // Terminal failure or session ended — stop the loop.
-                            Volatile.Write(ref _sendLoopRunning, 0);
-                            return;
-                        }
-                    }
-
-                    // Queue drained. Release the flag, then do one final non-blocking read to close
-                    // the drain/idle race: an enqueue that arrived just before this point had its
-                    // start-request suppressed (flag was still 1), so we must pick it up ourselves.
-                    Volatile.Write(ref _sendLoopRunning, 0);
-                    if (!reader.TryRead(out var trailing))
-                        return; // genuinely idle — exit, no Task lingers
-
-                    // Reclaim the flag for the trailing item. If someone else already started a fresh
-                    // loop (race with their StartSendLoop), put the item back and let them drain it.
-                    if (Interlocked.CompareExchange(ref _sendLoopRunning, 1, 0) != 0)
-                    {
-                        _outboundQueue.Writer.TryWrite(trailing);
-                        return;
-                    }
-
-                    if (!_peer.IsConnected)
-                    {
-                        trailing.Segment.Release();
-                        Volatile.Write(ref _sendLoopRunning, 0);
-                        return;
-                    }
-
-                    bool trailingKeep = await SendOnceAsync(transport, trailing).ConfigureAwait(false);
-                    if (!trailingKeep)
-                    {
-                        Volatile.Write(ref _sendLoopRunning, 0);
-                        return;
-                    }
-                    // Loop back: the outer while re-checks the queue for a continued burst.
-                }
-            }
-            catch (OperationCanceledException)
-            {
-                // Shutdown — remaining queued segments are drained/released in Dispose.
-            }
-            catch (Exception ex)
-            {
-                Debug.WriteLine($"SendLoopCore | {ex.Message}", "error");
-            }
-            finally
-            {
-                Volatile.Write(ref _sendLoopRunning, 0);
-            }
+            _currentItem = default;
+            _retryCount = 0;
+            Interlocked.Exchange(ref _sendState, SendStateIdle);
+            ArmSend();
         }
 
         /// <summary>
-        /// Sends a single item, awaiting the transport's completion callback. Returns
-        /// <c>true</c> to continue the loop, <c>false</c> to stop (terminal failure).
+        /// <c>OnPacketSendFailed</c> SAEA handler — retries transient errors with backoff,
+        /// releases and moves on for terminal errors.
         /// </summary>
-        private async Task<bool> SendOnceAsync(ITransport transport, OutboundSendItem item)
+        private void OnPacketSendFailed(ITransport t, Segment seg, DuneTransport.Transport.TransportError error)
         {
-            int transientRetries = 0;
-            while (true)
+            if (IsTransient(error) && _retryCount < MaxTransientRetries && _peer.IsConnected)
             {
-                if (!_peer.IsConnected)
-                {
-                    item.Segment.Release();
-                    return true; // continue draining other queued items
-                }
+                _retryCount++;
+                Interlocked.Exchange(ref _sendState, SendStateRetrying);
 
-                // The transport fires OnPacketSent / OnPacketSendFailed on a completion thread.
-                // Capture the failure code into a slot so the loop thread (here) owns the
-                // retry-vs-terminal decision and the retry count — single-threaded counting.
-                var failure = new TransportFailureSlot();
-                var tcs = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
-                Action<ITransport> sentHandler = _ => tcs.TrySetResult(true);
-                Action<ITransport, Segment, DuneTransport.Transport.TransportError> failedHandler = (t, seg, err) =>
+                // Schedule retry with backoff. If state changes (disconnect/dispose),
+                // release the segment.
+                _ = Task.Delay(TransientBackoff).ContinueWith(_ =>
                 {
-                    failure.Error = err;
-                    tcs.TrySetResult(false);
-                };
-
-                transport.OnPacketSent += sentHandler;
-                transport.OnPacketSendFailed += failedHandler;
-
-                bool transportAccepted = false;
-                try
-                {
-                    _peer.Send(item.Segment, item.PacketSize);
-                    transportAccepted = true;
-                }
-                catch (Exception ex)
-                {
-                    Debug.WriteLine($"SendOnce.Send | {ex.Message}", "error");
-                    item.Segment.Release();
-                    transport.OnPacketSent -= sentHandler;
-                    transport.OnPacketSendFailed -= failedHandler;
-                    return false; // stop the loop
-                }
-
-                bool succeeded;
-                if (transportAccepted)
-                {
-                    succeeded = await tcs.Task.ConfigureAwait(false);
-                }
-                else
-                {
-                    succeeded = false;
-                }
-
-                transport.OnPacketSent -= sentHandler;
-                transport.OnPacketSendFailed -= failedHandler;
-
-                if (succeeded)
-                {
-                    // Transport released the segment on success — continue the loop.
-                    return true;
-                }
-
-                // Failed. Terminal errors release + stop; transient errors retry (capped).
-                var error = failure.Error;
-                if (!IsTransient(error) || !_peer.IsConnected)
-                {
-                    item.Segment.Release();
-                    return false; // stop the loop
-                }
-
-                transientRetries++;
-                if (transientRetries > MaxTransientRetries)
-                {
-                    item.Segment.Release();
-                    return false; // give up after too many transient retries
-                }
-
-                try
-                {
-                    await Task.Delay(TransientBackoff, _pipelineToken).ConfigureAwait(false);
-                }
-                catch (OperationCanceledException)
-                {
-                    item.Segment.Release();
-                    return false;
-                }
-                // loop back to retry the same item
+                    if (Interlocked.CompareExchange(ref _sendState, SendStateIdle, SendStateRetrying) == SendStateRetrying)
+                        ArmSend(); // Retry the same _currentItem
+                    else
+                    {
+                        seg.Release();
+                        _currentItem = default;
+                    }
+                }, CancellationToken.None, TaskContinuationOptions.None, TaskScheduler.Default);
+                return;
             }
-        }
 
-        /// <summary>Holds the transport error captured by the send-completion callback.</summary>
-        private sealed class TransportFailureSlot
-        {
-            public DuneTransport.Transport.TransportError Error;
+            // Terminal failure: release segment, move to next item
+            seg.Release();
+            _currentItem = default;
+            _retryCount = 0;
+            Interlocked.Exchange(ref _sendState, SendStateIdle);
+            ArmSend();
         }
 
         /// <summary>Determines whether a send error is transient and worth retrying.</summary>
@@ -389,8 +279,7 @@ namespace DuneApplication.Peer
         /// <inheritdoc />
         public void DisconnectAsync(DisconnectReason reason)
         {
-            // Store reason in metadata for upper layers that might need it
-            Metadata["DisconnectReason"] = reason;
+            DisconnectReason = reason;
             _peer.DisconnectAsync();
         }
 
@@ -405,6 +294,17 @@ namespace DuneApplication.Peer
             {
                 item.Segment.Release();
             }
+
+            // Release any item held for send/retry.
+            if (_currentItem.Segment.SegmentIndex != 0)
+            {
+                _currentItem.Segment.Release();
+                _currentItem = default;
+            }
+
+            // Unwire transport handlers.
+            _peer.Connection.Transport.OnPacketSent -= OnPacketSent;
+            _peer.Connection.Transport.OnPacketSendFailed -= OnPacketSendFailed;
 
             _peer.Dispose();
         }

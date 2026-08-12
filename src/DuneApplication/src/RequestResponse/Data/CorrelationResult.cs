@@ -25,8 +25,8 @@ namespace DuneApplication.RequestResponse
         public T? Response { get; }
 
         /// <summary>Gets the correlation ID for this request.</summary>
-        /// <value>The <see cref="Guid"/> used to correlate the request with its response.</value>
-        public Guid CorrelationId { get; }
+        /// <value>The <see cref="int"/> used to correlate the request with its response.</value>
+        public int CorrelationId { get; }
 
         /// <summary>Gets the time elapsed between sending the request and receiving the result.</summary>
         /// <value>A <see cref="TimeSpan"/> representing the round-trip duration.</value>
@@ -42,7 +42,7 @@ namespace DuneApplication.RequestResponse
         /// <param name="correlationId">The correlation identifier.</param>
         /// <param name="elapsed">The elapsed time since the request was sent.</param>
         /// <param name="failureReason">The reason for failure, or null on success.</param>
-        public CorrelationResult(bool success, T? response, Guid correlationId, TimeSpan elapsed, CorrelationFailureReason? failureReason)
+        public CorrelationResult(bool success, T? response, int correlationId, TimeSpan elapsed, CorrelationFailureReason? failureReason)
         {
             Success = success;
             Response = response;
@@ -56,7 +56,7 @@ namespace DuneApplication.RequestResponse
         /// <param name="correlationId">The correlation identifier.</param>
         /// <param name="elapsed">The elapsed time since the request was sent.</param>
         /// <returns>A <see cref="CorrelationResult{T}"/> indicating success.</returns>
-        public static CorrelationResult<T> CreateSuccess(T response, Guid correlationId, TimeSpan elapsed) =>
+        public static CorrelationResult<T> CreateSuccess(T response, int correlationId, TimeSpan elapsed) =>
             new CorrelationResult<T>(true, response, correlationId, elapsed, null);
 
         /// <summary>Creates a failure result with the given reason.</summary>
@@ -64,7 +64,7 @@ namespace DuneApplication.RequestResponse
         /// <param name="elapsed">The elapsed time since the request was sent.</param>
         /// <param name="reason">The reason the correlation failed.</param>
         /// <returns>A <see cref="CorrelationResult{T}"/> indicating failure.</returns>
-        public static CorrelationResult<T> CreateFailure(Guid correlationId, TimeSpan elapsed, CorrelationFailureReason reason) =>
+        public static CorrelationResult<T> CreateFailure(int correlationId, TimeSpan elapsed, CorrelationFailureReason reason) =>
             new CorrelationResult<T>(false, null, correlationId, elapsed, reason);
     }
 
@@ -74,11 +74,11 @@ namespace DuneApplication.RequestResponse
     public static class CorrelationResult
     {
         /// <summary>Creates a success result with the given response (object type for internal use).</summary>
-        public static CorrelationResult<object> CreateSuccess(object response, Guid correlationId, TimeSpan elapsed) =>
+        public static CorrelationResult<object> CreateSuccess(object response, int correlationId, TimeSpan elapsed) =>
             new CorrelationResult<object>(true, response, correlationId, elapsed, null);
 
         /// <summary>Creates a failure result with the given reason (object type for internal use).</summary>
-        public static CorrelationResult<object> CreateFailure(Guid correlationId, TimeSpan elapsed, CorrelationFailureReason reason) =>
+        public static CorrelationResult<object> CreateFailure(int correlationId, TimeSpan elapsed, CorrelationFailureReason reason) =>
             new CorrelationResult<object>(false, null, correlationId, elapsed, reason);
     }
 }

@@ -15,7 +15,7 @@ namespace DuneApplication.RequestResponse
     public struct CorrelationRequest
     {
         /// <summary>Gets the correlation ID for this request.</summary>
-        public Guid CorrelationId { get; }
+        public int CorrelationId { get; }
 
         /// <summary>Gets the original request packet.</summary>
         public ICorrelatedPacket Request { get; }
@@ -33,7 +33,7 @@ namespace DuneApplication.RequestResponse
         public TimeSpan PendingTime { get; }
 
         /// <summary>Creates a new correlation request snapshot.</summary>
-        public CorrelationRequest(Guid correlationId, ICorrelatedPacket request, ICorrelatedPacket? response, bool isCompleted, DateTime sentAt, TimeSpan pendingTime)
+        public CorrelationRequest(int correlationId, ICorrelatedPacket request, ICorrelatedPacket? response, bool isCompleted, DateTime sentAt, TimeSpan pendingTime)
         {
             CorrelationId = correlationId;
             Request = request;

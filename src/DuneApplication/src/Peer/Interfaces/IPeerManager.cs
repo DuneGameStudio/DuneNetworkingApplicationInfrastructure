@@ -40,6 +40,13 @@ namespace DuneApplication.Peer.Interfaces
         void DisconnectPeer(Guid peerId, DisconnectReason reason);
 
         /// <summary>
+        /// Disconnects all currently connected peers. Fires <see cref="PeerDisconnected"/>
+        /// for each before disposing. Idempotent.
+        /// </summary>
+        /// <param name="reason">The reason for disconnecting.</param>
+        void DisconnectAll(DisconnectReason reason);
+
+        /// <summary>
         /// Gets the managed peer with the specified ID.
         /// </summary>
         /// <param name="peerId">The ID of the peer to retrieve.</param>

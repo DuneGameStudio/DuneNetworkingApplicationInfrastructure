@@ -1,11 +1,11 @@
 using System;
 using System.Collections.Concurrent;
 using System.Collections.Generic;
-using System.Linq;
 using System.Threading;
 using DuneApplication.RequestResponse.Interfaces;
 using DunePresentation.Packet.Interfaces;
 using DunePresentation.Peer.Interfaces;
+
 
 namespace DuneApplication.RequestResponse
 {
@@ -14,7 +14,7 @@ namespace DuneApplication.RequestResponse
     /// </summary>
     /// <remarks>
     /// <para>
-    /// Tracks outbound requests and correlates inbound responses by <see cref="Guid"/> correlation IDs.
+    /// Tracks outbound requests and correlates inbound responses by sequential <see cref="int"/> correlation IDs.
     /// The consumer is responsible for calling <see cref="OnResponse"/>, <see cref="OnConnectionLost"/>,
     /// and <see cref="ProcessTimeouts"/> at appropriate times.
     /// </para>
@@ -33,7 +33,8 @@ namespace DuneApplication.RequestResponse
     {
         private readonly IPeer _peer;
         private readonly ICorrelationStrategy _strategy;
-        private readonly ConcurrentDictionary<Guid, PendingEntry> _pending;
+        private readonly ConcurrentDictionary<int, PendingEntry> _pending;
+        private readonly PendingRequestsView _pendingView;
         private int _disposed;
 
         /// <summary>
@@ -42,6 +43,29 @@ namespace DuneApplication.RequestResponse
         /// Signature: (packet) => void
         /// </summary>
         public Action<IPacket>? ExternalSendCallback { get; set; }
+
+        /// <summary>Reusable lazy enumerable view over pending requests. One instance, reused forever.</summary>
+        private sealed class PendingRequestsView : IEnumerable<CorrelationRequest>
+        {
+            private readonly ConcurrentDictionary<int, PendingEntry> _pending;
+
+            public PendingRequestsView(ConcurrentDictionary<int, PendingEntry> pending) => _pending = pending;
+
+            public IEnumerator<CorrelationRequest> GetEnumerator()
+            {
+                var now = DateTime.UtcNow;
+                foreach (var entry in _pending.Values)
+                    yield return new CorrelationRequest(
+                        entry.Request.CorrelationId,
+                        entry.Request,
+                        null,
+                        false,
+                        entry.SentAt,
+                        now - entry.SentAt);
+            }
+
+            System.Collections.IEnumerator System.Collections.IEnumerable.GetEnumerator() => GetEnumerator();
+        }
 
         /// <summary>Holds all state needed to track a pending request until completion, timeout, or cancellation.</summary>
         private sealed class PendingEntry
@@ -88,7 +112,8 @@ namespace DuneApplication.RequestResponse
         {
             _peer = peer ?? throw new ArgumentNullException(nameof(peer));
             _strategy = strategy ?? new CorrelationStrategy();
-            _pending = new ConcurrentDictionary<Guid, PendingEntry>();
+            _pending = new ConcurrentDictionary<int, PendingEntry>();
+            _pendingView = new PendingRequestsView(_pending);
         }
 
         /// <inheritdoc />
@@ -98,17 +123,10 @@ namespace DuneApplication.RequestResponse
         public ICorrelationStrategy Strategy => _strategy;
 
         /// <inheritdoc />
-        public IReadOnlyCollection<CorrelationRequest> PendingRequests
-        {
-            get
-            {
-                var now = DateTime.UtcNow;
-                var list = new List<CorrelationRequest>(_pending.Count);
-                foreach (var entry in _pending.Values)
-                    list.Add(new CorrelationRequest(entry.Request.CorrelationId, entry.Request, null, false, entry.SentAt, now - entry.SentAt));
-                return list;
-            }
-        }
+        public int PendingCount => _pending.Count;
+
+        /// <inheritdoc />
+        public IEnumerable<CorrelationRequest> PendingRequests => _pendingView;
 
         /// <inheritdoc />
         public event Action<CorrelationRequest>? OnRequestTimeout;
@@ -153,37 +171,46 @@ namespace DuneApplication.RequestResponse
 
             _pending[correlationId] = entry;
 
-            // Check connection state before attempting to serialize/send
-            if (!_peer.IsConnected)
+            try
             {
-                _pending.TryRemove(correlationId, out _);
-                wrappedCallback(CorrelationResult<object>.CreateFailure(correlationId, TimeSpan.Zero, CorrelationFailureReason.ConnectionLost));
-                return new CorrelationRequest(correlationId, request, null, false, now, TimeSpan.Zero);
-            }
+                // Check connection state before attempting to serialize/send
+                if (!_peer.IsConnected)
+                {
+                    _pending.TryRemove(correlationId, out _);
+                    wrappedCallback(CorrelationResult<object>.CreateFailure(correlationId, TimeSpan.Zero, CorrelationFailureReason.ConnectionLost));
+                    return new CorrelationRequest(correlationId, request, null, false, now, TimeSpan.Zero);
+                }
 
-            // If an external send callback is set (e.g., for pipeline integration), use it
-            if (ExternalSendCallback != null)
-            {
-                ExternalSendCallback(request);
-                return new CorrelationRequest(correlationId, request, null, false, now, TimeSpan.Zero);
-            }
+                // If an external send callback is set (e.g., for pipeline integration), use it
+                if (ExternalSendCallback != null)
+                {
+                    ExternalSendCallback(request);
+                    return new CorrelationRequest(correlationId, request, null, false, now, TimeSpan.Zero);
+                }
 
-            var segment = _peer.SerializeAndEncrypt(request);
-            if (segment.SegmentIndex == 0)
+                var segment = _peer.SerializeAndEncrypt(request);
+                if (segment.SegmentIndex == 0)
+                {
+                    // Serialization failed — peer already fired OnSerializeFailed.
+                    // Cancel this request so the caller isn't left hanging.
+                    _pending.TryRemove(correlationId, out _);
+                    wrappedCallback(CorrelationResult<object>.CreateFailure(correlationId, TimeSpan.Zero, CorrelationFailureReason.SerializationError));
+                    return new CorrelationRequest(correlationId, request, null, false, now, TimeSpan.Zero);
+                }
+                _peer.Send(segment, ((IPacket)request).PacketSize);
+            }
+            catch
             {
-                // Serialization failed — peer already fired OnSerializeFailed.
-                // Cancel this request so the caller isn't left hanging.
                 _pending.TryRemove(correlationId, out _);
                 wrappedCallback(CorrelationResult<object>.CreateFailure(correlationId, TimeSpan.Zero, CorrelationFailureReason.SerializationError));
                 return new CorrelationRequest(correlationId, request, null, false, now, TimeSpan.Zero);
             }
-            _peer.Send(segment, ((IPacket)request).PacketSize);
 
             return new CorrelationRequest(correlationId, request, null, false, now, TimeSpan.Zero);
         }
 
         /// <inheritdoc />
-        public bool CancelRequest(Guid correlationId)
+        public bool CancelRequest(int correlationId)
         {
             if (Volatile.Read(ref _disposed) == 1) throw new ObjectDisposedException(nameof(RequestCorrelator));
             if (!_pending.TryRemove(correlationId, out var entry))
@@ -254,7 +281,7 @@ namespace DuneApplication.RequestResponse
         {
             if (Volatile.Read(ref _disposed) == 1) throw new ObjectDisposedException(nameof(RequestCorrelator));
 
-            var expired = new List<Guid>();
+            var expired = new List<int>();
             foreach (var kvp in _pending)
                 if (now >= kvp.Value.Deadline)
                     expired.Add(kvp.Key);

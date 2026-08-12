@@ -30,9 +30,6 @@ namespace DuneApplication.Session.Interfaces
         /// <summary>Gets the number of peers in this session.</summary>
         int PeerCount { get; }
 
-        /// <summary>Gets a dictionary for attaching arbitrary per-session state.</summary>
-        IDictionary<string, object?> Metadata { get; }
-
         /// <summary>Raised when the session state changes.</summary>
         event Action<SessionState>? StateChanged;
 
@@ -60,5 +57,20 @@ namespace DuneApplication.Session.Interfaces
         /// Checks if a peer is in this session.
         /// </summary>
         bool ContainsPeer(Guid peerId);
+
+        /// <summary>Transitions the session to the <see cref="SessionState.Active"/> state.</summary>
+        void Activate();
+
+        /// <summary>Transitions the session to the <see cref="SessionState.Ending"/> state.</summary>
+        void End();
+
+        /// <summary>
+        /// Transitions the session to the <see cref="SessionState.Destroyed"/> state
+        /// and fires <see cref="SessionDestroyed"/>.
+        /// </summary>
+        void Destroy();
+
+        /// <summary>Default disposal delegates to <see cref="Destroy"/>.</summary>
+        void IDisposable.Dispose() => Destroy();
     }
 }

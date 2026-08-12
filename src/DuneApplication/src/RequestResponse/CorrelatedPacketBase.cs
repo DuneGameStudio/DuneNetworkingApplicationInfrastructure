@@ -37,7 +37,7 @@ namespace DuneApplication.RequestResponse
         public abstract ushort PacketId { get; }
 
         /// <summary>Gets or sets the correlation ID for request/response matching.</summary>
-        public Guid CorrelationId { get; set; }
+        public int CorrelationId { get; set; }
 
         /// <summary>Serializes packet fields to the given buffer.</summary>
         /// <param name="buffer">The destination buffer.</param>
@@ -50,35 +50,38 @@ namespace DuneApplication.RequestResponse
         /// <returns>True if deserialization succeeded; otherwise false.</returns>
         public abstract bool ReadFieldsFromBuffer(ReadOnlySpan<byte> buffer, int length);
 
-        /// <summary>Writes the correlation ID as a 16-byte GUID to the buffer.</summary>
-        /// <param name="buffer">The destination buffer (must be at least 16 bytes).</param>
-        /// <param name="bytesWritten">The number of bytes written (always 16 on success).</param>
+        /// <summary>Writes the correlation ID as a 4-byte little-endian integer to the buffer.</summary>
+        /// <param name="buffer">The destination buffer (must be at least 4 bytes).</param>
+        /// <param name="bytesWritten">The number of bytes written (always 4 on success).</param>
         /// <returns>True if the ID was written; otherwise false if the buffer is too small.</returns>
         public bool TryWriteCorrelationId(Span<byte> buffer, out int bytesWritten)
         {
-            if (buffer.Length < 16)
+            if (buffer.Length < 4)
             {
                 bytesWritten = 0;
                 return false;
             }
-            var bytes = CorrelationId.ToByteArray();
-            bytes.AsSpan().CopyTo(buffer);
-            bytesWritten = 16;
+            int id = CorrelationId;
+            buffer[0] = (byte)(id);
+            buffer[1] = (byte)(id >> 8);
+            buffer[2] = (byte)(id >> 16);
+            buffer[3] = (byte)(id >> 24);
+            bytesWritten = 4;
             return true;
         }
 
         /// <summary>Reads a correlation ID from the buffer.</summary>
-        /// <param name="buffer">The source buffer (must be at least 16 bytes).</param>
+        /// <param name="buffer">The source buffer (must be at least 4 bytes).</param>
         /// <param name="correlationId">The read correlation ID.</param>
         /// <returns>True if the ID was read; otherwise false if the buffer is too small.</returns>
-        public bool TryReadCorrelationId(ReadOnlySpan<byte> buffer, out Guid correlationId)
+        public bool TryReadCorrelationId(ReadOnlySpan<byte> buffer, out int correlationId)
         {
-            if (buffer.Length < 16)
+            if (buffer.Length < 4)
             {
-                correlationId = default;
+                correlationId = 0;
                 return false;
             }
-            correlationId = new Guid(buffer[..16]);
+            correlationId = buffer[0] | (buffer[1] << 8) | (buffer[2] << 16) | (buffer[3] << 24);
             return true;
         }
     }

@@ -6,6 +6,10 @@
   </PropertyGroup>
   
   <ItemGroup>
+    <InternalsVisibleTo Include="DuneApplication.Tests" />
+  </ItemGroup>
+
+  <ItemGroup>
     <Folder Include="src\" />
   </ItemGroup>
 

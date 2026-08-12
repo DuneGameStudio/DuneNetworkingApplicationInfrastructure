@@ -19,7 +19,7 @@ DuneClient -> DuneApplication -> DunePresentation (library)
 
 2. **No application-level loops.** The library provides callbacks (no internal threads). The application decides when to accept, receive, serialize, process, and send. The Transport's internal receive re-arm (`IssueReceive` → `OnPacketReceivedEventHandler` loop) is an implementation detail of the two-phase receive state machine, not an application dispatch loop.
 
-3. **No shared mutable state between threads.** Threads communicate exclusively through `Channel<T>` instances. No locks, no volatile fields, no concurrent collections shared across pipeline threads.
+3. **No shared mutable state between pipeline threads.** Pipeline threads communicate exclusively through `Channel<T>` instances. `DunePeerManager` uses `ConcurrentDictionary` for lock-free peer access. `DuneSessionManager` and `DuneSession` use locks for their own state transitions — but these are not shared across pipeline threads and are not accessed from pipeline threads.
 
 4. **Single-flight semantics per connection.** Only one send and one receive operation may be in-flight per connection at any time. Enforced by `Transport.ReceiveArmed` and `Transport.SendArmed` via `Interlocked.CompareExchange` — the Transport owns the flags; no shadow copies at any higher layer.
 
@@ -39,7 +39,7 @@ Abstractions and concrete types for peer identity, session grouping, and request
 
 `IManagedPeer` wraps `IPeer` with persistent identity, metadata, and lifecycle tracking. Every managed peer gets a stable GUID assigned at creation.
 
-`IPeerManager` maintains a server-side collection of connected peers with broadcast, targeted send, predicate-based lookup, and disconnect operations.
+`IPeerManager` maintains a server-side collection of connected peers with predicate-based lookup and disconnect operations. Fires `PeerConnected` on add and `PeerDisconnected` on disconnect (before disposal). Provides `DisconnectAll` for bulk shutdown.
 
 `IConnectionManager` manages a client-side connection lifecycle with optional automatic reconnection. Tracks connection state and produces a managed peer on success.
 
@@ -51,9 +51,9 @@ Abstractions and concrete types for peer identity, session grouping, and request
 
 ### Session Abstractions
 
-`ISession` groups peers with a shared context. Provides broadcast-to-all and targeted send. Surfaces state change, peer join, and peer leave events.
+`ISession` groups peers with a shared context. Surfaces state change, peer join, and peer leave events.
 
-`ISessionManager` creates, destroys, and queries sessions. Assigns and moves peers between sessions. A peer is in at most one session at a time.
+`ISessionManager` creates, destroys, and queries sessions. Assigns and moves peers between sessions. `RemovePeerFromSession` resolves peers from the session's own membership — not the peer manager. A peer is in at most one session at a time. `PeerManager.PeerDisconnected` drives session cleanup.
 
 `SessionState` enum: Created, Active, Ending, Destroyed.
 
@@ -71,7 +71,7 @@ Abstractions and concrete types for peer identity, session grouping, and request
 
 `CorrelationResult<T>` the outcome: success/failure, response value, correlation ID, elapsed time, failure reason.
 
-`CorrelationFailureReason` enum: Timeout, NoPendingMatch, ConnectionLost, AlreadyCompleted.
+`CorrelationFailureReason` enum: Timeout, ConnectionLost, SerializationError, Mismatch, Cancelled.
 
 ## Layer: Client (DuneClient)
 
@@ -95,75 +95,88 @@ Reconnection applies exponential backoff between retry attempts, capped by max d
 
 ## Layer: Server (DuneServer)
 
-Server facade combining peer management, session management, and a five-thread pipeline.
+Server facade combining peer management, session management, a dedicated setup thread, and a four-thread pipeline with callback-chained I/O.
 
 ### DuneServer
 
-Composes `PeerServer`, `DunePeerManager`, `DuneSessionManager`, and `DuneServerPipeline`. On connection, wraps the peer, adds it to the peer manager, assigns it to a default session, creates a request correlator, and wires callbacks.
+Composes `PeerServer`, `DunePeerManager`, `DuneSessionManager`, and `DuneServerPipeline`. Uses a dedicated setup thread for connection wiring: `OnServerPeerConnected` (on the IOCP callback) creates a `DuneManagedPeer`, calls `PeerManager.AddPeerSilent()` (no event), and queues the managed peer to a bounded `Channel<IManagedPeer>` (capacity 1024, `FullMode.Wait`). The dedicated setup thread reads from the channel and invokes `SetupPeer` — assigns the default session, wires the pipeline, creates a correlator, wires callbacks, arms receive, and fires `PeerManager.PeerConnected` via `FirePeerConnected()`. When no setup thread is running (e.g., tests without `StartPipeline()`), `OnServerPeerConnected` calls `SetupPeer` directly for synchronous behavior. `SetupPeer` is `protected virtual` for test overrides.
+
+The `PeerDisconnected` handler (subscribed to `PeerManager.PeerDisconnected`) removes the peer from its session and disposes the correlator. On shutdown, `Stop()` unwires `PeerServer.OnPeerConnected`, calls `DisconnectAll`, completes the setup channel, cancels the setup thread, and stops the pipeline — ensuring no queued peer is set up after shutdown begins.
 
 ### DuneServerPipeline
 
-Five dedicated threads connected by `Channel<T>` instances:
+Four dedicated threads connected by `Channel<T>` instances, plus a wake-on-demand supervisor and self-arming send/receive loops:
 
 ```
 Thread 0: Connection  - semaphore-gated accept loop; completion runs
                     on whichever thread SAEA fires (sync → connection
                     thread, async → pool thread); semaphore signals
                     next accept
-Thread 1: Receiving   - polls peers @ 50ms, reads Transport.ReceiveArmed
-                    (read-only, Transport owns the flag), arms
-                    ReceiveAsync via Task.Run to absorb sync completions
-Thread 2: S&C         - decrypt/deserialize inbound (releases receive
-                    segment), serialize/encrypt outbound (enqueues to
-                    SendChannel)
-Thread 3: Processing  - business logic, type dispatch, fires correlator
-Thread 4: Send        - transmits via Task.Run; Transport releases
-                    segment on success, pipeline handler releases on
-                    failure (ownership transferred via OnPacketSendFailed)
+Thread 1: S&C         - decrypt/deserialize inbound (releases receive
+                    segment), serialize/encrypt outbound (enqueues
+                    directly to per-peer send queue via
+                    DuneManagedPeer.EnqueueSend)
+Thread 2: Processing  - business logic, type dispatch, fires correlator
+Supervisor: (wake-on-demand) arms receives and handles
+                    recoverable receive failures — never polls
+Send: (no thread)    - per-peer callback-chained loop on
+                    DuneManagedPeer. EnqueueSend arms directly.
+                    OnPacketSent re-arms next item. OnPacketSendFailed
+                    retries transient errors or releases on terminal.
+                    Self-terminates when queue drains.
+Receive: (no thread) - SAEA callback-chained per peer. The
+                    OnPacketReceived handler enqueues the segment and
+                    re-arms receive immediately. Supervisor re-arms on
+                    recoverable failure.
 ```
 
 Channels:
 
-1. `DeserializeChannel` (Receiving -> S&C): (PeerId, Segment)
+1. `DeserializeChannel` (OnPacketReceived -> S&C): (PeerId, Segment)
 2. `ProcessChannel` (S&C -> Processing): (PeerId, IPacket, Handler)
 3. `SerializeChannel` (Processing -> S&C): (PeerId, IPacket)
-4. `SendChannel` (S&C -> Send): (PeerId, Segment, PacketSize)
 
 ### SAEA Signal Pattern
 
-SAEA callbacks operate at two tiers. **Transport-level** callbacks manage the I/O state machine — the two-phase receive (header → payload), segment reservation, segment release, and in-flight flag clearing. **Pipeline-level** callbacks are signal-only: they enqueue to channels, unwire temporary handlers, and return immediately.
+SAEA callbacks operate at two tiers. **Transport-level** callbacks manage the I/O state machine — the two-phase receive (header → payload), segment reservation, segment release, and in-flight flag clearing. **Pipeline-level** callbacks are callback-chained: they re-arm the next I/O operation directly.
 
-- **Receive completed:** Transport callback completes the two-phase receive state machine, clears `_receiveInFlight` internally, and fires `OnPacketReceived`. The pipeline handler enqueues `(peerId, segment)` to `DeserializeChannel`. The Receiving thread re-arms on its next poll cycle — neither the callback nor the Transport re-arms.
-- **Receive failed:** Transport callback clears `_receiveInFlight` internally and fires `OnPacketReceiveFailed`. The pipeline handler is a no-op.
-- **Send completed:** Transport callback releases the segment back to the send buffer and clears `_sendInFlight`, then fires `OnPacketSent`. The pipeline handler only unwires temporary per-send event handlers.
-- **Send failed:** Transport callback transfers segment ownership to the subscriber via `OnPacketSendFailed` and clears `_sendInFlight`. The pipeline handler releases the segment.
-- **Accept completed:** Accept completion runs on whichever thread the SAEA callback fires — the Connection thread for sync completions, a pool thread for async. The callback creates the `Connection`, wraps it in `Peer`, fires `OnPeerConnected` (peer manager add, correlator creation, callback wiring), then signals the Connection thread via semaphore to arm the next accept.
+- **Receive completed:** Transport callback completes the two-phase receive state machine, clears `_receiveInFlight` internally, and fires `OnPacketReceived`. The pipeline handler enqueues `(peerId, segment)` to `DeserializeChannel` and immediately re-arms `ReceiveAsync` (callback-chained — no polling thread involved).
+- **Receive failed:** Transport callback clears `_receiveInFlight` internally and fires `OnPacketReceiveFailed`. The pipeline handler asks the supervisor to re-arm only for recoverable errors.
+- **Send completed:** Transport callback releases the segment back to the send buffer and clears `_sendInFlight`, then fires `OnPacketSent`. The managed peer's handler resets state and re-arms the next item from its outbound queue (callback-chained).
+- **Send failed:** Transport callback transfers segment ownership to the subscriber via `OnPacketSendFailed` and clears `_sendInFlight`. The managed peer's handler retries transient errors with backoff or releases on terminal failure, then re-arms the next item.
+- **Accept completed:** Accept completion runs on whichever thread the SAEA callback fires — the Connection thread for sync completions, a pool thread for async. The callback creates the `Connection`, wraps it in `Peer`, and fires `OnPeerConnected`. `DuneServer.OnServerPeerConnected` creates a `DuneManagedPeer`, calls `PeerManager.AddPeerSilent()` (no event), and queues the managed peer to the setup channel (dedicated setup thread) or calls `SetupPeer` directly when no setup thread is running (synchronous path for tests). The setup thread — or the synchronous path — assigns the default session, wires the pipeline, creates the correlator, wires callbacks, arms receive, and fires `PeerManager.PeerConnected` via `FirePeerConnected()`. The Connection thread is then signaled via semaphore to arm the next accept.
 
 ### DunePeerManager
 
-Concrete implementation of `IPeerManager`. Maintains a thread-safe collection of managed peers. Supports broadcast, targeted send, predicate-based lookup, and disconnect. Fires `PeerConnected` and `PeerDisconnected` events.
+Concrete implementation of `IPeerManager`. Maintains a thread-safe collection of managed peers using `ConcurrentDictionary`. Supports predicate-based lookup, disconnect, and bulk disconnect. Fires `PeerConnected` on `AddPeer` and `PeerDisconnected` on `RemovePeer`/`DisconnectPeer`.
 
-**Invariant:** a peer in the collection is connected. On disconnect, the peer is removed.
+**Event ordering:** `PeerDisconnected` fires after removal from the collection but before disposal — the peer object is live and inspectable. `DisconnectAll` iterates a snapshot of all peers and disconnects each via `DisconnectPeer`.
+
+**Invariant:** a peer in the collection is connected.
 
 ### DuneSessionManager
 
-Concrete implementation of `ISessionManager`. Creates, destroys, and queries sessions. Assigns and moves peers between sessions. Fires `PeerJoined`, `PeerLeft`, and `PeerMoved` events.
+Concrete implementation of `ISessionManager`. Creates, destroys, and queries sessions. Assigns and moves peers between sessions. Fires `PeerJoined`, `PeerLeft`, and `PeerMoved` events. All mutating operations are synchronized via an internal lock. `RemovePeerFromSession` resolves the peer from the session's own membership, not the peer manager — making it order-independent.
 
 **Invariant:** a peer is in at most one session. `AddPeerToSession` on an already-assigned peer performs an implicit move.
 
 ### DuneSession
 
-Concrete implementation of `ISession`. Groups peers with a shared context. Provides broadcast-to-all and targeted send. Surfaces state change, peer join, and peer leave events.
+Concrete implementation of `ISession`. Groups peers with a shared context. Surfaces state change, peer join, and peer leave events. State transitions are synchronized via an internal lock. Peers are stored in a `ConcurrentDictionary` for thread-safe access.
 
 **State transitions:** Created -> Active -> Ending -> Destroyed
 
 ## Thread Safety
 
-- All public methods are synchronized where needed.
 - Pipeline threads communicate through `Channel<T>` only.
 - `Transport` in-flight flags use `Interlocked.CompareExchange` — single source of truth for `ReceiveArmed` / `SendArmed`.
 - Transport single-flight guards use `Interlocked.CompareExchange`.
+- `DunePeerManager` uses `ConcurrentDictionary` — all operations are lock-free.
+- `DuneSessionManager` uses an internal lock for all mutating operations (`AddPeerToSession`, `RemovePeerFromSession`, `MovePeer`, `Destroy`).
+- `DuneSession` uses an internal lock for state transitions and a `ConcurrentDictionary` for peer membership.
 - Events fire on the calling thread (the thread that triggered the state change or error).
+- Event-driven coordination: `PeerManager.PeerDisconnected` drives `SessionManager` and pipeline cleanup. `PeerDisconnected` fires before disposal, ensuring subscribers receive a live peer.
+- Connection wiring: `OnServerPeerConnected` queues to a dedicated setup thread (via bounded channel). The setup thread performs all wiring work (session assignment, correlator creation, callback wiring), keeping the IOCP callback free. A synchronous path calls `SetupPeer` directly when no setup thread is running.
 
 ## What Is Not Included
 
@@ -171,5 +184,6 @@ Concrete implementation of `ISession`. Groups peers with a shared context. Provi
 - **Heartbeat / liveness:** TCP keepalive is sufficient for most games; no built-in heartbeat protocol
 - **Matchmaking:** game-specific, not provided by the library
 - **Packet routing / event bus:** the presentation layer's flat registry is sufficient for routing
-- **Connection backpressure:** no built-in limits on concurrent connections or message rate
+- **Connection backpressure:** the bounded setup channel (capacity 1024) provides natural backpressure — new connections are rejected when the channel is full. `MaxPeers` limits simultaneous connections.
+- **Message rate:** no built-in limits
 - **Multiple connections per client:** DuneClient manages one connection at a time

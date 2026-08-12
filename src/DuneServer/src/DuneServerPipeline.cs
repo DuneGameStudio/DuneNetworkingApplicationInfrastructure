@@ -1,7 +1,6 @@
 using System;
-using System.Diagnostics;
-using System.Collections.Concurrent;
 using System.Collections.Generic;
+using System.Linq;
 using System.Net.Sockets;
 using System.Threading;
 using System.Threading.Channels;
@@ -15,6 +14,7 @@ using DunePresentation.Packet.Interfaces;
 using DunePresentation.Peer;
 using DunePresentation.Peer.Interfaces;
 using DuneTransport.BufferManager;
+
 using DuneTransport.Transport;
 using DuneTransport.Transport.Interface;
 
@@ -47,9 +47,10 @@ namespace DuneServer
     /// and receive ordering and the transport's single-flight contract.
     /// </para>
     /// </remarks>
-    public sealed class DuneServerPipeline : IDisposable
+    public partial class DuneServerPipeline : IDisposable
     {
-        // Inter-stage channels
+        // ── Inter-stage channels ───────────────────────────────────────────
+
         private readonly Channel<ValueTuple<Guid, Segment>> _deserializeChannel;
         private readonly Channel<ValueTuple<Guid, IPacket, Action<IPacket>>> _processChannel;
         private readonly Channel<ValueTuple<Guid, IPacket>> _serializeChannel;
@@ -57,34 +58,37 @@ namespace DuneServer
         // Supervisor work queue — wake-on-demand (never polls)
         private readonly Channel<SupervisorWork> _supervisorChannel;
 
-        // Pipeline state
-        private readonly DunePeerManager _peerManager;
-        private readonly DuneSessionManager _sessionManager;
+        // ── Pipeline state ─────────────────────────────────────────────────
+
+        private readonly IPeerManager _peerManager;
+        private readonly ISessionManager _sessionManager;
         private readonly ISession _defaultSession;
         private readonly CancellationTokenSource _shutdownCts = new CancellationTokenSource();
         private readonly Task[] _pipelineTasks = new Task[4];
         private int _disposed;
+        private int _stopRequested;
 
-        // Per-peer request correlators
-        private readonly ConcurrentDictionary<Guid, IRequestCorrelator> _correlators = new ConcurrentDictionary<Guid, IRequestCorrelator>();
+        // ── Per-peer request correlators ───────────────────────────────────
 
-        // Extension point for derived server classes
+        private readonly DuneCorrelatorManager _correlatorManager;
+
+        // ── Extension point for derived server classes ─────────────────────
+
         private readonly Func<Guid, IPacket, bool>? _packetHandler;
 
-        // Connection thread accept coordination — semaphore-gated active loop
+        // ── Connection thread accept coordination ──────────────────────────
+
         private readonly SemaphoreSlim _acceptSemaphore = new SemaphoreSlim(0, 1);
         private PeerServer? _peerServer;
 
-        private void LogPipelineError(string method, Guid peerId, Exception ex)
-        {
-            Debug.WriteLine($"Pipeline error in {method}: peer {peerId}: {ex.Message}", "DuneServerPipeline");
-        }
+        // ── Task slots ─────────────────────────────────────────────────────
 
-        // Task slots (no longer 5 — receive and send moved to per-peer callback-chained loops)
         private const int ConnectionTaskIndex = 0;
         private const int SerializationTaskIndex = 1;
         private const int ProcessingTaskIndex = 2;
         private const int SupervisorTaskIndex = 3;
+
+        // ── Shared types ───────────────────────────────────────────────────
 
         /// <summary>Work item posted to the supervisor channel.</summary>
         private readonly struct SupervisorWork
@@ -102,10 +106,10 @@ namespace DuneServer
         private enum SupervisorWorkKind
         {
             /// <summary>Arm (re-arm) a peer's receive loop.</summary>
-            ReArmReceive,
-            /// <summary>Start the peer's send loop if it's idle.</summary>
-            StartSendLoop
+            ReArmReceive
         }
+
+        // ── Constructor ────────────────────────────────────────────────────
 
         /// <summary>
         /// Creates a new pipeline for the given server components.
@@ -114,23 +118,47 @@ namespace DuneServer
         /// <param name="sessionManager">Session manager for session CRUD.</param>
         /// <param name="defaultSession">Default session for new connections.</param>
         /// <param name="packetHandler">Optional handler for derived server classes to intercept deserialized packets.</param>
+        /// <param name="deserializeCapacity">Capacity of the inbound deserialize channel (default 1024).</param>
+        /// <param name="processCapacity">Capacity of the process channel (default 1024).</param>
+        /// <param name="serializeCapacity">Capacity of the outbound serialize channel (default 1024).</param>
+        /// <param name="supervisorCapacity">Capacity of the supervisor channel (default 256).</param>
         public DuneServerPipeline(
-            DunePeerManager peerManager,
-            DuneSessionManager sessionManager,
+            IPeerManager peerManager,
+            ISessionManager sessionManager,
             ISession defaultSession,
-            Func<Guid, IPacket, bool>? packetHandler = null)
+            Func<Guid, IPacket, bool>? packetHandler = null,
+            int deserializeCapacity = 1024,
+            int processCapacity = 1024,
+            int serializeCapacity = 1024,
+            int supervisorCapacity = 256)
         {
+            if (deserializeCapacity < 1) throw new ArgumentOutOfRangeException(nameof(deserializeCapacity));
+            if (processCapacity < 1) throw new ArgumentOutOfRangeException(nameof(processCapacity));
+            if (serializeCapacity < 1) throw new ArgumentOutOfRangeException(nameof(serializeCapacity));
+            if (supervisorCapacity < 1) throw new ArgumentOutOfRangeException(nameof(supervisorCapacity));
+
             _peerManager = peerManager ?? throw new ArgumentNullException(nameof(peerManager));
             _sessionManager = sessionManager ?? throw new ArgumentNullException(nameof(sessionManager));
             _defaultSession = defaultSession ?? throw new ArgumentNullException(nameof(defaultSession));
             _packetHandler = packetHandler;
 
-            _deserializeChannel = Channel.CreateUnbounded<ValueTuple<Guid, Segment>>(new UnboundedChannelOptions() { SingleReader = true });
-            _processChannel = Channel.CreateUnbounded<ValueTuple<Guid, IPacket, Action<IPacket>>>(new UnboundedChannelOptions() { SingleReader = true });
-            _serializeChannel = Channel.CreateUnbounded<ValueTuple<Guid, IPacket>>(new UnboundedChannelOptions() { SingleReader = true });
+            _deserializeChannel = Channel.CreateBounded<ValueTuple<Guid, Segment>>(new BoundedChannelOptions(deserializeCapacity)
+            { SingleReader = true, SingleWriter = false, FullMode = BoundedChannelFullMode.Wait });
+            _processChannel = Channel.CreateBounded<ValueTuple<Guid, IPacket, Action<IPacket>>>(new BoundedChannelOptions(processCapacity)
+            { SingleReader = true, SingleWriter = false, FullMode = BoundedChannelFullMode.Wait });
+            _serializeChannel = Channel.CreateBounded<ValueTuple<Guid, IPacket>>(new BoundedChannelOptions(serializeCapacity)
+            { SingleReader = true, SingleWriter = false, FullMode = BoundedChannelFullMode.Wait });
 
-            _supervisorChannel = Channel.CreateUnbounded<SupervisorWork>(new UnboundedChannelOptions() { SingleReader = true });
+            _supervisorChannel = Channel.CreateBounded<SupervisorWork>(new BoundedChannelOptions(supervisorCapacity)
+            { SingleReader = true, SingleWriter = false, FullMode = BoundedChannelFullMode.Wait });
+
+            _correlatorManager = new DuneCorrelatorManager(
+                _shutdownCts,
+                _peerManager,
+                EnqueueSerialize);
         }
+
+        // ── Public enqueue API ─────────────────────────────────────────────
 
         /// <summary>
         /// Enqueues a received segment for deserialization. Called directly from the SAEA callback
@@ -138,7 +166,8 @@ namespace DuneServer
         /// </summary>
         public void EnqueueDeserialize(Guid peerId, Segment segment)
         {
-            _deserializeChannel.Writer.TryWrite(new ValueTuple<Guid, Segment>(peerId, segment));
+            if (!_deserializeChannel.Writer.TryWrite(new ValueTuple<Guid, Segment>(peerId, segment)))
+                segment.Release();  // Channel completed — release pooled segment
         }
 
         /// <summary>
@@ -160,6 +189,8 @@ namespace DuneServer
             _supervisorChannel.Writer.TryWrite(new SupervisorWork(peerId, SupervisorWorkKind.ReArmReceive));
         }
 
+        // ── Lifecycle ──────────────────────────────────────────────────────
+
         /// <summary>
         /// Starts the pipeline: connection accept loop, serialization, processing, and the
         /// wake-on-demand supervisor.
@@ -171,29 +202,37 @@ namespace DuneServer
             var token = _shutdownCts.Token;
 
             // Subscribe to accept events — callbacks signal the Connection thread via semaphore
-            _peerServer.OnPeerConnected += OnPeerServerConnected;
-            _peerServer.OnAcceptFailed += OnPeerServerAcceptFailed;
+            _peerServer.OnPeerConnected += (p) => ConnectionStage.OnPeerServerConnected(this);
+            _peerServer.OnAcceptFailed += (e) => ConnectionStage.OnPeerServerAcceptFailed(this);
 
             // Prime the accept semaphore so the Connection thread's first iteration proceeds
             _acceptSemaphore.Release();
 
             // Task 0: Connection — semaphore-gated active accept loop
-            _pipelineTasks[ConnectionTaskIndex] = Task.Run(() => ConnectionThreadLoop(_peerServer, token), token);
+            _pipelineTasks[ConnectionTaskIndex] = Task.Run(
+                async () => await ConnectionStage.RunLoop(this, _peerServer, token).ConfigureAwait(false), token);
 
             // Task 1: Serialization & Cryptography — decrypt/deserialize inbound, serialize/encrypt outbound
-            _pipelineTasks[SerializationTaskIndex] = Task.Run(() => SerializationThreadLoop(token), token);
+            _pipelineTasks[SerializationTaskIndex] = Task.Run(
+                async () => await SerializationStage.RunLoop(this, token).ConfigureAwait(false), token);
 
             // Task 2: Processing — business logic, dispatches packets
-            _pipelineTasks[ProcessingTaskIndex] = Task.Run(() => ProcessingThreadLoop(token), token);
+            _pipelineTasks[ProcessingTaskIndex] = Task.Run(
+                async () => await ProcessingStage.RunLoop(this, token).ConfigureAwait(false), token);
 
             // Task 3: Supervisor — wake-on-demand receiver arming + send-loop starting
-            _pipelineTasks[SupervisorTaskIndex] = Task.Run(() => SupervisorLoop(token), token);
+            _pipelineTasks[SupervisorTaskIndex] = Task.Run(
+                async () => await SupervisorStage.RunLoop(this, token).ConfigureAwait(false), token);
         }
 
-        /// <summary>Stops the pipeline gracefully.</summary>
-        public async Task StopAsync()
+        /// <summary>
+        /// Performs all synchronous shutdown work: cancels the pipeline token, unwires event
+        /// handlers, cleans up correlators, and completes channels. Pipeline tasks exit on their
+        /// own when channels are completed and the token is cancelled. Idempotent.
+        /// </summary>
+        public void Stop()
         {
-            if (Interlocked.Exchange(ref _disposed, 1) != 0) return;
+            if (Interlocked.Exchange(ref _stopRequested, 1) != 0) return;
 
             // Signal shutdown
             _shutdownCts.Cancel();
@@ -201,24 +240,31 @@ namespace DuneServer
             // Unsubscribe from PeerServer events
             if (_peerServer != null)
             {
-                _peerServer.OnPeerConnected -= OnPeerServerConnected;
-                _peerServer.OnAcceptFailed -= OnPeerServerAcceptFailed;
+                _peerServer.OnPeerConnected -= (p) => ConnectionStage.OnPeerServerConnected(this);
+                _peerServer.OnAcceptFailed -= (e) => ConnectionStage.OnPeerServerAcceptFailed(this);
             }
 
+            // Clean up correlators — fail pending requests and dispose
+            _correlatorManager.CleanupAll();
+
             // Complete producer channels so consumers drain and exit.
-            _serializeChannel.Writer.Complete();      // Processing stops producing outbound
-            _processChannel.Writer.Complete();        // Serialization inbound stops
-            _deserializeChannel.Writer.Complete();    // (receive callbacks may still enqueue during teardown)
-            _supervisorChannel.Writer.Complete();     // Supervisor drain
+            _serializeChannel.Writer.Complete();
+            _processChannel.Writer.Complete();
+            _deserializeChannel.Writer.Complete();
+            _supervisorChannel.Writer.Complete();
+        }
 
-            // Wait for all tasks to finish draining (filter out null tasks)
-            var tasks = new List<Task>(_pipelineTasks.Length);
-            foreach (var task in _pipelineTasks)
-                if (task != null) tasks.Add(task);
+        /// <summary>Stops the pipeline and waits for all pipeline tasks to finish draining.</summary>
+        public async Task StopAsync()
+        {
+            Stop();
 
+            // Wait for all tasks to finish draining
             try
             {
-                await Task.WhenAll(tasks);
+                var activeTasks = new System.Collections.Generic.List<Task>();
+                foreach (var t in _pipelineTasks) if (t != null) activeTasks.Add(t);
+                await Task.WhenAll(activeTasks).ConfigureAwait(false);
             }
             catch (OperationCanceledException)
             {
@@ -234,323 +280,25 @@ namespace DuneServer
             _shutdownCts.Dispose();
         }
 
-        // ============================================================
-        // Task 0: Connection
-        // ============================================================
-        /// <summary>
-        /// Connection thread: semaphore-gated active accept loop.
-        /// The thread owns the accept lifecycle — callbacks only signal via semaphore.
-        /// </summary>
-        private async Task ConnectionThreadLoop(PeerServer peerServer, CancellationToken token)
+        // ── Correlator management (delegated to DuneCorrelatorManager) ────────
+
+        /// <inheritdoc cref="DuneCorrelatorManager.WirePeer"/>
+        public void WirePeer(IManagedPeer managed) =>
+            _correlatorManager.WirePeer(managed);
+
+        /// <inheritdoc cref="DuneCorrelatorManager.GetOrCreateCorrelator"/>
+        public IRequestCorrelator? GetOrCreateCorrelator(Guid peerId) =>
+            _correlatorManager.GetOrCreateCorrelator(peerId);
+
+        /// <inheritdoc cref="DuneCorrelatorManager.RemoveCorrelator"/>
+        public void RemoveCorrelator(Guid peerId) =>
+            _correlatorManager.RemoveCorrelator(peerId);
+
+        // ── Helpers ────────────────────────────────────────────────────────
+
+        private void LogPipelineError(string method, Guid peerId, Exception ex)
         {
-            try
-            {
-                while (!token.IsCancellationRequested)
-                {
-                    // Wait for signal that it's safe to accept (initial prime or post-accept)
-                    await _acceptSemaphore.WaitAsync(token);
-
-                    try
-                    {
-                        peerServer.AcceptConnection();
-                    }
-                    catch
-                    {
-                        // Accept threw — release semaphore so we retry after a brief delay
-                        _acceptSemaphore.Release();
-                        await Task.Delay(10, token);
-                    }
-                }
-            }
-            catch (OperationCanceledException) { }
-        }
-
-        private void OnPeerServerConnected(IPeer peer) => _acceptSemaphore.Release();
-        private void OnPeerServerAcceptFailed(SocketError error) => _acceptSemaphore.Release();
-
-        // ============================================================
-        // Task 1: Serialization & Cryptography
-        // ============================================================
-        /// <summary>
-        /// Serialization thread: handles both inbound (decrypt/deserialize) and outbound
-        /// (serialize/encrypt). Inbound → ProcessChannel. Outbound → per-peer send queue via
-        /// <see cref="DuneManagedPeer.EnqueueSend"/>, which wakes the supervisor to start the
-        /// peer's send loop.
-        /// </summary>
-        private void SerializationThreadLoop(CancellationToken token)
-        {
-            var deserializeReader = _deserializeChannel.Reader;
-            var serializeReader = _serializeChannel.Reader;
-
-            while (!token.IsCancellationRequested)
-            {
-                try
-                {
-                    // Wait for data on either channel
-                    var inboundTask = deserializeReader.WaitToReadAsync(token).AsTask();
-                    var outboundTask = serializeReader.WaitToReadAsync(token).AsTask();
-
-                    Task.WhenAny(inboundTask, outboundTask).GetAwaiter().GetResult();
-
-                    // Drain both channels — TryRead is non-blocking and returns false if empty.
-                    bool gotInbound = false;
-                    bool gotOutbound = false;
-
-                    while (deserializeReader.TryRead(out var inItem))
-                    {
-                        gotInbound = true;
-                        ProcessInbound(inItem.Item1, inItem.Item2);
-                    }
-
-                    while (serializeReader.TryRead(out var outItem))
-                    {
-                        gotOutbound = true;
-                        ProcessOutbound(outItem.Item1, outItem.Item2);
-                    }
-
-                    // If both returned nothing, channels are likely completed — avoid a tight spin.
-                    if (!gotInbound && !gotOutbound)
-                        break;
-                }
-                catch (OperationCanceledException)
-                {
-                    break;
-                }
-                catch (Exception ex)
-                {
-                    LogPipelineError("SerializationLoop", Guid.Empty, ex);
-                }
-            }
-
-            // Drain remaining items
-            DrainInbound();
-            DrainOutbound();
-        }
-
-        private void ProcessInbound(Guid peerId, Segment segment)
-        {
-            var peer = _peerManager.GetPeer(peerId);
-            if (peer == null || !peer.IsConnected)
-            {
-                segment.Release();
-                return;
-            }
-
-            try
-            {
-                var result = peer.Peer.DecryptAndDeserialize(segment);
-                if (result.HasValue)
-                {
-                    var packet = result.Value.Packet;
-                    var handler = result.Value.Handler;
-                    _processChannel.Writer.TryWrite(new ValueTuple<Guid, IPacket, Action<IPacket>>(peerId, packet, handler));
-                }
-            }
-            catch (Exception ex)
-            {
-                segment.Release();
-                LogPipelineError("ProcessInbound", peerId, ex);
-            }
-        }
-
-        private void ProcessOutbound(Guid peerId, IPacket packet)
-        {
-            var peer = _peerManager.GetPeer(peerId);
-            if (peer == null || !peer.IsConnected)
-                return;
-
-            try
-            {
-                var segment = peer.Peer.SerializeAndEncrypt(packet);
-                if (segment.SegmentIndex != 0)
-                {
-                    // Route into the peer's per-peer send queue. EnqueueSend wakes the supervisor
-                    // (via the injected notify callback) to start the send loop if it's idle.
-                    ((DuneManagedPeer)peer).EnqueueSend(packet, segment, packet.PacketSize);
-                }
-                // On serialize failure, Peer.OnSerializeFailed fires; segment already released.
-            }
-            catch (Exception ex)
-            {
-                LogPipelineError("ProcessOutbound", peerId, ex);
-            }
-        }
-
-        private void DrainInbound()
-        {
-            while (_deserializeChannel.Reader.TryRead(out var item))
-                item.Item2.Release();
-        }
-
-        private void DrainOutbound()
-        {
-            // Outbound packets have no segment yet (serialization was never attempted); nothing to release.
-            while (_serializeChannel.Reader.TryRead(out var _)) { }
-        }
-
-        // ============================================================
-        // Task 2: Processing
-        // ============================================================
-        /// <summary>
-        /// Processing thread: dequeues deserialized packets, executes business logic, enqueues
-        /// responses to the serialize channel. Also sweeps correlator timeouts periodically.
-        /// </summary>
-        private void ProcessingThreadLoop(CancellationToken token)
-        {
-            var reader = _processChannel.Reader;
-            var timeoutCheckInterval = TimeSpan.FromMilliseconds(100);
-            var lastTimeoutCheck = DateTime.UtcNow;
-
-            while (!token.IsCancellationRequested)
-            {
-                try
-                {
-                    if (reader.WaitToReadAsync(token).GetAwaiter().GetResult())
-                    {
-                        while (reader.TryRead(out var item))
-                        {
-                            var peerId = item.Item1;
-                            var packet = item.Item2;
-                            var handler = item.Item3;
-                            ProcessPacket(peerId, packet, handler);
-                        }
-                    }
-
-                    // Periodic timeout processing for all correlators
-                    var now = DateTime.UtcNow;
-                    if (now - lastTimeoutCheck >= timeoutCheckInterval)
-                    {
-                        lastTimeoutCheck = now;
-                        var nowOffset = new DateTimeOffset(now);
-                        foreach (var correlator in _correlators.Values)
-                            correlator.ProcessTimeouts(nowOffset);
-                    }
-                }
-                catch (OperationCanceledException)
-                {
-                    break;
-                }
-                catch (Exception ex)
-                {
-                    LogPipelineError("ProcessingLoop", Guid.Empty, ex);
-                }
-            }
-
-            // Drain remaining
-            while (reader.TryRead(out var item)) { /* packet dropped */ }
-        }
-
-        private void ProcessPacket(Guid peerId, IPacket packet, Action<IPacket> handler)
-        {
-            // Extension point: derived server classes can intercept packets before
-            // correlator lookup and handler invocation
-            if (_packetHandler != null && _packetHandler(peerId, packet))
-                return;
-
-            if (packet is ICorrelatedPacket correlatedPacket)
-            {
-                var correlator = _correlators.GetValueOrDefault(peerId);
-                if (correlator != null)
-                {
-                    correlator.OnResponse(correlatedPacket);
-                    return; // consumed by correlator — skip the normal handler
-                }
-            }
-
-            try
-            {
-                handler?.Invoke(packet);
-            }
-            catch (Exception ex)
-            {
-                LogPipelineError("ProcessPacket", peerId, ex);
-            }
-        }
-
-        // ============================================================
-        // Task 3: Supervisor (wake-on-demand receive-arm + send-loop-start)
-        // ============================================================
-        /// <summary>
-        /// Supervisor loop: waits on the supervisor channel and, when signaled, arms a peer's
-        /// receive or starts its send loop. Never polls — only acts on demand.
-        /// </summary>
-        private async Task SupervisorLoop(CancellationToken token)
-        {
-            var reader = _supervisorChannel.Reader;
-            try
-            {
-                while (await reader.WaitToReadAsync(token))
-                {
-                    while (reader.TryRead(out var work))
-                    {
-                        try
-                        {
-                            var peer = _peerManager.GetPeer(work.PeerId);
-                            if (!(peer is DuneManagedPeer managed) || !managed.IsConnected)
-                                continue;
-
-                            switch (work.Kind)
-                            {
-                                case SupervisorWorkKind.ReArmReceive:
-                                    managed.ArmReceive();
-                                    break;
-                                case SupervisorWorkKind.StartSendLoop:
-                                    managed.StartSendLoop();
-                                    break;
-                            }
-                        }
-                        catch (Exception ex)
-                        {
-                            LogPipelineError("Supervisor", work.PeerId, ex);
-                        }
-                    }
-                }
-            }
-            catch (OperationCanceledException) { }
-            catch (ChannelClosedException) { }
-        }
-
-        // ============================================================
-        // Correlator management
-        // ============================================================
-        /// <summary>
-        /// Wires a newly-connected peer into the supervisor: injects the pipeline cancellation
-        /// token and the send-work-available callback so the peer's <c>EnqueueSend</c> can wake
-        /// the supervisor to start its send loop. Call from <c>DuneServer.OnServerPeerConnected</c>
-        /// when the peer is added, before any send.
-        /// </summary>
-        public void WirePeer(DuneManagedPeer managed)
-        {
-            managed.ConfigurePipeline(_shutdownCts.Token, p =>
-                _supervisorChannel.Writer.TryWrite(new SupervisorWork(p.PeerId, SupervisorWorkKind.StartSendLoop)));
-        }
-
-        /// <summary>
-        /// Gets or creates a RequestCorrelator for the specified peer. The correlator's
-        /// <c>ExternalSendCallback</c> routes outbound requests through the serialize stage so
-        /// they use the same per-peer send queue (ordered, single-flight). NOTE: the peer must
-        /// already be wired via <see cref="WirePeer"/>.
-        /// </summary>
-        public IRequestCorrelator? GetOrCreateCorrelator(Guid peerId)
-        {
-            return _correlators.GetOrAdd(peerId, id =>
-            {
-                var peer = _peerManager.GetPeer(id);
-                if (peer == null || !peer.IsConnected)
-                    return null!;
-
-                var correlator = new RequestCorrelator(peer.Peer);
-                // Route outbound requests through the serialize stage (serialize + per-peer send queue).
-                correlator.ExternalSendCallback = packet => EnqueueSerialize(peerId, packet);
-                return correlator;
-            });
-        }
-
-        /// <summary>Removes and disposes the correlator for a peer (call on disconnect).</summary>
-        public void RemoveCorrelator(Guid peerId)
-        {
-            if (_correlators.TryRemove(peerId, out var correlator))
-                correlator.Dispose();
+            // No-op: diagnostic writer removed
         }
     }
 }

@@ -7,13 +7,16 @@
   </PropertyGroup>
 
   <ItemGroup>
+    <InternalsVisibleTo Include="DuneServer.Tests" />
+  </ItemGroup>
+
+  <ItemGroup>
     <Folder Include="src\" />
   </ItemGroup>
 
   <ItemGroup>
     <ProjectReference Include="..\DuneApplication\DuneApplication.csproj" />
     <ProjectReference Include="..\..\..\DuneNetworking\src\DunePresentation\DunePresentation.csproj" />
-    <PackageReference Include="System.Threading.Channels" Version="6.0.0" />
   </ItemGroup>
 
 </Project>

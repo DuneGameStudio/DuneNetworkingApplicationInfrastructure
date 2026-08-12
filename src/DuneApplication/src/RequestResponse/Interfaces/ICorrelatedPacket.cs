@@ -1,5 +1,3 @@
-using System;
-
 namespace DuneApplication.RequestResponse.Interfaces
 {
     /// <summary>
@@ -15,6 +13,6 @@ namespace DuneApplication.RequestResponse.Interfaces
     public interface ICorrelatedPacket
     {
         /// <summary>Gets or sets the unique identifier correlating a request with its response.</summary>
-        Guid CorrelationId { get; set; }
+        int CorrelationId { get; set; }
     }
 }

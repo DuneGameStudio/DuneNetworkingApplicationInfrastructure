@@ -5,7 +5,7 @@ Application-layer building blocks for the DuneNetworking library. Three projects
 ```
 DuneApplication  — shared abstractions (interfaces + concrete types)
 DuneClient       — client connection manager
-DuneServer       — server facade + five-thread pipeline
+DuneServer       — server facade + four-thread pipeline with callback-chained I/O
 ```
 
 All three reference `DunePresentation` from the sibling DuneNetworking library.
@@ -41,6 +41,7 @@ All three reference `DunePresentation` from the sibling DuneNetworking library.
 ### DuneServer
 
 * [`DuneServer`](#duneserver)
+* [`DuneCorrelatorManager`](#dunecorrelatormanager)
 * [`DuneServerPipeline`](#duneserverpipeline)
 * [`DunePeerManager`](#dunepeermanager)
 * [`DuneSessionManager`](#dunesessionmanager)
@@ -80,6 +81,8 @@ interface IManagedPeer : IDisposable
 | Method                               | Description                                     |
 | ------------------------------------ | ----------------------------------------------- |
 | `DisconnectAsync(DisconnectReason)`  | Graceful disconnect. Stores reason in metadata. |
+| `EnqueueSend(IPacket, Segment, int)` | Queues an outbound packet on the peer's send loop. Default implementation releases the segment. |
+| `ArmReceive()`                       | Arms (or re-arms) the receive loop. Default no-op. |
 | `Dispose()`                          | Disposes the underlying peer. Idempotent.       |
 
 **See also:** [`DuneManagedPeer`](#dunemanagedpeer), [`IPeer`](https://github.com/anthropics/DuneNetworking/blob/main/docs/specs/api.md#ipeer)
@@ -93,12 +96,13 @@ Concrete managed peer. Wraps a raw peer with a stable GUID identity, connection 
 **Namespace:** `DuneApplication.Peer`
 
 ```C#
-new DuneManagedPeer(IPeer peer)
+new DuneManagedPeer(IPeer peer, IDiagnosticWriter? diagnostics = null)
 ```
 
-| Parameter | Type     | Description                    |
-| --------- | -------- | ------------------------------ |
-| `peer`    | `IPeer`  | Must not be null.              |
+| Parameter     | Type                  | Description                                         |
+| ------------- | --------------------- | --------------------------------------------------- |
+| `peer`        | `IPeer`               | Must not be null.                                    |
+| `diagnostics` | `IDiagnosticWriter?`  | Optional diagnostic writer. Defaults to no-op.       |
 
 Implements `IManagedPeer`.
 
@@ -108,7 +112,7 @@ Implements `IManagedPeer`.
 
 ### `IPeerManager`
 
-Server-side peer collection with routing operations.
+Server-side peer collection with lookup and disconnect operations.
 
 **Namespace:** `DuneApplication.Peer.Interfaces`
 
@@ -121,27 +125,26 @@ interface IPeerManager : IDisposable
 | Property | Type                                 | Description                     |
 | -------- | ------------------------------------ | ------------------------------- |
 | `Peers`  | `IEnumerable<IManagedPeer>`          | All connected managed peers.    |
+| `PeerCount` | `int`                              | Number of connected peers.      |
 
 #### Methods
 
 | Method                                                             | Returns                   | Description                                                                                      |
 | ------------------------------------------------------------------ | ------------------------- | ------------------------------------------------------------------------------------------------ |
-| `AddPeer(IManagedPeer peer)`                                      | `void`                    | Adds a peer. Fires `PeerConnected`.                                                              |
-| `RemovePeer(IManagedPeer peer)`                                    | `bool`                    | Removes and disposes. Fires `PeerDisconnected`.                                                  |
-| `FindPeerById(Guid peerId)`                                        | `IManagedPeer?`           | Lookup by identity. Returns null if not found.                                                   |
-| `FindByPredicate(Func<IManagedPeer, bool> predicate)`              | `IManagedPeer?`           | First peer matching the predicate. Returns null if none.                                         |
-| `DisconnectPeer(Guid peerId, DisconnectReason reason)`             | `void`                    | Initiates graceful disconnect for the given peer.                                                |
-| `SendToAll(Segment segment, int packetSize)`                       | `void`                    | Broadcasts a segment to all connected peers.                                                     |
-| `SendToPeer(Guid peerId, Segment segment, int packetSize)`         | `void`                    | Sends a segment to a specific peer.                                                              |
+| `GetPeer(Guid peerId)`                                             | `IManagedPeer?`           | Lookup by identity. Returns null if not found.                                                   |
+| `FindByPredicate(Predicate<IManagedPeer> predicate)`               | `IManagedPeer?`           | First peer matching the predicate. Returns null if none.                                         |
+| `FindByPredicateAll(Predicate<IManagedPeer> predicate)`            | `IReadOnlyCollection<IManagedPeer>` | All peers matching the predicate.                     |
+| `DisconnectPeer(Guid peerId, DisconnectReason reason)`             | `void`                    | Fires `PeerDisconnected`, then disconnects and disposes.                                         |
+| `DisconnectAll(DisconnectReason reason)`                           | `void`                    | Disconnects all peers. Fires `PeerDisconnected` for each.                                        |
 
 #### Events
 
 | Event                | Signature                                        | Description                                         |
 | -------------------- | ------------------------------------------------ | --------------------------------------------------- |
 | `PeerConnected`      | `Action<IManagedPeer>`                           | Fires when a peer is added.                         |
-| `PeerDisconnected`   | `Action<IManagedPeer, DisconnectReason>`         | Fires before a peer is removed.                     |
+| `PeerDisconnected`   | `Action<IManagedPeer, DisconnectReason>`         | Fires on disconnect, before the peer is disposed.   |
 
-**> **Invariant:** a peer in the collection is connected. On disconnect, the peer is removed from the collection and `PeerDisconnected` fires before removal.**
+**> **Invariant:** a peer in the collection is connected. `PeerDisconnected` fires after removal from the collection but before disposal — the peer object is live and inspectable.**
 
 ***
 
@@ -184,7 +187,7 @@ interface IConnectionManager : IDisposable
 
 ### `ISession`
 
-Peer grouping with shared context. Supports broadcast, targeted send, and lifecycle events.
+Peer grouping with shared context and lifecycle events.
 
 **Namespace:** `DuneApplication.Session.Interfaces`
 
@@ -200,24 +203,25 @@ interface ISession : IDisposable
 | `Name`      | `string`                            | Human-readable session name.                    |
 | `State`     | `SessionState`                      | Current lifecycle state.                        |
 | `Peers`     | `IEnumerable<IManagedPeer>`         | All peers currently in the session.             |
+| `PeerCount` | `int`                               | Number of peers in the session.                 |
 | `Metadata`  | `IDictionary<string, object?>`      | Consumer-defined key-value store.               |
 
 #### Methods
 
-| Method                                  | Description                                               |
-| --------------------------------------- | --------------------------------------------------------- |
-| `AddPeer(IManagedPeer peer)`            | Adds a peer to the session. Fires `PeerJoined`.           |
-| `RemovePeer(IManagedPeer peer)`         | Removes a peer. Fires `PeerLeft`.                         |
-| `SendToAll(Segment, int)`               | Broadcasts a segment to all session peers.                |
-| `SendToPeer(Guid, Segment, int)`        | Sends a segment to a specific session peer.               |
+| Method                                  | Returns             | Description                                               |
+| --------------------------------------- | ------------------- | --------------------------------------------------------- |
+| `AddPeer(IManagedPeer peer)`            | `void`              | Adds a peer to the session. Fires `PeerJoined`.           |
+| `RemovePeer(IManagedPeer peer)`         | `bool`              | Removes a peer. Returns true if removed. Fires `PeerLeft`.|
+| `ContainsPeer(Guid peerId)`             | `bool`              | Checks if a peer is in this session.                      |
 
 #### Events
 
-| Event           | Signature                                  | Description                                          |
+| Event               | Signature                                  | Description                                                 |
 | --------------- | ------------------------------------------ | ---------------------------------------------------- |
 | `StateChanged`  | `Action<SessionState>`                     | Fires on state transition.                           |
 | `PeerJoined`    | `Action<IManagedPeer>`                     | Fires when a peer joins.                             |
 | `PeerLeft`      | `Action<IManagedPeer>`                     | Fires when a peer leaves.                            |
+| `SessionDestroyed` | `Action<ISession>`                      | Fires when the session is destroyed.                 |
 
 **> **Invariant:** a peer can appear in at most one session at a time. The session manager enforces this.**
 
@@ -240,6 +244,7 @@ interface ISessionManager : IDisposable
 | `Create(string name, IDictionary<string, object?>? metadata = null)` | `ISession`     | Creates a new session with the given name.                                                    |
 | `Destroy(Guid sessionId)`                                            | `void`         | Destroys a session. Removes all peers from it.                                                |
 | `GetSession(Guid sessionId)`                                         | `ISession?`    | Lookup by ID.                                                                                 |
+| `GetSessionByName(string name)`                                      | `ISession?`    | Lookup by name. Returns null if not found.                                                    |
 | `AddPeerToSession(Guid peerId, Guid sessionId)`                      | `void`         | Adds a peer to a session. If already in a session, implicitly moves it. Fires `PeerMoved`.     |
 | `RemovePeerFromSession(Guid peerId)`                                 | `void`         | Removes a peer from its current session.                                                      |
 | `MovePeer(Guid peerId, Guid newSessionId)`                           | `void`         | Moves a peer from its current session to a new one.                                           |
@@ -247,9 +252,10 @@ interface ISessionManager : IDisposable
 
 #### Properties
 
-| Property  | Type                              | Description                    |
-| --------- | --------------------------------- | ------------------------------ |
-| `Sessions`| `IEnumerable<ISession>`           | All active sessions.           |
+| Property      | Type                              | Description                                  |
+| ------------- | --------------------------------- | -------------------------------------------- |
+| `Sessions`    | `IEnumerable<ISession>`           | All active sessions.                          |
+| `SessionCount`| `int`                             | Number of active sessions.                    |
 
 #### Events
 
@@ -277,7 +283,7 @@ interface ICorrelatedPacket : IPacket
 
 | Property         | Type           | Description                                         |
 | ---------------- | -------------- | --------------------------------------------------- |
-| `CorrelationId`  | `int`          | Unique identifier for matching requests to responses.|
+| `CorrelationId`  | `Guid`         | Unique identifier for matching requests to responses.|
 
 ***
 
@@ -323,10 +329,10 @@ interface ICorrelationStrategy
 
 | Method                                         | Returns | Description                                             |
 | ---------------------------------------------- | ------- | ------------------------------------------------------- |
-| `GenerateCorrelationId()`                      | `int`   | Generates a unique correlation ID.                      |
-| `MatchResponse(ICorrelatedPacket, IRequestCorrelator)` | `bool` | Whether this response should be matched by the correlator. |
+| `GenerateCorrelationId(ICorrelatedPacket request)` | `Guid` | Generates a unique correlation ID from the request packet.|
+| `Matches(ICorrelatedPacket request, ICorrelatedPacket response)` | `bool` | Whether this response matches the request. |
 
-**Default:** `CorrelationStrategy` uses an atomic counter for ID generation and always matches.
+**Default:** `CorrelationStrategy` uses `Guid.NewGuid()` for ID generation and always matches.
 
 ***
 
@@ -337,32 +343,33 @@ Concrete implementation of request-response correlation. Wraps a peer, tracks pe
 **Namespace:** `DuneApplication.RequestResponse`
 
 ```C#
-new RequestCorrelator(IPeer peer, ICorrelationStrategy? strategy = null)
+new RequestCorrelator(IPeer peer, ICorrelationStrategy? strategy = null, IDiagnosticWriter? diagnostics = null)
 ```
 
 | Parameter    | Type                           | Description                                      |
 | ------------ | ------------------------------ | ------------------------------------------------ |
 | `peer`       | `IPeer`                        | The peer to send through and receive from.       |
 | `strategy`   | `ICorrelationStrategy?`        | Custom strategy. Falls back to `CorrelationStrategy`. |
+| `diagnostics`| `IDiagnosticWriter?`           | Structured diagnostic writer. Falls back to no-op.|
 
 #### Properties
 
 | Property              | Type                                | Description                              |
 | --------------------- | ----------------------------------- | ---------------------------------------- |
-| `PendingRequests`     | `Dictionary<int, CorrelationRequest>`| All pending requests keyed by ID.       |
+| `PendingRequests`     | `IReadOnlyCollection<CorrelationRequest>`| All pending requests.               |
 
 #### Methods
 
 | Method                                                                 | Returns | Description                                                     |
 | ---------------------------------------------------------------------- | ------- | --------------------------------------------------------------- |
 | `RegisterCorrelation<TReq, TRes>()`                                    | `void`  | Registers a request-response type pair.                         |
-| `SendRequest<TReq, TRes>(TReq request, TimeSpan timeout, Action<CorrelationResult<TRes>> callback)` | `void` | Sends a request and registers a callback for the response.       |
-| `CancelRequest(int correlationId)`                                      | `bool`  | Cancels a pending request by correlation ID.                     |
-| `ClearPendingRequests()`                                                | `void`  | Cancels all pending requests.                                    |
-| `OnResponse(ICorrelatedPacket packet)`                                  | `void`  | Feeds an incoming response to the correlator. Called on receive. |
-| `OnConnectionLost()`                                                    | `void`  | Marks all pending requests as failed (connection lost).           |
-| `ProcessTimeouts(DateTimeOffset now)`                                   | `void`  | Checks for and fires timeout callbacks.                          |
-| `Dispose()`                                                             | `void`  | Disposes pending requests and cancels timers.                    |
+| `SendRequest<TReq, TRes>(TReq request, TimeSpan timeout, Action<CorrelationResult<TRes>> callback)` | `CorrelationRequest` | Sends a request, registers a callback, and returns a tracking object.|
+| `CancelRequest(Guid correlationId)`                                     | `bool`  | Cancels a pending request by correlation ID.                     |
+| `ClearPendingRequests()`                                               | `void`  | Cancels all pending requests.                                    |
+| `OnResponse(ICorrelatedPacket packet)`                                 | `void`  | Feeds an incoming response to the correlator. Called on receive. |
+| `OnConnectionLost()`                                                   | `void`  | Marks all pending requests as failed (connection lost).           |
+| `ProcessTimeouts(DateTimeOffset now)`                                  | `void`  | Checks for and fires timeout callbacks.                          |
+| `Dispose()`                                                            | `void`  | Disposes pending requests and cancels timers.                     |
 
 #### Events
 
@@ -399,12 +406,12 @@ Tracks a pending request awaiting a response.
 
 | Property        | Type              | Description                                  |
 | --------------- | ----------------- | -------------------------------------------- |
-| `CorrelationId` | `int`             | Unique identifier.                           |
+| `CorrelationId` | `Guid`            | Unique identifier.                           |
 | `Request`       | `ICorrelatedPacket` | The original request packet.               |
 | `Response`      | `ICorrelatedPacket?` | The received response (null if pending).  |
 | `IsCompleted`   | `bool`            | `true` if matched or timed out.              |
-| `TimeSent`      | `DateTimeOffset`  | UTC time the request was sent.               |
-| `Elapsed`       | `TimeSpan`        | Time since sent.                             |
+| `SentAt`        | `DateTime`        | UTC time the request was sent.               |
+| `PendingTime`   | `TimeSpan`        | Time since sent.                             |
 
 ***
 
@@ -418,7 +425,7 @@ The outcome of a request-response correlation attempt.
 | ------------------ | ---------- | ------------------------------------------------------- |
 | `Success`          | `bool`     | `true` if the response was matched.                     |
 | `Response`         | `T?`       | The response packet (null on failure).                  |
-| `CorrelationId`    | `int`      | The correlation ID used.                                |
+| `CorrelationId`    | `Guid`     | The correlation ID used.                                |
 | `Elapsed`          | `TimeSpan` | Time from send to response/timeout.                     |
 | `FailureReason`    | `CorrelationFailureReason` | Why it failed (if `Success` is false).       |
 
@@ -433,9 +440,10 @@ Reason codes for failed correlations.
 | Value             | Meaning                                                    |
 | ----------------- | ---------------------------------------------------------- |
 | `Timeout`         | The request exceeded its timeout.                          |
-| `NoPendingMatch`  | A response arrived with no matching pending request.       |
 | `ConnectionLost`  | The connection was lost before a response arrived.         |
-| `AlreadyCompleted`| The request was already resolved when the response arrived.|
+| `SerializationError` | Serialization failed during request send or response decode.|
+| `Mismatch`        | A response arrived with no matching pending request.       |
+| `Cancelled`       | The request was explicitly cancelled.                      |
 
 ***
 
@@ -522,13 +530,16 @@ Concrete client connection manager. Wraps `PeerClient` with identity assignment,
 **Namespace:** `DuneClient`
 
 ```C#
-new DuneClient(PacketRegistry? registry = null, Func<IPacketEncryptor>? encryptor = null)
+new DuneClient()
+new DuneClient(PacketRegistry registry)
+new DuneClient(PacketRegistry registry, Func<IPacketEncryptor>? encryptor, IDiagnosticWriter? diagnostics)
 ```
 
-| Parameter    | Type                         | Description                                  |
-| ------------ | ---------------------------- | -------------------------------------------- |
-| `registry`   | `PacketRegistry?`            | Shared packet registry. Creates one if null. |
-| `encryptor`  | `Func<IPacketEncryptor>?`    | Per-connection encryptor factory.            |
+| Parameter     | Type                         | Description                                     |
+| ------------- | ---------------------------- | ----------------------------------------------- |
+| `registry`    | `PacketRegistry?`            | Shared packet registry. Creates one if null.    |
+| `encryptor`   | `Func<IPacketEncryptor>?`    | Per-connection encryptor factory.               |
+| `diagnostics` | `IDiagnosticWriter?`         | Optional diagnostic writer. Defaults to no-op.  |
 
 Implements `IConnectionManager`.
 
@@ -568,7 +579,7 @@ client.Connect("127.0.0.1", 5000);
 
 ### `DuneServer`
 
-Server facade. Composes `PeerServer`, `DunePeerManager`, `DuneSessionManager`, and `DuneServerPipeline`.
+Server facade. Composes `PeerServer`, `DunePeerManager`, `DuneSessionManager`, and `DuneServerPipeline`. Uses a dedicated setup thread for connection wiring — `OnServerPeerConnected` queues to a bounded channel, the setup thread performs all wiring work. `PeerManager.PeerDisconnected` drives session and correlator cleanup.
 
 **Namespace:** `DuneServer`
 
@@ -576,7 +587,7 @@ Server facade. Composes `PeerServer`, `DunePeerManager`, `DuneSessionManager`, a
 new DuneServer()
 ```
 
-Creates a default session named "default" and starts a five-thread pipeline on `StartPipeline()`.
+Creates a default session named "default". On `StartPipeline()`, starts the four-thread pipeline (Connection, S&C, Processing, Supervisor) and the dedicated setup thread for connection wiring.
 
 #### Properties
 
@@ -586,7 +597,7 @@ Creates a default session named "default" and starts a five-thread pipeline on `
 | `PeerManager`      | `IPeerManager`            | The peer collection.                              |
 | `SessionManager`   | `ISessionManager`         | The session manager.                              |
 | `DefaultSession`   | `ISession`                | The default session for new connections.          |
-| `Pipeline`         | `DuneServerPipeline`      | The five-thread pipeline.                         |
+| `Pipeline`         | `DuneServerPipeline`      | The four-thread pipeline with callback-chained I/O.|
 
 #### Methods
 
@@ -595,32 +606,71 @@ Creates a default session named "default" and starts a five-thread pipeline on `
 | `StartListening(string address, int port)`                 | Binds the server socket.                                 |
 | `StopListening()`                                          | Closes the listening socket.                             |
 | `AcceptConnection()`                                       | Begins an async accept.                                  |
-| `StartPipeline()`                                          | Starts all five pipeline threads.                        |
+| `StartPipeline()`                                          | Starts the pipeline threads (Connection, S&C, Processing, Supervisor) and the dedicated setup thread for connection wiring. |
 | `DisconnectPeer(Guid peerId, DisconnectReason reason)`     | Disconnects a peer by ID.                                |
-| `Dispose()`                                                | Stops pipeline, disposes all components. Idempotent.     |
+| `Stop()`                                                   | Unwires `PeerServer`, disconnects all peers, completes the setup channel, cancels the setup thread, and stops the pipeline. Idempotent. |
+| `Dispose()`                                                | Calls `Stop()`, waits for the setup thread to finish, then disposes all components. Idempotent. |
+| `DisposeAsync()`                                           | Graceful async disposal: unwires, disconnects, completes the setup channel, waits for setup thread and pipeline drain, best-effort cleanup. Idempotent. |
 
-**> **Connection wiring:** `DuneServer` wires receive and disconnect callbacks once per connection. The pipeline wires send callbacks per-send (inside `Task.Run`) to avoid duplicate handlers. `Transport.ReceiveArmed` / `SendArmed` are the single source of truth — the Transport sets/clears them, the pipeline reads them.**
+#### Events
+
+None. Connection events are fired exclusively through `PeerManager.PeerConnected` and `PeerManager.PeerDisconnected`. Derived classes subscribe to `PeerManager.PeerConnected` in their constructor.
+
+**> **Connection wiring:** `DuneServer.OnServerPeerConnected` creates a `DuneManagedPeer`, calls `PeerManager.AddPeerSilent()` (no event), and queues to the setup channel. The dedicated setup thread reads from the channel and invokes `SetupPeer` — assigns the default session, wires the pipeline, creates a correlator, wires callbacks, arms receive, and fires `PeerManager.PeerConnected` via `FirePeerConnected()`. When no setup thread is running (e.g., tests), `SetupPeer` is called directly. `PeerManager.PeerDisconnected` drives session and correlator cleanup. The socket's `OnDisconnected` callback unwires transport handlers and calls `RemovePeer`. `Transport.ReceiveArmed` / `SendArmed` are the single source of truth — the Transport sets/clears them, the pipeline reads them.**
+
+***
+
+### `DuneCorrelatorManager`
+
+Manages per-peer request correlators with explicit constructor dependencies — no pipeline internals access.
+
+**Namespace:** `DuneServer`
+
+```C#
+new DuneCorrelatorManager(CancellationTokenSource shutdownCts, IPeerManager peerManager,
+    IDiagnosticWriter diagnostics, Action<Guid, IPacket> enqueueSerialize)
+```
+
+| Parameter            | Type                         | Description                                      |
+|----------------------|------------------------------|--------------------------------------------------|
+| `shutdownCts`        | `CancellationTokenSource`    | Pipeline shutdown token source.                  |
+| `peerManager`        | `IPeerManager`               | Peer lookup for correlator creation.             |
+| `diagnostics`        | `IDiagnosticWriter`          | Error logging.                                   |
+| `enqueueSerialize`   | `Action<Guid, IPacket>`      | Callback to enqueue packets for serialization.   |
+
+#### Methods
+
+| Method                                        | Returns               | Description                                                |
+|-----------------------------------------------|-----------------------|------------------------------------------------------------|
+| `WirePeer(IManagedPeer managed)`              | `void`                | Injects pipeline cancellation token into the managed peer. |
+| `GetOrCreateCorrelator(Guid peerId)`          | `IRequestCorrelator?` | Creates or retrieves a correlator. Returns null after shutdown. |
+| `RemoveCorrelator(Guid peerId)`               | `void`                | Removes and disposes a peer's correlator.                  |
+| `CleanupAll()`                                | `void`                | Fails all pending requests with `ConnectionLost` and disposes all correlators. Idempotent. |
 
 ***
 
 ### `DuneServerPipeline`
 
-Five-thread pipeline implementation.
+Four-thread pipeline with callback-chained send and receive.
 
 **Namespace:** `DuneServer`
 
 ```C#
-new DuneServerPipeline(DunePeerManager peerManager, DuneSessionManager sessionManager, ISession defaultSession)
+new DuneServerPipeline(IPeerManager peerManager, ISessionManager sessionManager, ISession defaultSession,
+    Func<Guid, IPacket, bool>? packetHandler = null, ...)
 ```
 
 #### Methods
 
 | Method                                          | Description                                               |
 | ----------------------------------------------- | --------------------------------------------------------- |
-| `Start(PeerServer peerServer)`                   | Starts all five threads.                                  |
-| `StopAsync()`                                    | Cancels threads, completes channels, drains remaining.    |
+| `Start(PeerServer peerServer)`                   | Starts all pipeline threads (Connection, S&C, Processing, Supervisor).                                  |
+| `Stop()`                                         | Cancels shutdown token, unwires events, cleans up correlators, completes channels. Does not disconnect peers — that is `DuneServer`'s responsibility via `DisconnectAll`. |
+| `StopAsync()`                                    | Calls `Stop()`, then waits for all pipeline tasks to drain.    |
 | `EnqueueDeserialize(Guid peerId, Segment seg)`  | Enqueues a received segment for the S&C thread.           |
 | `EnqueueSerialize(Guid peerId, IPacket packet)`  | Enqueues a packet for serialization.                      |
+| `RequestReceiveArm(Guid peerId)`                 | Asks the supervisor to arm receive for a peer.            |
+| `WirePeer(IManagedPeer peer)`                    | Wires the peer into the pipeline (cancellation token, send-loop notification). |
 | `GetOrCreateCorrelator(Guid peerId)`             | Gets or creates a `RequestCorrelator` for a peer.         |
 | `RemoveCorrelator(Guid peerId)`                  | Removes and disposes a peer's correlator.                 |
 
@@ -629,10 +679,14 @@ new DuneServerPipeline(DunePeerManager peerManager, DuneSessionManager sessionMa
 | Thread | Name              | What It Does                                                     |
 | ------ | ----------------- | ---------------------------------------------------------------- |
 | 0      | Connection        | Semaphore-gated accept loop; completion runs on whichever thread SAEA fires, signals via semaphore |
-| 1      | Receiving         | Polls peers at 50ms; reads `Transport.ReceiveArmed` (read-only), arms `ReceiveAsync()` via `Task.Run` |
-| 2      | Serialization & Cryptography | Decrypt/deserialize inbound (releases segment), serialize/encrypt outbound. |
-| 3      | Processing        | Type dispatch, correlator matching, handler invocation.           |
-| 4      | Send              | Transmits segments via `Task.Run`; Transport releases on success, pipeline handler releases on failure |
+| 1      | Serialization & Cryptography | Decrypt/deserialize inbound (releases segment), serialize/encrypt outbound (enqueues to per-peer send queue). |
+| 2      | Processing        | Type dispatch, correlator matching, handler invocation.           |
+| 3      | Supervisor        | Wake-on-demand: arms receives and handles recoverable receive failures. Never polls. |
+
+**Callback-chained I/O (no dedicated threads):**
+
+- **Receive:** `OnPacketReceived` callback enqueues the segment and immediately re-arms `ReceiveAsync`. Supervisor only re-arms on recoverable failure.
+- **Send:** Per-peer loop on `DuneManagedPeer`. `EnqueueSend` arms directly. `OnPacketSent` re-arms the next item. `OnPacketSendFailed` retries transient errors or releases on terminal. Self-terminates when queue drains.
 
 ***
 
@@ -648,9 +702,14 @@ new DunePeerManager()
 
 #### Extra Methods
 
-| Method                           | Description                                         |
-| -------------------------------- | --------------------------------------------------- |
-| `NotifyPeerDisconnected(...)`    | Internal: fires `PeerDisconnected` and removes peer. |
+| Method                                                  | Description                                                  |
+| ------------------------------------------------------- | ------------------------------------------------------------ |
+| `AddPeer(IManagedPeer peer)`                            | Adds a peer and fires `PeerConnected`.                       |
+| `AddPeerSilent(IManagedPeer peer)`                      | Adds a peer without firing `PeerConnected`. Used by the setup thread path — the event is deferred until all wiring completes. |
+| `RemovePeer(IManagedPeer peer, DisconnectReason)`       | Removes from the collection and fires `PeerDisconnected`. Does not dispose — used for socket disconnects where the peer is still alive. |
+| `TryRemove(Guid peerId, out IManagedPeer? peer)`        | Removes without firing `PeerDisconnected`. Used for connection rejection when the peer was registered silently but cannot be set up. |
+| `DisconnectAll(DisconnectReason reason)`                | Disconnects all peers via `DisconnectPeer`. Fires `PeerDisconnected` for each. |
+| `MaxPeers`                                             | Maximum simultaneous connections. Defaults to `int.MaxValue`. |
 
 ***
 
@@ -661,10 +720,10 @@ Concrete `ISessionManager` with `ConcurrentDictionary` backing.
 **Namespace:** `DuneServer`
 
 ```C#
-new DuneSessionManager(DunePeerManager peerManager)
+new DuneSessionManager(IPeerManager peerManager)
 ```
 
-Uses `DunePeerManager` to look up peers by ID for broadcast operations. Fires `PeerJoined`, `PeerLeft`, and `PeerMoved` events.
+Uses `IPeerManager` to look up peers for `AddPeerToSession` and `MovePeer`. `RemovePeerFromSession` resolves the peer from the session's own membership — it does not depend on the peer manager. Fires `PeerJoined`, `PeerLeft`, and `PeerMoved` events.
 
 ***
 
@@ -675,7 +734,7 @@ Concrete `ISession` with lifecycle management.
 **Namespace:** `DuneServer`
 
 ```C#
-new DuneSession(string name, ISessionManager manager, IDictionary<string, object?>? metadata = null)
+new DuneSession(string name, IDictionary<string, object?>? metadata = null)
 ```
 
 #### Extra Methods
@@ -683,7 +742,9 @@ new DuneSession(string name, ISessionManager manager, IDictionary<string, object
 | Method               | Description                                             |
 | -------------------- | ------------------------------------------------------- |
 | `Activate()`         | Transitions to `Active` state. Fires `StateChanged`.    |
-| `Dispose()`          | Transitions to `Ending` then `Destroyed`. Fires events.  |
+| `End()`              | Transitions to `Ending` state. Fires `StateChanged`.     |
+| `Destroy()`           | Transitions to `Destroyed` state. Fires `StateChanged` and `SessionDestroyed`. Idempotent. |
+| `Dispose()`          | Calls `Destroy()`.                                       |
 
 ***
 
@@ -692,14 +753,44 @@ new DuneSession(string name, ISessionManager manager, IDictionary<string, object
 ### Server Peer Connection
 
 ```
-ServerConnector accepts connection (sync → connection thread, async → pool thread)
-  -> PeerServer wraps as IPeer
-  -> DuneServer wraps as DuneManagedPeer
-  -> PeerManager.AddPeer() -> fires PeerConnected
-  -> SessionManager.AddPeerToSession() -> fires PeerJoined
-  -> Pipeline.GetOrCreateCorrelator() -> creates RequestCorrelator
-  -> WirePeerCallbacks() -> wires OnPacketReceived, OnPacketReceiveFailed, OnDisconnected
-  -> semaphore signals Connection thread to arm next accept
+PeerServer accepts connection
+  -> DuneServer.OnServerPeerConnected creates DuneManagedPeer
+  -> PeerManager.AddPeerSilent() -> no event (IOCP thread, must return fast)
+  -> Queue to setup channel (or call SetupPeer directly if no setup thread)
+      -> Setup thread (or synchronous path):
+         -> SessionManager.AddPeerToSession(peer, default) -> fires PeerJoined
+         -> Pipeline.WirePeer() -> injects cancellation token
+         -> Pipeline.GetOrCreateCorrelator() -> creates RequestCorrelator
+         -> WirePeerCallbacks() -> wires OnPacketReceived, OnPacketReceiveFailed, OnDisconnected
+         -> Pipeline.RequestReceiveArm() -> arms initial receive
+         -> PeerManager.FirePeerConnected() -> fires PeerManager.PeerConnected
+```
+
+### Server Peer Disconnection (socket)
+
+```
+Socket closes -> OnDisconnected callback
+  -> unwire transport OnPacketReceived / OnPacketReceiveFailed
+  -> PeerManager.RemovePeer(peer, reason) -> fires PeerDisconnected
+      -> DuneServer.PeerDisconnected handler:
+         -> SessionManager.RemovePeerFromSession(peerId)
+         -> Pipeline.RemoveCorrelator(peerId)
+      -> DemoServer.PeerDisconnected handler:
+         -> metrics, logging
+```
+
+### Server Shutdown
+
+```
+DuneServer.Stop() / Dispose() / DisposeAsync()
+  -> Unwire PeerServer.OnPeerConnected -> no new connections processed
+  -> PeerManager.DisconnectAll(reason) -> DisconnectPeer per peer
+      -> fires PeerDisconnected -> session + correlator cleanup
+      -> DisconnectAsync + Dispose per peer
+  -> Complete setup channel -> setup thread drains remaining peers or exits
+  -> Cancel setup CTS -> setup thread exits WaitToReadAsync
+  -> Pipeline.Stop() -> cancel, unwire, complete channels
+  -> (Dispose) wait for setup thread task to complete
 ```
 
 ### Inbound Packet (Server)
@@ -709,6 +800,7 @@ Transport SAEA callback fires
   -> Transport.ProcessReceive() completes two-phase receive, clears _receiveInFlight
   -> OnPacketReceived event fires with segment
   -> Pipeline handler: EnqueueDeserialize(peerId, segment) -> DeserializeChannel
+    -> immediately re-arms ReceiveAsync (callback-chained)
   -> S&C thread: DecryptAndDeserialize(segment) — segment released inside
     -> returns (packet, handler)
     -> enqueues to ProcessChannel
@@ -716,11 +808,12 @@ Transport SAEA callback fires
     -> if ICorrelatedPacket: feeds correlator, fires callback
     -> if business logic: enqueues response to SerializeChannel
   -> S&C thread: SerializeAndEncrypt(response) — rents new segment
-    -> enqueues (peerId, segment, size) to SendChannel
-  -> Send thread: peer.Send(segment, size) via Task.Run
+    -> calls DuneManagedPeer.EnqueueSend(peer, packet, segment, size)
+  -> Send (callback-chained, no thread):
+    -> EnqueueSend arms directly via ArmSend()
     -> Transport.SendAsync() -> socket
-      -> success: Transport releases segment, clears _sendInFlight
-      -> failure: ownership to OnPacketSendFailed, pipeline releases
+      -> success: Transport releases segment, OnPacketSent re-arms next
+      -> failure: OnPacketSendFailed retries transient or releases + re-arms
 ```
 
 ### Client Connection

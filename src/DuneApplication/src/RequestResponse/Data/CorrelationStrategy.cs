@@ -4,22 +4,20 @@ using DuneApplication.RequestResponse.Interfaces;
 namespace DuneApplication.RequestResponse
 {
     /// <summary>
-    /// Default correlation strategy using <see cref="Guid"/> for request/response matching.
+    /// Default correlation strategy using sequential <see cref="int"/> values for request/response matching.
     /// </summary>
     /// <remarks>
     /// <para>
-    /// Generates a new <see cref="Guid"/> for each request and compares correlation IDs
-    /// for equality when matching responses. This is the strategy used by <see cref="RequestCorrelator"/>
-    /// when no custom strategy is provided.
+    /// Generates a new sequential <see cref="int"/> for each request using a wrapping counter
+    /// (1 to int.MaxValue, then wraps to 1). Compares correlation IDs for equality when matching responses.
+    /// This is the strategy used by <see cref="RequestCorrelator"/> when no custom strategy is provided.
     /// </para>
     /// </remarks>
     public class CorrelationStrategy : ICorrelationStrategy
     {
-        /// <inheritdoc />
-        public Guid GenerateCorrelationId(ICorrelatedPacket request) => Guid.NewGuid();
+        private readonly CorrelationIdGenerator _generator = new CorrelationIdGenerator();
 
         /// <inheritdoc />
-        public bool Matches(ICorrelatedPacket request, ICorrelatedPacket response) =>
-            request.CorrelationId == response.CorrelationId;
+        public int GenerateCorrelationId(ICorrelatedPacket request) => _generator.GetNext();
     }
 }

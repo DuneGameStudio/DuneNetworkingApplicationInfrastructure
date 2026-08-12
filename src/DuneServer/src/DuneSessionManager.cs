@@ -18,7 +18,8 @@ namespace DuneServer
     /// </remarks>
     public sealed class DuneSessionManager : ISessionManager, IDisposable
     {
-        private readonly DunePeerManager _peerManager;
+        private readonly object _lock = new object();
+        private readonly IPeerManager _peerManager;
         private readonly ConcurrentDictionary<Guid, DuneSession> _sessions = new ConcurrentDictionary<Guid, DuneSession>();
 
         /// <summary>Reverse index: peerId → sessionId for O(1) GetSessionForPeer.</summary>
@@ -43,89 +44,125 @@ namespace DuneServer
         /// Creates a new session manager backed by the specified peer manager.
         /// </summary>
         /// <param name="peerManager">The peer manager used to resolve peer references during add/move operations.</param>
-        public DuneSessionManager(DunePeerManager peerManager)
+        public DuneSessionManager(IPeerManager peerManager)
         {
             _peerManager = peerManager ?? throw new ArgumentNullException(nameof(peerManager));
         }
 
         /// <inheritdoc />
-        public ISession Create(string name, IDictionary<string, object?>? metadata = null)
+        public ISession Create(string name)
         {
-            var session = new DuneSession(name, metadata);
+            var session = new DuneSession(name);
             if (_sessions.TryAdd(session.SessionId, session))
             {
                 session.SessionDestroyed += OnSessionDestroyed;
                 SessionCreated?.Invoke(session);
+                return session;
             }
-            return session;
+            // Defensive: Guid collision is virtually impossible (1 in 2^128)
+            throw new InvalidOperationException(
+                $"Cannot create session \"{name}\": session ID collision (GUID: {session.SessionId})");
         }
 
         /// <inheritdoc />
         public void Destroy(Guid sessionId)
         {
-            if (_sessions.TryRemove(sessionId, out var session))
+            DuneSession? session = null;
+
+            lock (_lock)
             {
+                if (!_sessions.TryRemove(sessionId, out session)) return;
                 session.SessionDestroyed -= OnSessionDestroyed;
                 // Remove all peer→session mappings for this session
                 foreach (var peer in session.Peers)
                     _peerToSession.TryRemove(peer.PeerId, out _);
+                session.End();
                 session.Dispose();
-                SessionDestroyed?.Invoke(session);
             }
+
+            // Fire manager event outside lock
+            if (session != null)
+                SessionDestroyed?.Invoke(session);
         }
 
         /// <inheritdoc />
         public void AddPeerToSession(Guid peerId, Guid sessionId)
         {
-            if (!_sessions.TryGetValue(sessionId, out var session)) return;
-            var peer = _peerManager.GetPeer(peerId);
-            if (peer == null) return;
+            DuneSession? session = null;
+            IManagedPeer? peer = null;
+            DuneSession? oldSession = null;
 
-            // Remove from old session if any (DuneSession tracks its own peers)
-            var oldSession = GetSessionForPeer(peerId);
-            if (oldSession != null && oldSession != session)
+            lock (_lock)
             {
-                ((DuneSession)oldSession).RemovePeer(peer);
-                _peerToSession.TryRemove(peerId, out _);
+                if (!_sessions.TryGetValue(sessionId, out session)) return;
+                peer = _peerManager.GetPeer(peerId);
+                if (peer == null) return;
+
+                // Remove from old session if any (DuneSession tracks its own peers)
+                oldSession = GetSessionForPeer(peerId) as DuneSession;
+                if (oldSession != null && oldSession != session)
+                {
+                    oldSession.RemovePeer(peer);
+                    _peerToSession.TryRemove(peerId, out _);
+                }
                 session.AddPeer(peer);
                 _peerToSession[peerId] = sessionId;
-                PeerMoved?.Invoke(peer, oldSession, session);
             }
-            else
-            {
-                session.AddPeer(peer);
-                _peerToSession[peerId] = sessionId;
-            }
+
+            // Fire events outside lock to prevent deadlock if subscriber calls back.
+            // Verify the peer is still in the session — another thread may have
+            // removed or moved it between our lock release and this point.
+            if (oldSession != null && oldSession != session
+                && session.ContainsPeer(peerId))
+                PeerMoved?.Invoke(peer!, oldSession, session);
         }
 
         /// <inheritdoc />
         public void RemovePeerFromSession(Guid peerId)
         {
-            var session = GetSessionForPeer(peerId);
-            if (session != null)
+            lock (_lock)
             {
-                var peer = _peerManager.GetPeer(peerId);
-                if (peer != null) ((DuneSession)session).RemovePeer(peer);
-                _peerToSession.TryRemove(peerId, out _);
+                var session = GetSessionForPeer(peerId) as DuneSession;
+                if (session != null)
+                {
+                    // Resolve peer from the session's own membership — not the peer manager.
+                    // The peer may already be removed from the peer manager.
+                    var member = session.Peers.FirstOrDefault(p => p.PeerId == peerId);
+                    if (member != null) session.RemovePeer(member);
+                    _peerToSession.TryRemove(peerId, out _);
+                }
             }
         }
 
         /// <inheritdoc />
         public void MovePeer(Guid peerId, Guid newSessionId)
         {
-            if (!_sessions.TryGetValue(newSessionId, out var newSession)) return;
-            var peer = _peerManager.GetPeer(peerId);
-            if (peer == null) return;
+            DuneSession? newSession = null;
+            IManagedPeer? peer = null;
+            DuneSession? oldSession = null;
 
-            var oldSession = GetSessionForPeer(peerId);
-            if (oldSession != null && oldSession != newSession)
+            lock (_lock)
             {
-                ((DuneSession)oldSession).RemovePeer(peer);
-                _peerToSession.TryRemove(peerId, out _);
+                if (!_sessions.TryGetValue(newSessionId, out newSession)) return;
+                peer = _peerManager.GetPeer(peerId);
+                if (peer == null) return;
+
+                oldSession = GetSessionForPeer(peerId) as DuneSession;
+                if (oldSession != null && oldSession != newSession)
+                {
+                    oldSession.RemovePeer(peer);
+                    _peerToSession.TryRemove(peerId, out _);
+                }
+                newSession.AddPeer(peer);
+                _peerToSession[peerId] = newSessionId;
             }
-            newSession.AddPeer(peer);
-            _peerToSession[peerId] = newSessionId;
-            PeerMoved?.Invoke(peer, oldSession!, newSession);
+
+            // Fire events outside lock to prevent deadlock if subscriber calls back.
+            // Verify the peer is still in the session — another thread may have
+            // removed or moved it between our lock release and this point.
+            if (oldSession != null && oldSession != newSession
+                && newSession.ContainsPeer(peerId))
+                PeerMoved?.Invoke(peer!, oldSession, newSession);
         }
 
         /// <inheritdoc />
@@ -151,9 +188,7 @@ namespace DuneServer
 
         private void OnSessionDestroyed(ISession session)
         {
-            // SessionDestroyed event is on DuneSession, not ISession
-            if (session is DuneSession duneSession)
-                duneSession.SessionDestroyed -= OnSessionDestroyed;
+            session.SessionDestroyed -= OnSessionDestroyed;
         }
 
         /// <summary>
@@ -162,7 +197,10 @@ namespace DuneServer
         public void Dispose()
         {
             foreach (var session in _sessions.Values)
+            {
+                session.End();
                 session.Dispose();
+            }
             _sessions.Clear();
             _peerToSession.Clear();
         }

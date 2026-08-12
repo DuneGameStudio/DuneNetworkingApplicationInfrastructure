@@ -1,5 +1,4 @@
 using System;
-using System.Net.Sockets;
 
 namespace DuneApplication.Peer.Interfaces
 {
@@ -21,7 +20,7 @@ namespace DuneApplication.Peer.Interfaces
         IManagedPeer? CurrentPeer { get; }
 
         /// <summary>Gets the reconnection configuration.</summary>
-        ReconnectPolicy ReconnectPolicy { get; }
+        ReconnectPolicy ReconnectPolicy { get; set; }
 
         /// <summary>Raised when the connection state changes.</summary>
         event Action<ConnectionState>? StateChanged;
@@ -30,7 +29,7 @@ namespace DuneApplication.Peer.Interfaces
         event Action<IManagedPeer>? PeerConnected;
 
         /// <summary>Raised when the peer disconnects.</summary>
-        event Action<SocketError>? PeerDisconnected;
+        event Action<DisconnectReason>? PeerDisconnected;
 
         /// <summary>
         /// Initiates a connection to the specified endpoint.
@@ -40,6 +39,7 @@ namespace DuneApplication.Peer.Interfaces
         void Connect(string address, int port);
 
         /// <summary>Disconnects the current peer and stops reconnection attempts.</summary>
-        void Disconnect();
+        /// <param name="reason">Reason for disconnect. Defaults to None.</param>
+        void Disconnect(DisconnectReason reason = DisconnectReason.None);
     }
 }

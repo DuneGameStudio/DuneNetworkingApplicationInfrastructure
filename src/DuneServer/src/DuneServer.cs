@@ -2,6 +2,7 @@ using System;
 using System.Collections.Generic;
 using System.Net.Sockets;
 using System.Threading;
+using System.Threading.Channels;
 using System.Threading.Tasks;
 using DuneApplication.Peer;
 using DuneApplication.Peer.Interfaces;
@@ -13,6 +14,7 @@ using DunePresentation.Packet.Interfaces;
 using DunePresentation.Peer;
 using DunePresentation.Peer.Interfaces;
 using DuneTransport.BufferManager;
+
 using DuneTransport.Transport;
 using DuneTransport.Transport.Interface;
 
@@ -31,7 +33,7 @@ namespace DuneServer
     /// Automatically creates a default session for all new connections.
     /// </para>
     /// </remarks>
-    public class DuneServer : IDisposable
+    public class DuneServer : IAsyncDisposable
     {
         private readonly PeerServer _peerServer;
         private readonly DunePeerManager _peerManager;
@@ -39,7 +41,19 @@ namespace DuneServer
         private readonly ISession _defaultSession;
         private readonly DuneServerPipeline _pipeline;
         private readonly CancellationTokenSource _shutdownCts = new CancellationTokenSource();
+        private int _stopped;
         private int _disposed;
+
+        private readonly int _maxPeers;
+
+        // ── Setup thread (IOCP-1) ──────────────────────────────────────────
+
+        private readonly Channel<IManagedPeer> _setupChannel;
+        private readonly CancellationTokenSource _setupCts = new CancellationTokenSource();
+        private Task? _setupTask;
+
+        /// <summary>Gets the maximum number of simultaneous connections.</summary>
+        public int MaxPeers => _maxPeers;
 
         /// <summary>Gets the underlying peer server for direct access.</summary>
         public PeerServer PeerServer { get; }
@@ -65,20 +79,29 @@ namespace DuneServer
         /// <summary>Creates a server with a custom packet registry and optional encryption (for derived classes).</summary>
         /// <param name="packetRegistry">Registry with registered packet handlers.</param>
         /// <param name="encryptorFactory">Optional factory invoked per-connection to create encryptors.</param>
-        protected DuneServer(PacketRegistry packetRegistry, Func<IPacketEncryptor>? encryptorFactory = null)
+        protected DuneServer(PacketRegistry packetRegistry, Func<IPacketEncryptor>? encryptorFactory = null, int maxPeers = int.MaxValue)
         {
+            if (maxPeers < 1) throw new ArgumentOutOfRangeException(nameof(maxPeers));
+            _maxPeers = maxPeers;
+
+            _setupChannel = Channel.CreateBounded<IManagedPeer>(new BoundedChannelOptions(1024)
+            { SingleReader = true, SingleWriter = false, FullMode = BoundedChannelFullMode.Wait });
+
             _peerServer = new PeerServer(packetRegistry, encryptorFactory);
-            _peerManager = new DunePeerManager();
+            _peerManager = new DunePeerManager { MaxPeers = maxPeers };
             _sessionManager = new DuneSessionManager(_peerManager);
 
             _defaultSession = _sessionManager.Create("default");
-            ((DuneSession)_defaultSession).Activate();
+            _defaultSession.Activate();
 
             // Create the 5-thread pipeline with HandlePacket extension point
             _pipeline = new DuneServerPipeline(_peerManager, _sessionManager, _defaultSession, HandlePacket);
 
             // Wire up: when PeerServer accepts a connection
             _peerServer.OnPeerConnected += OnServerPeerConnected;
+
+            // Wire peer lifecycle events — session and pipeline react to peer manager events
+            _peerManager.PeerDisconnected += OnPeerDisconnectedWired;
 
             // Expose managers directly
             PeerServer = _peerServer;
@@ -87,10 +110,57 @@ namespace DuneServer
             DefaultSession = _defaultSession;
         }
 
-        private void OnServerPeerConnected(IPeer peer)
+        protected virtual void OnServerPeerConnected(IPeer peer)
         {
+            if (_peerManager.PeerCount >= _peerManager.MaxPeers)
+            {
+                peer.Connection.Dispose();
+                return;
+            }
+
+            // Create the managed peer and register it in the manager.
+            // If the setup thread is running, queue via channel — the dedicated setup thread
+            // processes all wiring work, keeping the IOCP callback thread free (IOCP-1).
+            // If no setup thread (e.g., tests), call SetupPeer directly for synchronous behavior.
             var managedPeer = new DuneManagedPeer(peer);
-            _peerManager.AddPeer(managedPeer);
+            _peerManager.AddPeerSilent(managedPeer);
+            if (_setupTask != null)
+            {
+                if (!_setupChannel.Writer.TryWrite(managedPeer))
+                {
+                    // Channel full (connection flood) or completed (shutdown) — reject.
+                    _peerManager.TryRemove(managedPeer.PeerId, out _);
+                    peer.Connection.Dispose();
+                    return;
+                }
+            }
+            else
+            {
+                SetupPeer(managedPeer);
+            }
+        }
+
+        private async Task SetupRunLoop(CancellationToken token)
+        {
+            var reader = _setupChannel.Reader;
+            while (!token.IsCancellationRequested)
+            {
+                try
+                {
+                    if (await reader.WaitToReadAsync(token).ConfigureAwait(false))
+                    {
+                        while (reader.TryRead(out var managedPeer))
+                            SetupPeer(managedPeer);
+                    }
+                    else
+                        break; // Channel completed
+                }
+                catch (OperationCanceledException) { break; }
+            }
+        }
+
+        protected virtual void SetupPeer(IManagedPeer managedPeer)
+        {
             _sessionManager.AddPeerToSession(managedPeer.PeerId, _defaultSession.SessionId);
 
             // Wire the peer into the supervisor (pipeline token + send-work notification) before
@@ -101,13 +171,25 @@ namespace DuneServer
             _pipeline.GetOrCreateCorrelator(managedPeer.PeerId);
 
             // Wire peer callbacks to feed the pipeline
-            WirePeerCallbacks(managedPeer);
+            WirePeerCallbacks((DuneManagedPeer)managedPeer);
 
             // Arm the initial receive via the supervisor (deterministic, no polling delay).
             _pipeline.RequestReceiveArm(managedPeer.PeerId);
 
-            // Hook for derived classes to perform per-peer initialization
-            OnPeerConnected?.Invoke(managedPeer);
+            // Fire PeerConnected after all wiring is complete.
+            // Guard: the socket may have disconnected during wiring, or the disconnect
+            // handler may have already removed it — only fire if still connected and present.
+            if (managedPeer.IsConnected)
+            {
+                _peerManager.AddPeer(managedPeer);            // Ensures dict presence (idempotent if already added by AddPeerSilent)
+                _peerManager.FirePeerConnected(managedPeer);  // Fires once, after all wiring
+            }
+        }
+
+        private void OnPeerDisconnectedWired(IManagedPeer managedPeer, DisconnectReason reason)
+        {
+            _sessionManager.RemovePeerFromSession(managedPeer.PeerId);
+            _pipeline.RemoveCorrelator(managedPeer.PeerId);
         }
 
         // ═══════════════════════════════════════════════════════════════
@@ -138,10 +220,30 @@ namespace DuneServer
 
         /// <summary>
         /// Signals the server to shut down gracefully. Idempotent.
+        /// Unwires PeerServer, disconnects peers, stops setup thread and pipeline.
         /// </summary>
-        public void Stop()
+        /// <param name="reason">Reason passed to DisconnectAll for all connected peers. Defaults to None.</param>
+        public void Stop(DisconnectReason reason = DisconnectReason.None)
         {
+            if (Interlocked.Exchange(ref _stopped, 1) == 1) return;
+
+            // 1. Unwire PeerServer — no new connections will trigger OnServerPeerConnected
+            _peerServer.OnPeerConnected -= OnServerPeerConnected;
+
+            // 2. Disconnect all peers — fires PeerDisconnected, removes from session/manager
+            _peerManager.DisconnectAll(reason);
+
+            // 3. Complete setup channel — setup thread will drain remaining peers and exit
+            _setupChannel.Writer.Complete();
+
+            // 4. Cancel setup thread (unblocks WaitToReadAsync if channel is empty)
+            _setupCts.Cancel();
+
+            // 5. Cancel pipeline shutdown
             _shutdownCts.Cancel();
+
+            // 6. Stop pipeline (unwires pipeline events, cleans correlators, completes channels)
+            _pipeline.Stop();
         }
 
         /// <summary>
@@ -149,12 +251,6 @@ namespace DuneServer
         /// Used by derived classes for blocking Run() loops.
         /// </summary>
         protected WaitHandle ShutdownWaitHandle => _shutdownCts.Token.WaitHandle;
-
-        /// <summary>
-        /// Fired when a new peer is connected and wired up. Derived classes can subscribe
-        /// via <see cref="OnPeerConnected"/> or override <see cref="OnServerPeerConnected"/>.
-        /// </summary>
-        protected event Action<DuneManagedPeer>? OnPeerConnected;
 
         private void WirePeerCallbacks(DuneManagedPeer managedPeer)
         {
@@ -189,27 +285,15 @@ namespace DuneServer
             };
             transport.OnPacketReceiveFailed += onReceiveFailed;
 
-            // OnPacketSendFailed: the per-peer send loop on DuneManagedPeer owns retry/release
-            // policy based on the error type. This peer-wired handler is left in place for any
-            // transport that fires the event outside the loop's own subscription (defense in depth):
-            // it releases the segment. Idempotent.
-            Action<ITransport, Segment, TransportError> onSendFailed = (t, seg, error) => seg.Release();
-            transport.OnPacketSendFailed += onSendFailed;
-
-            // OnDisconnected: cleanup — unwire all transport handlers
+            // OnDisconnected: unwire transport handlers and remove from peer manager.
+            // The PeerDisconnected event drives session and correlator cleanup.
             peer.Connection.OnDisconnected += () =>
             {
                 transport.OnPacketReceived -= onPacketReceived;
                 transport.OnPacketReceiveFailed -= onReceiveFailed;
-                transport.OnPacketSendFailed -= onSendFailed;
 
-                _peerManager.RemovePeer(managedPeer);
-                // Remove and dispose the correlator for this peer
-                _pipeline.RemoveCorrelator(managedPeer.PeerId);
-                // DisconnectReason is stored in metadata by DisconnectAsync
-                var reason = managedPeer.Metadata.TryGetValue("DisconnectReason", out var r) && r is DisconnectReason dr ? dr : DisconnectReason.None;
-                // Fire the event through the manager's internal method
-                _peerManager.NotifyPeerDisconnected(managedPeer, reason);
+                // DisconnectReason is set by DisconnectAsync; defaults to None
+                _peerManager.RemovePeer(managedPeer, managedPeer.DisconnectReason);
             };
         }
 
@@ -230,14 +314,18 @@ namespace DuneServer
         /// <summary>Accepts an incoming connection.</summary>
         public void AcceptConnection() => _peerServer.AcceptConnection();
 
-        /// <summary>Starts the server pipeline (accept loop + 4 worker threads).</summary>
-        public void StartPipeline() => _pipeline.Start(_peerServer);
+        /// <summary>Starts the server pipeline (accept loop + 4 worker threads) and the dedicated setup thread.</summary>
+        public void StartPipeline()
+        {
+            _pipeline.Start(_peerServer);
+            _setupTask = Task.Run(() => SetupRunLoop(_setupCts.Token));
+        }
 
         /// <summary>Disconnects a peer with the specified reason.</summary>
         public void DisconnectPeer(Guid peerId, DisconnectReason reason) => _peerManager.DisconnectPeer(peerId, reason);
 
         /// <summary>Creates a new session.</summary>
-        public ISession Create(string name, IDictionary<string, object?>? metadata = null) => _sessionManager.Create(name, metadata);
+        public ISession Create(string name) => _sessionManager.Create(name);
 
         /// <summary>Destroys a session.</summary>
         public void Destroy(Guid sessionId) => _sessionManager.Destroy(sessionId);
@@ -264,18 +352,73 @@ namespace DuneServer
         {
             if (Interlocked.Exchange(ref _disposed, 1) != 0) return;
 
-            // Cancel shutdown to unblock any waiting Run() loop
-            _shutdownCts.Cancel();
+            // Stop unwires, disconnects, and shuts down setup thread + pipeline
+            Stop();
 
-            // Stop pipeline first (graceful shutdown with channel completion)
-            _pipeline.StopAsync().GetAwaiter().GetResult();
+            // Wait for setup thread to finish draining any remaining queued peers
+            if (_setupTask != null)
+                _setupTask.Wait();
 
-            _peerServer.OnPeerConnected -= OnServerPeerConnected;
             _peerServer.Dispose();
             _peerManager.Dispose();
             _sessionManager.Dispose();
             _pipeline.Dispose();
             _shutdownCts.Dispose();
+            _setupCts.Dispose();
+        }
+
+        /// <summary>
+        /// Async disposal: gracefully drains the pipeline without sync-over-async.
+        /// All cleanup runs in a finally block so disposal proceeds even if intermediate
+        /// steps throw (best-effort disposal).
+        /// </summary>
+        /// <param name="reason">Reason passed to DisconnectAll for all connected peers. Defaults to None.</param>
+        public async System.Threading.Tasks.ValueTask DisposeAsync(DisconnectReason reason = DisconnectReason.None)
+        {
+            await DisposeAllAsync(reason).ConfigureAwait(false);
+        }
+
+        /// <inheritdoc />
+        async System.Threading.Tasks.ValueTask System.IAsyncDisposable.DisposeAsync()
+        {
+            await DisposeAllAsync(DisconnectReason.None).ConfigureAwait(false);
+        }
+
+        /// <summary>Core disposal logic shared by both overloads.</summary>
+        async System.Threading.Tasks.ValueTask DisposeAllAsync(DisconnectReason reason)
+        {
+            if (Interlocked.Exchange(ref _disposed, 1) != 0) return;
+
+            // Cancel pipeline shutdown
+            _shutdownCts.Cancel();
+
+            // Unwire PeerServer — no new connections
+            _peerServer.OnPeerConnected -= OnServerPeerConnected;
+
+            // Disconnect all peers — fires PeerDisconnected, removes from session/manager
+            _peerManager.DisconnectAll(reason);
+
+            // Complete setup channel and cancel setup thread
+            _setupChannel.Writer.Complete();
+            _setupCts.Cancel();
+
+            try
+            {
+                await _pipeline.StopAsync().ConfigureAwait(false);
+            }
+            catch { /* best-effort */ }
+
+            if (_setupTask != null)
+            {
+                try { await _setupTask.ConfigureAwait(false); } catch { }
+            }
+
+            try { _peerServer.Dispose(); } catch { }
+            try { _peerManager.Dispose(); } catch { }
+            try { _sessionManager.Dispose(); } catch { }
+            try { _pipeline.Dispose(); } catch { }
+            try { _shutdownCts.Dispose(); } catch { }
+            try { _setupCts.Dispose(); } catch { }
         }
     }
 }

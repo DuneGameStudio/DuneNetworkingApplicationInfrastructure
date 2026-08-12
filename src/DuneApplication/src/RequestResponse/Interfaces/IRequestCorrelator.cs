@@ -24,8 +24,15 @@ namespace DuneApplication.RequestResponse.Interfaces
         /// <summary>Gets the strategy used to generate and match correlation IDs.</summary>
         ICorrelationStrategy Strategy { get; }
 
-        /// <summary>Gets the collection of pending (unresolved) requests.</summary>
-        IReadOnlyCollection<CorrelationRequest> PendingRequests { get; }
+        /// <summary>Gets the number of pending (unresolved) requests. Zero-allocation.</summary>
+        int PendingCount { get; }
+
+        /// <summary>Gets a lazy view of pending (unresolved) requests.</summary>
+        /// <remarks>
+        /// Enumerating materializes <see cref="CorrelationRequest"/> structs on demand.
+        /// For count-only checks, prefer <see cref="PendingCount"/>.
+        /// </remarks>
+        IEnumerable<CorrelationRequest> PendingRequests { get; }
 
         /// <summary>Raised when a pending request times out.</summary>
         event Action<CorrelationRequest>? OnRequestTimeout;
@@ -47,7 +54,20 @@ namespace DuneApplication.RequestResponse.Interfaces
         /// <remarks>
         /// <para>
         /// The correlation pair must be registered with <see cref="RegisterCorrelation{TRequest,TResponse}"/>
-        /// before calling this method. The request is serialized and sent immediately through <see cref="Peer"/>.
+        /// before calling this method.
+        /// </para>
+        /// <para>
+        /// When <c>ExternalSendCallback</c> is set, the request is routed through the callback
+        /// (typically into a pipeline with an ordered, single-flight send queue).
+        /// </para>
+        /// <para>
+        /// <b>Direct-path limitation:</b> When <c>ExternalSendCallback</c> is not set, the request
+        /// is serialized and sent directly via <see cref="Peer"/>. Asynchronous send failures
+        /// (socket errors, disconnect) are not observed by the correlator — the transport
+        /// releases the segment on its own, but the pending request remains until it times out
+        /// or <see cref="OnConnectionLost"/> is called. For production use, set
+        /// <c>ExternalSendCallback</c> so send failures are handled by a pipeline that can
+        /// fail the request promptly rather than waiting for the timeout.
         /// </para>
         /// </remarks>
         /// <typeparam name="TRequest">The request packet type.</typeparam>
@@ -68,7 +88,7 @@ namespace DuneApplication.RequestResponse.Interfaces
         /// <param name="correlationId">The ID of the request to cancel.</param>
         /// <returns>true if the request was found and cancelled; otherwise false.</returns>
         /// <exception cref="ObjectDisposedException">Thrown when the correlator has been disposed.</exception>
-        bool CancelRequest(Guid correlationId);
+        bool CancelRequest(int correlationId);
 
         /// <summary>Cancels all pending requests, invoking each callback with <see cref="CorrelationFailureReason.Cancelled"/>.</summary>
         /// <exception cref="ObjectDisposedException">Thrown when the correlator has been disposed.</exception>

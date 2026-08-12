@@ -22,6 +22,7 @@ namespace DuneServer
     public sealed class DuneSession : ISession
     {
         private readonly ConcurrentDictionary<Guid, IManagedPeer> _peers = new ConcurrentDictionary<Guid, IManagedPeer>();
+        private readonly object _stateLock = new object();
         private SessionState _state;
 
         /// <inheritdoc />
@@ -33,15 +34,21 @@ namespace DuneServer
         /// <inheritdoc />
         public SessionState State
         {
-            get => _state;
+            get
+            {
+                lock (_stateLock) return _state;
+            }
             private set
             {
-                if (_state != value)
+                lock (_stateLock)
                 {
-                    _state = value;
-                    StateChanged?.Invoke(value);
-                    if (value == SessionState.Destroyed)
-                        SessionDestroyed?.Invoke(this);
+                    if (_state != value)
+                    {
+                        _state = value;
+                        StateChanged?.Invoke(value);
+                        if (value == SessionState.Destroyed)
+                            SessionDestroyed?.Invoke(this);
+                    }
                 }
             }
         }
@@ -51,9 +58,6 @@ namespace DuneServer
 
         /// <inheritdoc />
         public int PeerCount => _peers.Count;
-
-        /// <inheritdoc />
-        public IDictionary<string, object?> Metadata { get; } = new ConcurrentDictionary<string, object?>();
 
         /// <inheritdoc />
         public event Action<SessionState>? StateChanged;
@@ -70,32 +74,55 @@ namespace DuneServer
         public event Action<ISession>? SessionDestroyed;
 
         /// <summary>
-        /// Creates a new session with the specified name and optional metadata.
+        /// Creates a new session with the specified name.
         /// </summary>
         /// <param name="name">The session name.</param>
-        /// <param name="metadata">Optional key-value metadata store.</param>
-        public DuneSession(string name, IDictionary<string, object?>? metadata = null)
+        public DuneSession(string name)
         {
             SessionId = Guid.NewGuid();
             Name = name ?? throw new ArgumentNullException(nameof(name));
-            if (metadata != null)
-            {
-                foreach (var kvp in metadata) Metadata[kvp.Key] = kvp.Value;
-            }
             _state = SessionState.Created;
         }
 
         /// <summary>Transitions the session to the <see cref="SessionState.Active"/> state.</summary>
-        public void Activate() => State = SessionState.Active;
+        /// <remarks>Only valid from <see cref="SessionState.Created"/>. Ignores the call otherwise.</remarks>
+        public void Activate()
+        {
+            lock (_stateLock)
+            {
+                if (_state != SessionState.Created) return;
+                _state = SessionState.Active;
+                StateChanged?.Invoke(SessionState.Active);
+            }
+        }
 
         /// <summary>Transitions the session to the <see cref="SessionState.Ending"/> state.</summary>
-        public void End() => State = SessionState.Ending;
+        /// <remarks>Only valid from <see cref="SessionState.Active"/>. Ignores the call otherwise.</remarks>
+        public void End()
+        {
+            lock (_stateLock)
+            {
+                if (_state != SessionState.Active) return;
+                _state = SessionState.Ending;
+                StateChanged?.Invoke(SessionState.Ending);
+            }
+        }
 
         /// <summary>
         /// Transitions the session to the <see cref="SessionState.Destroyed"/> state
         /// and fires <see cref="SessionDestroyed"/>.
         /// </summary>
-        public void Destroy() => State = SessionState.Destroyed;
+        /// <remarks>Idempotent — calling on an already-destroyed session is a no-op.</remarks>
+        public void Destroy()
+        {
+            lock (_stateLock)
+            {
+                if (_state == SessionState.Destroyed) return;
+                _state = SessionState.Destroyed;
+                StateChanged?.Invoke(SessionState.Destroyed);
+                SessionDestroyed?.Invoke(this);
+            }
+        }
 
         /// <summary>
         /// Adds a peer to the session. Only adds if the peer is not already a member.
@@ -132,5 +159,14 @@ namespace DuneServer
 
         /// <inheritdoc />
         public void Dispose() => Destroy();
+
+        /// <inheritdoc />
+        void ISession.Activate() => Activate();
+
+        /// <inheritdoc />
+        void ISession.End() => End();
+
+        /// <inheritdoc />
+        void ISession.Destroy() => Destroy();
     }
 }
