@@ -9,26 +9,6 @@ using DunePresentation.Peer.Interfaces;
 
 namespace DuneApplication.RequestResponse
 {
-    /// <summary>
-    /// Consumer-driven request correlator — no internal threading.
-    /// </summary>
-    /// <remarks>
-    /// <para>
-    /// Tracks outbound requests and correlates inbound responses by sequential <see cref="int"/> correlation IDs.
-    /// The consumer is responsible for calling <see cref="OnResponse"/>, <see cref="OnConnectionLost"/>,
-    /// and <see cref="ProcessTimeouts"/> at appropriate times.
-    /// </para>
-    /// <para>
-    /// Callbacks are invoked synchronously from the consumer's calls — the consumer thread is the
-    /// callback thread. Uses <see cref="ConcurrentDictionary{TKey,TValue}"/> for O(pending requests,
-    /// ensuring thread-safe access from multiple consumer threads.
-    /// </para>
-    /// <para>
-    /// Supports optional external send callback for integration with pipeline architectures
-    /// (e.g., 5-thread server pipeline). When set, <see cref="SendRequest"/> will use this callback
-    /// instead of directly serializing and sending via the peer.
-    /// </para>
-    /// </remarks>
     public class RequestCorrelator : IRequestCorrelator
     {
         private readonly IPeer _peer;
@@ -37,14 +17,8 @@ namespace DuneApplication.RequestResponse
         private readonly PendingRequestsView _pendingView;
         private int _disposed;
 
-        /// <summary>
-        /// Optional callback for sending packets through a pipeline instead of direct peer.Send.
-        /// When set, SendRequest will invoke this callback instead of calling _peer.SerializeAndEncrypt/Send directly.
-        /// Signature: (packet) => void
-        /// </summary>
-        public Action<IPacket>? ExternalSendCallback { get; set; }
+        public Func<IPacket, CorrelationFailureReason?>? ExternalSendCallback { get; set; }
 
-        /// <summary>Reusable lazy enumerable view over pending requests. One instance, reused forever.</summary>
         private sealed class PendingRequestsView : IEnumerable<CorrelationRequest>
         {
             private readonly ConcurrentDictionary<int, PendingEntry> _pending;
@@ -67,33 +41,20 @@ namespace DuneApplication.RequestResponse
             System.Collections.IEnumerator System.Collections.IEnumerable.GetEnumerator() => GetEnumerator();
         }
 
-        /// <summary>Holds all state needed to track a pending request until completion, timeout, or cancellation.</summary>
         private sealed class PendingEntry
         {
-            /// <summary>Stores callback as Action<object> where object is CorrelationResult{T}.</summary>
             public Action<object> Callback { get; }
 
-            /// <summary>The deadline after which the request is considered timed out.</summary>
             public DateTimeOffset Deadline { get; }
 
-            /// <summary>The request packet that was sent.</summary>
             public ICorrelatedPacket Request { get; }
 
-            /// <summary>The expected response type for validation.</summary>
             public Type ResponseType { get; }
 
-            /// <summary>The time at which the request was sent.</summary>
             public DateTime SentAt { get; }
 
-            /// <summary>Creates a pending request entry.</summary>
-            /// <param name="callback">The callback to invoke on completion or failure.</param>
-            /// <param name="deadline">The absolute deadline for the response.</param>
-            /// <param name="request">The request packet.</param>
-            /// <param name="responseType">The expected response type.</param>
-            /// <param name="sentAt">The time the request was sent.</param>
             public PendingEntry(Action<CorrelationResult<object>> callback, DateTimeOffset deadline, ICorrelatedPacket request, Type responseType, DateTime sentAt)
             {
-                // Wrap the strongly-typed callback to accept object (boxed CorrelationResult{T})
                 Callback = obj => callback((CorrelationResult<object>)obj);
                 Deadline = deadline;
                 Request = request;
@@ -102,12 +63,6 @@ namespace DuneApplication.RequestResponse
             }
         }
 
-        /// <summary>
-        /// Creates a new correlator for the specified peer.
-        /// </summary>
-        /// <param name="peer">The peer used to serialize and send request packets.</param>
-        /// <param name="strategy">Optional correlation strategy; defaults to <see cref="CorrelationStrategy"/>.</param>
-        /// <exception cref="ArgumentNullException">Thrown when <paramref name="peer"/> is null.</exception>
         public RequestCorrelator(IPeer peer, ICorrelationStrategy? strategy = null)
         {
             _peer = peer ?? throw new ArgumentNullException(nameof(peer));
@@ -116,35 +71,18 @@ namespace DuneApplication.RequestResponse
             _pendingView = new PendingRequestsView(_pending);
         }
 
-        /// <inheritdoc />
         public IPeer Peer => _peer;
 
-        /// <inheritdoc />
         public ICorrelationStrategy Strategy => _strategy;
 
-        /// <inheritdoc />
         public int PendingCount => _pending.Count;
 
-        /// <inheritdoc />
         public IEnumerable<CorrelationRequest> PendingRequests => _pendingView;
 
-        /// <inheritdoc />
         public event Action<CorrelationRequest>? OnRequestTimeout;
 
-        /// <inheritdoc />
         public event Action<CorrelationRequest>? OnResponseReceived;
 
-        /// <inheritdoc />
-        public void RegisterCorrelation<TRequest, TResponse>()
-            where TRequest : class, ICorrelatedPacket, IPacket
-            where TResponse : class, ICorrelatedPacket
-        {
-            if (Volatile.Read(ref _disposed) == 1) throw new ObjectDisposedException(nameof(RequestCorrelator));
-            // No-op: registration not needed at runtime. Kept for API compatibility and documentation.
-            // Validation happens at SendRequest via generic constraints.
-        }
-
-        /// <inheritdoc />
         public CorrelationRequest SendRequest<TRequest, TResponse>(TRequest request, TimeSpan timeout, Action<CorrelationResult<TResponse>> onResponse)
             where TRequest : class, ICorrelatedPacket, IPacket
             where TResponse : class, ICorrelatedPacket
@@ -157,7 +95,6 @@ namespace DuneApplication.RequestResponse
             var correlationId = _strategy.GenerateCorrelationId(request);
             request.CorrelationId = correlationId;
 
-            // Wrap the strongly-typed callback to accept object (boxed CorrelationResult{T})
             Action<CorrelationResult<object>> wrappedCallback = r => onResponse(new CorrelationResult<TResponse>(
                 r.Success,
                 r.Response as TResponse,
@@ -173,7 +110,6 @@ namespace DuneApplication.RequestResponse
 
             try
             {
-                // Check connection state before attempting to serialize/send
                 if (!_peer.IsConnected)
                 {
                     _pending.TryRemove(correlationId, out _);
@@ -181,23 +117,26 @@ namespace DuneApplication.RequestResponse
                     return new CorrelationRequest(correlationId, request, null, false, now, TimeSpan.Zero);
                 }
 
-                // If an external send callback is set (e.g., for pipeline integration), use it
                 if (ExternalSendCallback != null)
                 {
-                    ExternalSendCallback(request);
+                    var failure = ExternalSendCallback(request);
+                    if (failure != null)
+                    {
+                        _pending.TryRemove(correlationId, out _);
+                        wrappedCallback(CorrelationResult<object>.CreateFailure(correlationId, TimeSpan.Zero, failure.Value));
+                        return new CorrelationRequest(correlationId, request, null, false, now, TimeSpan.Zero);
+                    }
                     return new CorrelationRequest(correlationId, request, null, false, now, TimeSpan.Zero);
                 }
 
-                var segment = _peer.SerializeAndEncrypt(request);
-                if (segment.SegmentIndex == 0)
+                var (segment, _) = _peer.SerializeAndEncrypt(request);
+                if (segment == null)
                 {
-                    // Serialization failed — peer already fired OnSerializeFailed.
-                    // Cancel this request so the caller isn't left hanging.
                     _pending.TryRemove(correlationId, out _);
                     wrappedCallback(CorrelationResult<object>.CreateFailure(correlationId, TimeSpan.Zero, CorrelationFailureReason.SerializationError));
                     return new CorrelationRequest(correlationId, request, null, false, now, TimeSpan.Zero);
                 }
-                _peer.Send(segment, ((IPacket)request).PacketSize);
+                _peer.Send(segment.Value, request.PacketSize);
             }
             catch
             {
@@ -209,7 +148,6 @@ namespace DuneApplication.RequestResponse
             return new CorrelationRequest(correlationId, request, null, false, now, TimeSpan.Zero);
         }
 
-        /// <inheritdoc />
         public bool CancelRequest(int correlationId)
         {
             if (Volatile.Read(ref _disposed) == 1) throw new ObjectDisposedException(nameof(RequestCorrelator));
@@ -220,17 +158,11 @@ namespace DuneApplication.RequestResponse
             return true;
         }
 
-        /// <inheritdoc />
         public void ClearPendingRequests()
         {
             CancelAllPending(CorrelationFailureReason.Cancelled);
         }
 
-        /// <summary>
-        /// Cancels all pending requests with the specified failure reason.
-        /// </summary>
-        /// <param name="reason">The failure reason to use for all pending requests.</param>
-        /// <param name="checkDisposed">Whether to check the disposed flag. Set to false when called from Dispose.</param>
         private void CancelAllPending(CorrelationFailureReason reason, bool checkDisposed = true)
         {
             if (checkDisposed && Volatile.Read(ref _disposed) == 1) throw new ObjectDisposedException(nameof(RequestCorrelator));
@@ -242,7 +174,16 @@ namespace DuneApplication.RequestResponse
             _pending.Clear();
         }
 
-        /// <inheritdoc />
+        public bool FailPending(int correlationId, CorrelationFailureReason reason)
+        {
+            if (Volatile.Read(ref _disposed) == 1) throw new ObjectDisposedException(nameof(RequestCorrelator));
+            if (!_pending.TryRemove(correlationId, out var entry))
+                return false;
+
+            entry.Callback(CorrelationResult<object>.CreateFailure(entry.Request.CorrelationId, DateTime.UtcNow - entry.SentAt, reason));
+            return true;
+        }
+
         public void OnResponse(ICorrelatedPacket response)
         {
             if (Volatile.Read(ref _disposed) == 1) throw new ObjectDisposedException(nameof(RequestCorrelator));
@@ -264,7 +205,6 @@ namespace DuneApplication.RequestResponse
             }
         }
 
-        /// <inheritdoc />
         public void OnConnectionLost()
         {
             if (Volatile.Read(ref _disposed) == 1) throw new ObjectDisposedException(nameof(RequestCorrelator));
@@ -276,7 +216,6 @@ namespace DuneApplication.RequestResponse
             _pending.Clear();
         }
 
-        /// <inheritdoc />
         public void ProcessTimeouts(DateTimeOffset now)
         {
             if (Volatile.Read(ref _disposed) == 1) throw new ObjectDisposedException(nameof(RequestCorrelator));
@@ -298,15 +237,9 @@ namespace DuneApplication.RequestResponse
             }
         }
 
-        /// <summary>
-        /// Cancels all pending requests and marks the correlator as disposed. Idempotent.
-        /// </summary>
         public void Dispose()
         {
-            // Exchange first to prevent double-dispose, but ClearPendingRequests
-            // must be allowed to run even after the flag is set
             if (Interlocked.Exchange(ref _disposed, 1) == 1) return;
-            // Use the shared logic with checkDisposed = false to bypass the disposed check
             CancelAllPending(CorrelationFailureReason.Cancelled, checkDisposed: false);
         }
     }

@@ -15,15 +15,12 @@ namespace DuneClient.Tests
 {
     public class DuneClientTests
     {
-        // ── Constructor ───────────────────────────────────────────────────
 
         [Fact]
         public void Constructor_Default_CreatesClient()
         {
-            // Act
             var client = new DuneClient();
 
-            // Assert
             Assert.Equal(ConnectionState.Disconnected, client.State);
             Assert.Null(client.CurrentPeer);
             Assert.Null(client.Correlator);
@@ -34,10 +31,8 @@ namespace DuneClient.Tests
         [Fact]
         public void Constructor_WithRegistry_CreatesClient()
         {
-            // Act
             var client = new DuneClient(new PacketRegistry());
 
-            // Assert
             Assert.Equal(ConnectionState.Disconnected, client.State);
 
             client.Dispose();
@@ -57,7 +52,6 @@ namespace DuneClient.Tests
             client.Dispose();
         }
 
-        // ── State ─────────────────────────────────────────────────────────
 
         [Fact]
         public void State_InitialIsDisconnected()
@@ -74,15 +68,12 @@ namespace DuneClient.Tests
             ConnectionState? captured = null;
             client.StateChanged += state => captured = state;
 
-            // Transition via Disconnect (from initial Disconnected)
             client.Disconnect();
-            // Disconnected -> Disconnected is same state, no event
             Assert.Null(captured);
 
             client.Dispose();
         }
 
-        // ── CurrentPeer ───────────────────────────────────────────────────
 
         [Fact]
         public void CurrentPeer_InitialIsNull()
@@ -92,7 +83,6 @@ namespace DuneClient.Tests
             client.Dispose();
         }
 
-        // ── Correlator ────────────────────────────────────────────────────
 
         [Fact]
         public void Correlator_InitialIsNull()
@@ -102,7 +92,6 @@ namespace DuneClient.Tests
             client.Dispose();
         }
 
-        // ── Connect ───────────────────────────────────────────────────────
 
         [Fact]
         public void Connect_SetsStateToConnecting()
@@ -113,7 +102,6 @@ namespace DuneClient.Tests
             client.Dispose();
         }
 
-        // ── Disconnect ────────────────────────────────────────────────────
 
         [Fact]
         public void Disconnect_SetsStateToDisconnected()
@@ -125,7 +113,6 @@ namespace DuneClient.Tests
             client.Dispose();
         }
 
-        // ── Pipeline ──────────────────────────────────────────────────────
 
         [Fact]
         public void Pipeline_Set_DisposesPrevious()
@@ -143,14 +130,12 @@ namespace DuneClient.Tests
             client.Dispose();
         }
 
-        // ── OnPeerConnected (via PeerClient) ──────────────────────────────
 
         [Fact]
         public void OnPeerConnected_CreatesManagedPeer()
         {
             var client = new DuneClient();
 
-            // Use reflection to trigger OnPeerConnected through the PeerClient's event
             var mockPeer = TestFactory.CreateMockPeer(connected: true);
             TriggerPeerConnected(client, mockPeer.Object);
 
@@ -199,19 +184,15 @@ namespace DuneClient.Tests
 
             TriggerPeerConnected(client, mockPeer.Object);
 
-            // Pipeline should have been started (it stores the peer internally)
-            // We can't directly inspect this, but we can verify no exception was thrown
 
             client.Dispose();
         }
 
-        // ── OnConnectFailed ───────────────────────────────────────────────
 
         [Fact]
         public void OnConnectFailed_WithoutAddress_SetsFailedInitial()
         {
             var client = new DuneClient();
-            // Trigger connect failed without a prior Connect (no address set)
             TriggerConnectFailed(client);
             Assert.Equal(ConnectionState.FailedInitial, client.State);
             client.Dispose();
@@ -223,12 +204,10 @@ namespace DuneClient.Tests
             var client = new DuneClient();
             client.Connect("127.0.0.1", 8080);
             TriggerConnectFailed(client);
-            // When ReconnectPolicy is disabled (default), connect failure goes straight to FailedMaxRetries
             Assert.Equal(ConnectionState.FailedMaxRetries, client.State);
             client.Dispose();
         }
 
-        // ── Dispose ───────────────────────────────────────────────────────
 
         [Fact]
         public void Dispose_CleansUpResources()
@@ -237,7 +216,6 @@ namespace DuneClient.Tests
             client.Connect("127.0.0.1", 8080);
             client.Dispose();
 
-            // After dispose, state should not throw
             var state = client.State;
             Assert.NotNull(state);
         }
@@ -247,7 +225,7 @@ namespace DuneClient.Tests
         {
             var client = new DuneClient();
             client.Dispose();
-            client.Dispose(); // Should not throw
+            client.Dispose(); 
         }
 
         [Fact]
@@ -255,12 +233,10 @@ namespace DuneClient.Tests
         {
             var client = new DuneClient();
             client.Dispose();
-            client.Connect("127.0.0.1", 8080); // Should be no-op
-            // State should remain whatever it was before (Disconnected)
+            client.Connect("127.0.0.1", 8080); 
             Assert.Equal(ConnectionState.Disconnected, client.State);
         }
 
-        // ── Helpers ───────────────────────────────────────────────────────
 
         private static void TriggerPeerConnected(DuneClient client, IPeer peer)
         {

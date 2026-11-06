@@ -16,14 +16,9 @@ using Moq;
 
 namespace DuneTestingHelpers
 {
-    /// <summary>
-    /// Factory methods for creating pre-configured mocks and fixtures for server tests.
-    /// </summary>
     public static class TestFactory
     {
-        // ── IPeer ──────────────────────────────────────────────────────────
 
-        /// <summary>Creates a mock IPeer with a mock IConnection and ITransport.</summary>
         public static Mock<IPeer> CreateMockPeer(bool connected = true)
         {
             var transport = CreateMockTransport(connected);
@@ -34,18 +29,15 @@ namespace DuneTestingHelpers
             return mock;
         }
 
-        /// <summary>Creates a mock IPeer configured for serialization.</summary>
         public static Mock<IPeer> CreateMockPeerWithSerialization(bool connected = true)
         {
             var peer = CreateMockPeer(connected);
             var segment = CreateSegment(new byte[256]);
-            peer.Setup(p => p.SerializeAndEncrypt(It.IsAny<IPacket>())).Returns(segment);
+            peer.Setup(p => p.SerializeAndEncrypt(It.IsAny<IPacket>())).Returns((segment, default(DunePresentation.Packet.PacketError)));
             return peer;
         }
 
-        // ── IConnection ───────────────────────────────────────────────────
 
-        /// <summary>Creates a mock IConnection with a mock ITransport.</summary>
         public static Mock<global::DuneSession.SocketConnectors.Interface.IConnection> CreateMockConnection(ITransport? transport = null)
         {
             var mock = new Mock<global::DuneSession.SocketConnectors.Interface.IConnection>();
@@ -55,9 +47,7 @@ namespace DuneTestingHelpers
             return mock;
         }
 
-        // ── ITransport ────────────────────────────────────────────────────
 
-        /// <summary>Creates a mock ITransport with default behavior.</summary>
         public static Mock<ITransport> CreateMockTransport(bool connected = true)
         {
             var mock = new Mock<ITransport>();
@@ -71,9 +61,7 @@ namespace DuneTestingHelpers
             return mock;
         }
 
-        // ── Segment ───────────────────────────────────────────────────────
 
-        /// <summary>Creates a real Segment from raw bytes with a release tracker.</summary>
         public static Segment CreateSegment(byte[] data, bool[] tracker, int segmentIndex = 1)
         {
             var memory = new Memory<byte>(data);
@@ -81,16 +69,13 @@ namespace DuneTestingHelpers
             return new Segment(segmentIndex, memory, callback);
         }
 
-        /// <summary>Creates a real Segment from raw bytes without a release tracker.</summary>
         public static Segment CreateSegment(byte[] data, int segmentIndex = 1)
         {
             var memory = new Memory<byte>(data);
             return new Segment(segmentIndex, memory, null!);
         }
 
-        // ── IPacket ───────────────────────────────────────────────────────
 
-        /// <summary>Creates a mock IPacket with the given PacketId.</summary>
         public static Mock<IPacket> CreateMockPacket(ushort packetId = 1)
         {
             var mock = new Mock<IPacket>();
@@ -98,9 +83,7 @@ namespace DuneTestingHelpers
             return mock;
         }
 
-        // ── IManagedPeer ──────────────────────────────────────────────────
 
-        /// <summary>Creates a mock IManagedPeer with default behavior.</summary>
         public static Mock<IManagedPeer> CreateMockManagedPeer(bool connected = true)
         {
             var mock = new Mock<IManagedPeer>();
@@ -114,18 +97,14 @@ namespace DuneTestingHelpers
             return mock;
         }
 
-        // ── DuneManagedPeer ───────────────────────────────────────────────
 
-        /// <summary>Creates a real DuneManagedPeer with a mock IPeer.</summary>
         public static DuneManagedPeer CreateManagedPeer(bool connected = true)
         {
             var mockPeer = CreateMockPeer(connected);
             return new DuneManagedPeer(mockPeer.Object);
         }
 
-        // ── IPeerManager ─────────────────────────────────────────────────
 
-        /// <summary>Creates a mock IPeerManager.</summary>
         public static Mock<IPeerManager> CreateMockPeerManager()
         {
             var mock = new Mock<IPeerManager>();
@@ -134,9 +113,7 @@ namespace DuneTestingHelpers
             return mock;
         }
 
-        // ── ISessionManager ──────────────────────────────────────────────
 
-        /// <summary>Creates a mock ISessionManager.</summary>
         public static Mock<ISessionManager> CreateMockSessionManager()
         {
             var mock = new Mock<ISessionManager>();
@@ -144,9 +121,7 @@ namespace DuneTestingHelpers
             return mock;
         }
 
-        // ── ISession ─────────────────────────────────────────────────────
 
-        /// <summary>Creates a mock ISession.</summary>
         public static Mock<ISession> CreateMockSession(string name = "test")
         {
             var mock = new Mock<ISession>();
@@ -157,9 +132,7 @@ namespace DuneTestingHelpers
             return mock;
         }
 
-        // ── PeerServer ───────────────────────────────────────────────────
 
-        /// <summary>Creates a mock IServerConnector for PeerServer tests.</summary>
         public static Mock<IServerConnector> CreateMockServerConnector()
         {
             var mock = new Mock<IServerConnector>();
@@ -167,10 +140,6 @@ namespace DuneTestingHelpers
             return mock;
         }
 
-        /// <summary>
-        /// Creates a real PeerServer with a mocked IServerConnector.
-        /// Useful for tests that need a PeerServer but not real sockets.
-        /// </summary>
         public static PeerServer CreatePeerServerWithMockConnector(
             PacketRegistry? registry = null,
             Mock<IServerConnector>? connector = null)
@@ -184,9 +153,7 @@ namespace DuneTestingHelpers
             return new PeerServer(registry, server: connector.Object);
         }
 
-        // ── IPeerServer ──────────────────────────────────────────────────
 
-        /// <summary>Creates a mock IPeerServer.</summary>
         public static Mock<IPeerServer> CreateMockPeerServer(bool listening = false)
         {
             var mock = new Mock<IPeerServer>();

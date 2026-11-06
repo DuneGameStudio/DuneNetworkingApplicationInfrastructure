@@ -7,6 +7,7 @@
   
   <ItemGroup>
     <InternalsVisibleTo Include="DuneApplication.Tests" />
+    <InternalsVisibleTo Include="DuneServer.Tests" />
   </ItemGroup>
 
   <ItemGroup>

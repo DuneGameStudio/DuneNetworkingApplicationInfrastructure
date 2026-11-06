@@ -11,16 +11,14 @@ namespace DuneApplication.Tests.RequestResponse
         [Fact]
         public void EnumValues_AreStable()
         {
-            // Arrange / Act
-            var values = Enum.GetValues(typeof(CorrelationFailureReason)).Cast<CorrelationFailureReason>().ToList();
-
-            // Assert
-            Assert.Contains(CorrelationFailureReason.Timeout, values);
-            Assert.Contains(CorrelationFailureReason.ConnectionLost, values);
-            Assert.Contains(CorrelationFailureReason.SerializationError, values);
-            Assert.Contains(CorrelationFailureReason.Mismatch, values);
-            Assert.Contains(CorrelationFailureReason.Cancelled, values);
-            Assert.Equal(5, values.Count);
+            Assert.Equal(0, (int)CorrelationFailureReason.Timeout);
+            Assert.Equal(1, (int)CorrelationFailureReason.ConnectionLost);
+            Assert.Equal(2, (int)CorrelationFailureReason.SerializationError);
+            Assert.Equal(3, (int)CorrelationFailureReason.Mismatch);
+            Assert.Equal(4, (int)CorrelationFailureReason.Cancelled);
+            Assert.Equal(5, (int)CorrelationFailureReason.SendDropped);
+            Assert.Equal(6, (int)CorrelationFailureReason.ReceiveDropped);
+            Assert.Equal(7, Enum.GetValues(typeof(CorrelationFailureReason)).Length);
         }
 
         [Theory]
@@ -29,16 +27,15 @@ namespace DuneApplication.Tests.RequestResponse
         [InlineData(CorrelationFailureReason.SerializationError)]
         [InlineData(CorrelationFailureReason.Mismatch)]
         [InlineData(CorrelationFailureReason.Cancelled)]
+        [InlineData(CorrelationFailureReason.SendDropped)]
+        [InlineData(CorrelationFailureReason.ReceiveDropped)]
         public void CreateFailure_EachReasonRoundTrips(CorrelationFailureReason reason)
         {
-            // Arrange
             int correlationId = 42;
             TimeSpan elapsed = TimeSpan.FromMilliseconds(100);
 
-            // Act
             var result = CorrelationResult<object>.CreateFailure(correlationId, elapsed, reason);
 
-            // Assert
             Assert.Equal(reason, result.FailureReason);
         }
     }

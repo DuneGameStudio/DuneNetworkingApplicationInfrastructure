@@ -7,27 +7,25 @@ using DuneApplication.Peer.Interfaces;
 using DunePresentation.Packet;
 using DunePresentation.Peer;
 using DunePresentation.Peer.Interfaces;
+using DuneApplication.RequestResponse;
 using DuneApplication.RequestResponse.Interfaces;
 using DunePresentation.Encryption.Interface;
+using DuneTransport.Transport;
 
 
 namespace DuneClient
 {
-    /// <summary>
-    /// Client connection manager with state tracking and automatic reconnection.
-    /// </summary>
-    /// <remarks>
-    /// <para>
-    /// Manages a single client connection with exponential backoff reconnection.
-    /// Fires events on state changes, connection success/failure, and disconnection.
-    /// </para>
-    /// </remarks>
     public class DuneClient : IConnectionManager, IDisposable, IAsyncDisposable
     {
         private readonly PeerClient _peerClient;
         private DuneManagedPeer? _currentPeerClientPeer;
         private DuneClientPipeline? _pipeline;
-        private DuneApplication.RequestResponse.RequestCorrelator? _currentCorrelator;
+        // The pipeline currently serving the live generation (the one Start was called
+        // with in OnPeerConnected); null when no generation is live. Kept separate from
+        // _pipeline so a mid-generation reassignment can retire the serving pipeline at
+        // generation end instead of disposing it while it is still running.
+        private DuneClientPipeline? _servingPipeline;
+        private RequestCorrelator? _currentCorrelator;
         private readonly object _lock = new object();
         private ConnectionState _state;
         private int _disposed;
@@ -37,7 +35,6 @@ namespace DuneClient
         private CancellationTokenSource? _reconnectCts;
         private bool _userDisconnect;
 
-        /// <inheritdoc />
         public ConnectionState State
         {
             get
@@ -61,7 +58,6 @@ namespace DuneClient
             }
         }
 
-        /// <inheritdoc />
         public IManagedPeer? CurrentPeer
         {
             get
@@ -71,88 +67,84 @@ namespace DuneClient
             }
         }
 
-        /// <summary>
-        /// Gets the request correlator for the current connection, or null if not connected.
-        /// Outbound requests sent via the correlator are routed through the managed peer's
-        /// ordered, single-flight send queue.
-        /// </summary>
-        public DuneApplication.RequestResponse.RequestCorrelator? Correlator
+        // The terminal state transition used by Dispose/DisposeAsync: a disposed client
+        // must not report a live state (Connecting/Connected/Reconnecting). An
+        // already-terminal state (Disconnected, FailedInitial, FailedMaxRetries)
+        // carries the reason the connection died — preserve it rather than demoting it
+        // to a generic Disconnected.
+        private void SetDisconnectedForTeardown()
+        {
+            Action<ConnectionState>? handler = null;
+            bool changed;
+            lock (_lock)
+            {
+                changed = _state != ConnectionState.Disconnected
+                    && _state != ConnectionState.FailedInitial
+                    && _state != ConnectionState.FailedMaxRetries;
+                if (changed)
+                {
+                    _state = ConnectionState.Disconnected;
+                    handler = StateChanged;
+                }
+            }
+            if (changed)
+                handler?.Invoke(ConnectionState.Disconnected);
+        }
+
+        public RequestCorrelator? Correlator
             => Volatile.Read(ref _currentCorrelator);
 
-        /// <summary>
-        /// Gets or sets the client receive pipeline.
-        /// When set, the pipeline manages ReceiveAsync and packet processing on dedicated threads.
-        /// When null, the consumer is responsible for wiring transport events.
-        /// </summary>
-        /// <remarks>
-        /// Setting this property stops and disposes any previously configured pipeline.
-        /// The pipeline is started automatically when a peer connects and stopped on disconnect.
-        /// </remarks>
         public DuneClientPipeline? Pipeline
         {
             get => _pipeline;
             set
             {
-                _pipeline?.Dispose();
-                _pipeline = value;
+                lock (_lock)
+                {
+                    var outgoing = _pipeline;
+                    if (ReferenceEquals(outgoing, value))
+                        return;
+
+                    _pipeline = value;
+                    if (outgoing == null)
+                        return;
+
+                    // If the outgoing pipeline serves the live generation, its disposal
+                    // is deferred to generation end (OnPeerDisconnected): disposing it
+                    // here would kill the running connection's receive pump, and the new
+                    // pipeline takes over from the next generation.
+                    if (ReferenceEquals(outgoing, _servingPipeline))
+                        return;
+
+                    outgoing.Dispose();
+                }
             }
         }
 
-        /// <summary>Factory that produces a correlation strategy per connection.</summary>
         private readonly Func<ICorrelationStrategy>? _correlationStrategyFactory;
 
-        /// <inheritdoc />
         public ReconnectPolicy ReconnectPolicy { get; set; }
 
-        /// <inheritdoc />
         public event Action<ConnectionState>? StateChanged;
-        /// <inheritdoc />
         public event Action<IManagedPeer>? PeerConnected;
-        /// <inheritdoc />
         public event Action<DisconnectReason>? PeerDisconnected;
+        public event Action<SocketError>? ConnectFailed;
 
-        /// <summary>
-        /// Creates a new client connection manager with a default packet registry.
-        /// </summary>
-        /// <remarks>
-        /// <para>
-        /// Initializes with a default empty reconnect policy (disabled).
-        /// Wire up events before calling <see cref="Connect"/>.
-        /// </para>
-        /// </remarks>
         public DuneClient()
             : this(new PacketRegistry(), null)
         {
         }
 
-        /// <summary>
-        /// Creates a new client connection manager with a custom packet registry.
-        /// </summary>
-        /// <param name="packetRegistry">The registry used for incoming packet handler lookup.</param>
-        /// <exception cref="ArgumentNullException">Thrown when <paramref name="packetRegistry"/> is null.</exception>
         public DuneClient(PacketRegistry packetRegistry)
             : this(packetRegistry, null)
         {
         }
 
-        /// <summary>
-        /// Creates a new client connection manager with a custom packet registry and optional encryptor factory.
-        /// </summary>
-        /// <param name="packetRegistry">The registry used for incoming packet handler lookup.</param>
-        /// <param name="encryptorFactory">Optional factory that produces an encryptor per connection.</param>
-        /// <exception cref="ArgumentNullException">Thrown when <paramref name="packetRegistry"/> is null.</exception>
         public DuneClient(PacketRegistry packetRegistry, Func<IPacketEncryptor>? encryptorFactory)
             : this(packetRegistry, encryptorFactory, null)
         {
         }
 
-        /// <summary>
-        /// Creates a new client connection manager with a custom packet registry and optional factories.
-        /// </summary>
-        /// <param name="packetRegistry">The registry used for incoming packet handler lookup.</param>
-        /// <param name="encryptorFactory">Optional factory that produces an encryptor per connection.</param>
-        /// <param name="correlationStrategyFactory">Optional factory that produces a correlation strategy per connection.</param>
-        /// <exception cref="ArgumentNullException">Thrown when <paramref name="packetRegistry"/> is null.</exception>
         public DuneClient(PacketRegistry packetRegistry, Func<IPacketEncryptor>? encryptorFactory, Func<ICorrelationStrategy>? correlationStrategyFactory)
         {
             _correlationStrategyFactory = correlationStrategyFactory;
@@ -166,79 +158,152 @@ namespace DuneClient
 
         private void OnPeerConnected(IPeer peer)
         {
-            DuneManagedPeer? managed;
+            // The whole connect runs under _lock. The disconnect handler takes the same lock,
+            // so a fast FIN (e.g. the server closed the connection right after accept) cannot
+            // run its teardown concurrently with this method: the two paths serialize, events
+            // always arrive in Connected -> Disconnected order, and no zombie pipeline or
+            // orphaned correlator can survive. Lock reentrancy keeps the same-thread cases
+            // safe (a synchronous disconnect completing inside another caller's lock, or a
+            // PeerConnected subscriber calling Connect/Disconnect on this thread).
             lock (_lock)
             {
-                if (_disposed != 0) return;
+                if (_disposed != 0)
+                {
+                    peer.Dispose();
+                    return;
+                }
 
-                // Cancel any pending reconnect delay — connection succeeded
                 _reconnectCts?.Cancel();
                 _reconnectCts = null;
                 _userDisconnect = false;
 
-                managed = new DuneManagedPeer(peer);
+                var managed = new DuneManagedPeer(peer);
                 _currentPeerClientPeer = managed;
                 _reconnectAttempts = 0;
 
-                // Wire disconnect from Connection BEFORE any state transition
-                peer.Connection.OnDisconnected += () =>
+                // The transport's receive-failed report is what tells us the peer is gone:
+                // only a graceful close or a fatal socket fault tears the peer down — the
+                // other reasons are the pipeline's to handle (read restart).
+                var transport = peer.Connection.Transport;
+                transport.OnPacketReceiveFailed += (t, reason) =>
                 {
-                    lock (_lock)
-                    {
-                        if (_currentPeerClientPeer == managed)
-                        {
-                            _currentPeerClientPeer = null;
-                        }
-                    }
-                    // Stop pipeline on disconnect
-                    _pipeline?.Stop();
-                    // Fail and clear the correlator so pending requests report ConnectionLost.
-                    var corr = Interlocked.Exchange(ref _currentCorrelator, null);
-                    corr?.OnConnectionLost();
-                    corr?.Dispose();
-                    State = ConnectionState.Disconnected;
-                    PeerDisconnected?.Invoke(DisconnectReason.None);
-                    // Reconnect on unexpected disconnect (not user-initiated Disconnect()).
-                    // _reconnectCts == null guard prevents double-scheduling when Connect() was
-                    // already called (e.g., user races Disconnect() with the disconnect callback).
-                    // Subsequent retries after the first re-connect attempt are handled by OnConnectFailed.
-                    if (!_userDisconnect && ReconnectPolicy.Enabled && _lastAddress != null && _reconnectCts == null)
-                    {
-                        State = ConnectionState.Reconnecting;
-                        Connect(_lastAddress!, _lastPort);
-                    }
+                    if (reason != TransportError.SocketDisconnected && reason != TransportError.SocketError)
+                        return;
+                    OnPeerDisconnected(managed);
                 };
+
+                var strategy = _correlationStrategyFactory?.Invoke();
+                var correlator = new DuneApplication.RequestResponse.RequestCorrelator(managed.Peer, strategy);
+                correlator.ExternalSendCallback = packet =>
+                {
+                    var (segment, _) = managed.Peer.SerializeAndEncrypt(packet);
+                    if (segment == null)
+                        return CorrelationFailureReason.SerializationError;
+                    if (managed.EnqueueSend(packet, segment.Value, packet.PacketSize))
+                        return null;
+                    return CorrelationFailureReason.SendDropped;
+                };
+                Volatile.Write(ref _currentCorrelator, correlator);
+
+                var pipeline = _pipeline;
+                if (pipeline != null)
+                {
+                    // Claim the serving pointer BEFORE Start: a first read that completes
+                    // synchronously (fast FIN) runs the disconnect handler reentrantly
+                    // inside Start, and that handler settles the generation through
+                    // _servingPipeline — it must already point at this pipeline.
+                    _servingPipeline = pipeline;
+                    try
+                    {
+                        pipeline.Start(managed);
+                        pipeline.TimeoutSweep = () =>
+                        {
+                            if (ReferenceEquals(Volatile.Read(ref _currentCorrelator), correlator))
+                                correlator.ProcessTimeouts(DateTimeOffset.UtcNow);
+                        };
+                    }
+                    catch
+                    {
+                    }
+                }
+
+                // A first read that completes synchronously (fast FIN, e.g. a server that
+                // closes on accept) runs the disconnect handler reentrantly inside Start:
+                // the teardown already disposed the peer and the correlator and set the
+                // state. Re-check before announcing a connection that is already dead.
+                if (!ReferenceEquals(_currentPeerClientPeer, managed))
+                    return;
+
+                State = ConnectionState.Connected;
+                PeerConnected?.Invoke(managed);
+            }
+        }
+
+        private void OnPeerDisconnected(DuneManagedPeer managed)
+        {
+            RequestCorrelator? correlator = null;
+            bool wasCurrent;
+            bool reconnect = false;
+            string? address = null;
+            int port = 0;
+
+            lock (_lock)
+            {
+                if (Volatile.Read(ref _disposed) == 1) return;
+
+                // A user-initiated disconnect owns its own teardown (Disconnect() disposes
+                // the peer and fires the event with the caller's reason); a late transport
+                // report for that peer must not run this path.
+                if (_userDisconnect) return;
+
+                wasCurrent = ReferenceEquals(_currentPeerClientPeer, managed);
+                if (wasCurrent)
+                {
+                    _currentPeerClientPeer = null;
+
+                    // Generation end: settle the pipeline that served this generation.
+                    // A pipeline is a reusable engine started per generation, so if it
+                    // is still the assigned pipeline it is only stopped — it survives
+                    // to the next generation. If a mid-generation reassignment happened,
+                    // the serving pipeline is retired: dispose it now, and _pipeline
+                    // takes over from the next generation.
+                    var serving = _servingPipeline;
+                    _servingPipeline = null;
+                    if (serving != null)
+                    {
+                        if (ReferenceEquals(serving, _pipeline))
+                            serving.Stop();
+                        else
+                            serving.Dispose();
+                    }
+
+                    correlator = Volatile.Read(ref _currentCorrelator);
+                    Volatile.Write(ref _currentCorrelator, null);
+                    State = ConnectionState.Disconnected;
+                }
+
+                managed.Dispose();
+
+                reconnect = wasCurrent && ReconnectPolicy.Enabled
+                    && _lastAddress != null && _reconnectCts == null;
+                if (reconnect)
+                {
+                    State = ConnectionState.Reconnecting;
+                    address = _lastAddress;
+                    port = _lastPort;
+                }
             }
 
-            // Create a per-connection request correlator whose outbound sends route through the
-            // managed peer's ordered, single-flight send queue (symmetric with the server).
-            var strategy = _correlationStrategyFactory?.Invoke();
-            var correlator = new DuneApplication.RequestResponse.RequestCorrelator(managed.Peer, strategy);
-            correlator.ExternalSendCallback = packet =>
-            {
-                var segment = managed.Peer.SerializeAndEncrypt(packet);
-                if (segment.SegmentIndex != 0)
-                    managed.EnqueueSend(packet, segment, ((DunePresentation.Packet.Interfaces.IPacket)packet).PacketSize);
-                // On serialize failure the peer fires OnSerializeFailed; segment already released.
-            };
-            Volatile.Write(ref _currentCorrelator, correlator);
+            correlator?.OnConnectionLost();
+            correlator?.Dispose();
 
-            // Start pipeline if configured (pipeline arms receive + runs the process loop).
-            if (_pipeline != null)
-            {
-                try
-                {
-                    _pipeline.Start(managed);
-                }
-                catch
-                {
-                    // Pipeline start can fail on reconnect if the previous pipeline
-                    // was not fully cleaned up. The state transition still proceeds.
-                }
-            }
+            // The transport report only means the peer side went away, so the reason is
+            // always RemoteDisconnect (local reasons are named by the caller in Disconnect()).
+            if (wasCurrent)
+                PeerDisconnected?.Invoke(DisconnectReason.RemoteDisconnect);
 
-            State = ConnectionState.Connected;
-            PeerConnected?.Invoke(managed);
+            if (reconnect && address != null)
+                Connect(address, port);
         }
 
         private void OnConnectFailed(SocketError error)
@@ -256,12 +321,14 @@ namespace DuneClient
                 address = _lastAddress;
                 port = _lastPort;
 
-                // Cancel any previously scheduled reconnect under the same lock
-                // to prevent race with Connect() which also manipulates _reconnectCts
                 _reconnectCts?.Cancel();
                 _reconnectCts?.Dispose();
                 _reconnectCts = null;
             }
+
+            // Faithful relay of the connector's report — the same shape the layer
+            // below exposes (IPeerClient.OnConnectFailed(SocketError)).
+            ConnectFailed?.Invoke(error);
 
             if (address == null)
             {
@@ -269,11 +336,10 @@ namespace DuneClient
                 return;
             }
 
-            State = ConnectionState.Reconnecting;
-            PeerDisconnected?.Invoke(DisconnectReason.ProtocolError);
-
             if (ReconnectPolicy.Enabled && attempts < ReconnectPolicy.MaxAttempts)
             {
+                State = ConnectionState.Reconnecting;
+
                 var delay = CalculateReconnectDelay(attempts);
                 _reconnectCts = new System.Threading.CancellationTokenSource();
                 System.Threading.Tasks.Task.Delay(delay, _reconnectCts.Token).ContinueWith(_ =>
@@ -282,9 +348,8 @@ namespace DuneClient
                     {
                         if (_disposed != 0)
                             return;
-                        // Allow reconnect if we're in Reconnecting state (not just Disconnected)
                         if (_state == ConnectionState.Reconnecting)
-                            Connect(_lastAddress!, _lastPort);
+                            Connect(_lastAddress!, _lastPort, isRetry: true);
                     }
                 }, CancellationToken.None,
                    TaskContinuationOptions.ExecuteSynchronously,
@@ -298,44 +363,55 @@ namespace DuneClient
 
         private TimeSpan CalculateReconnectDelay(int attempts)
         {
-            // Compound delay exponentially: InitialDelay * (BackoffMultiplier ^ (attempts - 1))
-            // For attempt 1: InitialDelay * multiplier^0 = InitialDelay
-            // For attempt 2: InitialDelay * multiplier^1
-            // etc.
             var delay = ReconnectPolicy.InitialDelay.TotalMilliseconds * Math.Pow(ReconnectPolicy.BackoffMultiplier, attempts - 1);
             delay = Math.Min(delay, ReconnectPolicy.MaxDelay.TotalMilliseconds);
             return TimeSpan.FromMilliseconds(delay);
         }
 
-        /// <inheritdoc />
-        public void Connect(string address, int port)
+        public bool Connect(string address, int port)
         {
+            return Connect(address, port, isRetry: false);
+        }
+
+        private bool Connect(string address, int port, bool isRetry)
+        {
+            bool started;
+
             lock (_lock)
             {
-                if (_disposed != 0) return;
+                if (_disposed != 0) return false;
 
-                // Cancel any pending reconnect — new explicit connection takes priority
                 _reconnectCts?.Cancel();
                 _reconnectCts?.Dispose();
                 _reconnectCts = null;
 
+                // The latest request wins as the reconnect target even when this
+                // request is declined (already connected): if the current connection
+                // later drops, reconnect goes to the endpoint last requested.
                 _lastAddress = address;
                 _lastPort = port;
-                _reconnectAttempts = 0;
+
+                if (!isRetry)
+                    _reconnectAttempts = 0;
+
+                // Decline is the connector's own verdict: ConnectAsync returns false
+                // when already connected or an attempt is in flight — the same signal
+                // the layer below exposes, so no pre-check is needed here.
+                started = _peerClient.ConnectAsync(address, port);
             }
-            State = ConnectionState.Connecting;
-            _peerClient.ConnectAsync(address, port);
+
+            if (started)
+                State = ConnectionState.Connecting;
+
+            return started;
         }
 
-        /// <inheritdoc />
         public void Disconnect(DisconnectReason reason = DisconnectReason.None)
         {
             DuneManagedPeer? peer;
             lock (_lock)
             {
-                // Mark as user-initiated so OnDisconnected does not trigger reconnection
                 _userDisconnect = true;
-                // Cancel any pending reconnect — explicit disconnect takes priority
                 _reconnectCts?.Cancel();
                 _reconnectCts?.Dispose();
                 _reconnectCts = null;
@@ -343,38 +419,62 @@ namespace DuneClient
                 peer = _currentPeerClientPeer;
                 if (peer != null)
                 {
-                    peer.DisconnectAsync(reason);
+                    // A local (user-initiated) disconnect owns its own teardown: the
+                    // transport's report for this peer is ignored by OnPeerDisconnected
+                    // (it checks _userDisconnect), so nothing else disposes the peer —
+                    // do it here.
+                    //
+                    // This is a synchronous force close: peer.Dispose() closes the
+                    // socket. Per the BCL, Close cancels any pending IO on the socket,
+                    // and when that cancellation actually happens the close changes
+                    // from a graceful FIN to an abortive RST — with nothing in flight
+                    // it is a clean FIN (dotnet/runtime#43385). The DisconnectAsync
+                    // call that used to precede it only started a FIN handshake that
+                    // this very Dispose unregisters and voids — a graceful path that
+                    // could never be observed to complete. If an async graceful
+                    // teardown becomes a first-class grade (R1), it gets its own path.
+                    peer.Dispose();
                     _currentPeerClientPeer = null;
                 }
                 _reconnectAttempts = 0;
             }
-            // Clear and dispose the correlator so pending requests fail with ConnectionLost.
+
+            // This path owns the local teardown: fail the pending requests, dispose the
+            // correlator, and fire the one PeerDisconnected with the caller's reason.
             var correlator = Interlocked.Exchange(ref _currentCorrelator, null);
-            correlator?.OnConnectionLost();
-            correlator?.Dispose();
+            if (correlator != null)
+            {
+                correlator.OnConnectionLost();
+                correlator.Dispose();
+            }
             State = ConnectionState.Disconnected;
+
+            if (peer != null)
+                PeerDisconnected?.Invoke(reason);
         }
 
-        /// <summary>
-        /// Releases all resources and unsubscribes from events. Idempotent.
-        /// Uses synchronous cleanup only — no sync-over-async.
-        /// </summary>
         public void Dispose()
         {
             if (Interlocked.Exchange(ref _disposed, 1) != 0) return;
 
-            // Cancel any pending reconnect delay
             _reconnectCts?.Cancel();
             _reconnectCts?.Dispose();
             _reconnectCts = null;
 
-            // Stop pipeline synchronously (unwires events, cancels CTS, completes channel)
-            if (_pipeline != null)
+            // Both the assigned pipeline and the one still serving a live generation
+            // are owned by the client: stop and dispose each (they may be the same
+            // object, and Dispose is idempotent).
+            var serving = _servingPipeline;
+            var assigned = _pipeline;
+            _servingPipeline = null;
+            _pipeline = null;
+            if (serving != null)
             {
-                _pipeline.Stop();
-                _pipeline.Dispose();
-                _pipeline = null;
+                serving.Stop();
+                serving.Dispose();
             }
+            if (assigned != null && !ReferenceEquals(assigned, serving))
+                assigned.Dispose();
 
             _peerClient.OnPeerConnected -= OnPeerConnected;
             _peerClient.OnConnectFailed -= OnConnectFailed;
@@ -388,37 +488,51 @@ namespace DuneClient
                     _currentPeerClientPeer = null;
                 }
             }
-            // Clear and dispose any active correlator.
+            SetDisconnectedForTeardown();
+            // Canonical connection-terminating teardown (same order the server's
+            // DuneCorrelatorManager.CleanupAll uses): fail in-flight requests with
+            // the true reason (ConnectionLost, not Cancelled) before disposing.
+            // The guard covers the race where a concurrent OnPeerDisconnected has
+            // already settled and disposed this correlator.
             var correlator = Interlocked.Exchange(ref _currentCorrelator, null);
-            correlator?.Dispose();
+            if (correlator != null)
+            {
+                try { correlator.OnConnectionLost(); } catch { }
+                correlator.Dispose();
+            }
         }
 
-        /// <summary>
-        /// Async disposal: gracefully cancels reconnection, drains the pipeline, and disposes all
-        /// resources. All cleanup proceeds in a finally block so disposal completes even if
-        /// intermediate steps throw (best-effort disposal).
-        /// </summary>
         public async ValueTask DisposeAsync()
         {
             if (Interlocked.Exchange(ref _disposed, 1) != 0) return;
 
-            // Cancel any pending reconnect delay
             try { _reconnectCts?.Cancel(); } catch { }
             try { _reconnectCts?.Dispose(); } catch { }
             _reconnectCts = null;
 
+            var serving = _servingPipeline;
+            var assigned = _pipeline;
+            _servingPipeline = null;
+            _pipeline = null;
+
             try
             {
-                if (_pipeline != null)
-                {
-                    await _pipeline.StopAsync().ConfigureAwait(false);
-                }
+                if (serving != null)
+                    await serving.StopAsync().ConfigureAwait(false);
+                if (assigned != null && !ReferenceEquals(assigned, serving))
+                    await assigned.StopAsync().ConfigureAwait(false);
             }
-            catch { /* best-effort: continue to cleanup regardless */ }
+            catch { }
             finally
             {
-                try { _pipeline?.Dispose(); } catch { }
-                _pipeline = null;
+                if (serving != null)
+                {
+                    try { serving.Dispose(); } catch { }
+                }
+                if (assigned != null && !ReferenceEquals(assigned, serving))
+                {
+                    try { assigned.Dispose(); } catch { }
+                }
 
                 try { _peerClient.OnPeerConnected -= OnPeerConnected; } catch { }
                 try { _peerClient.OnConnectFailed -= OnConnectFailed; } catch { }
@@ -429,8 +543,15 @@ namespace DuneClient
                     try { _currentPeerClientPeer?.Dispose(); } catch { }
                     _currentPeerClientPeer = null;
                 }
+                SetDisconnectedForTeardown();
+                // Same canonical order as Dispose: OnConnectionLost first (true
+                // reason), then Dispose; guarded for the double-settlement race.
                 var correlator = Interlocked.Exchange(ref _currentCorrelator, null);
-                try { correlator?.Dispose(); } catch { }
+                if (correlator != null)
+                {
+                    try { correlator.OnConnectionLost(); } catch { }
+                    try { correlator.Dispose(); } catch { }
+                }
             }
         }
     }

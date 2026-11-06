@@ -1,429 +1,1563 @@
 {
-  "$schema": "https://json-schema.org/draft/2020-12/schema",
   "comment": {
     "title": "Test Manifest for DuneNetworkingApplicationInfrastructure",
     "description": "This manifest defines the COMPLETE STANDARD SET of tests that MUST exist for each test project in this solution. It serves as the authoritative specification for test coverage — not a tracking document. Tests are organized by project, then by class/category, then by individual test method. Each test documents: name, purpose (what it verifies), and function (how it verifies).",
     "build_prerequisites": "The solution depends on types defined outside this repository, reachable via relative ProjectReferences (..\\..\\..\\). Test projects will not build until these sibling repos are present alongside this one:\n  - DuneNetworkingApplicationDemo  -> DemoPackets (PingRequest/PongResponse/LoginRequest/...)\n  - DuneNetworking                 -> DunePresentation (PeerServer, PacketRegistry, IPacketEncryptor),\n                                     DuneTransport (TransportError, Segment)\nTests that assert properties from these libs must reach them through the exposed facade properties (e.g. server.PeerServer.IsListening), since the facades do not re-expose every underlying member directly.",
-    "last_updated": "2026-08-04",
+    "last_updated": "2026-09-09",
     "solution": "DuneNetworkingApplicationInfrastructure"
   },
   "testProjects": [
     {
       "name": "DuneApplication.Tests",
-      "assembly": "DuneApplication.Tests",
-      "description": "Core application primitives",
-      "project": "tests/DuneApplication.Tests/DuneApplication.Tests.csproj",
-      "references": ["DuneApplication", "DemoPackets"],
       "testClasses": [
-        {
-          "name": "CorrelationStrategyTests",
-          "category": "RequestResponse",
-          "tests": [
-            { "name": "GenerateCorrelationId_SequentialAndUnique", "purpose": "Verifies GenerateCorrelationId produces sequential unique int values (not GUIDs)", "function": "Calls GenerateCorrelationId twice with same request type, asserts IDs differ and are positive integers" },
-            { "name": "GenerateCorrelationId_WrapsAtMaxValue", "purpose": "Verifies the correlation ID generator wraps from int.MaxValue back to 1, skipping 0", "function": "Manually sets the internal counter near int.MaxValue, asserts next value wraps to 1 (skipping 0)" },
-            { "name": "GenerateCorrelationId_UniqueAcrossRequests", "purpose": "Verifies GenerateCorrelationId produces unique IDs across different request instances", "function": "Generates IDs for 100 distinct request instances, asserts all values are unique and positive" }
-          ]
-        },
-        {
-          "name": "CorrelatedPacketBaseTests",
-          "category": "RequestResponse",
-          "tests": [
-            { "name": "TryWriteCorrelationId_TooSmall", "purpose": "Verifies TryWriteCorrelationId returns false when buffer is too small (less than 4 bytes)", "function": "Calls TryWriteCorrelationId with 3-byte buffer, asserts false returned" },
-            { "name": "TryWriteCorrelationId_Success", "purpose": "Verifies TryWriteCorrelationId writes 4 bytes correctly to sufficient buffer", "function": "Calls TryWriteCorrelationId with 8-byte buffer, asserts true returned and 4 bytes written" },
-            { "name": "TryReadCorrelationId_TooSmall", "purpose": "Verifies TryReadCorrelationId returns false when buffer is too small", "function": "Calls TryReadCorrelationId with 3-byte buffer, asserts false returned" },
-            { "name": "TryReadCorrelationId_Success", "purpose": "Verifies TryReadCorrelationId correctly reads CorrelationId (int) from buffer", "function": "Writes int to 8-byte buffer, calls TryReadCorrelationId, asserts true and correct int read" },
-            { "name": "TryReadCorrelationId_RoundTrip", "purpose": "Verifies write-then-read round-trip preserves CorrelationId exactly", "function": "Sets CorrelationId to known int, writes to buffer, reads back, asserts original and read ints match" }
-          ]
-        },
-        {
-          "name": "CorrelationResultTests",
-          "category": "RequestResponse",
-          "tests": [
-            { "name": "CreateSuccess_PopulatesAllFields", "purpose": "Verifies CreateSuccess creates a result with Success=true, correct Response, CorrelationId, and null FailureReason", "function": "Calls CreateSuccess(response, correlationId, elapsed), asserts all success fields populated correctly" },
-            { "name": "CreateFailure_PopulatesAllFields", "purpose": "Verifies CreateFailure creates a result with Success=false, null Response, correct CorrelationId and FailureReason", "function": "Calls CreateFailure(correlationId, elapsed, CorrelationFailureReason.Timeout), asserts failure fields populated correctly" },
-            { "name": "CreateSuccess_ElapsedTimePreserved", "purpose": "Verifies elapsed time is correctly stored in successful result", "function": "Calls CreateSuccess(response, correlationId, specific TimeSpan), asserts Elapsed matches" },
-            { "name": "CreateFailure_ElapsedTimePreserved", "purpose": "Verifies elapsed time is correctly stored in failure result", "function": "Calls CreateFailure(correlationId, specific TimeSpan, reason), asserts Elapsed matches" }
-          ]
-        },
-        {
-          "name": "CorrelationFailureReasonTests",
-          "category": "RequestResponse",
-          "tests": [
-            { "name": "EnumValues_AreStable", "purpose": "Verifies the public CorrelationFailureReason enum exposes exactly the documented members in order (wire/serialization contract)", "function": "Reads Enum.GetValues, asserts the set is exactly {Timeout, ConnectionLost, SerializationError, Mismatch, Cancelled} and underlying values are stable" },
-            { "name": "CreateFailure_EachReasonRoundTrips", "purpose": "Verifies CreateFailure preserves every enum value in FailureReason (including SerializationError and Mismatch, which no other test exercises)", "function": "Calls CreateFailure once per enum value, asserts result.FailureReason equals the input for all five reasons (Timeout, ConnectionLost, SerializationError, Mismatch, Cancelled)" },
-            { "name": "OnResponse_MismatchFailsCorrelation", "purpose": "Verifies a response whose type does not match the request is failed with CorrelationFailureReason.Mismatch", "function": "Sends request expecting PongResponse, supplies response of wrong type with matching CorrelationId, asserts callback receives CreateFailure with Mismatch" },
-            { "name": "SendRequest_SerializationErrorFailsRequest", "purpose": "Verifies a request whose serialization throws is failed with CorrelationFailureReason.SerializationError", "function": "Sets ExternalSendCallback to throw, sends a request, asserts callback receives CreateFailure with SerializationError (no request bytes emitted to transport)" }
-          ]
-        },
-        {
-          "name": "CorrelationRequestTests",
-          "category": "RequestResponse",
-          "tests": [
-            { "name": "Constructor_PopulatesAllFields", "purpose": "Verifies constructor correctly populates all fields (CorrelationId, Request, Response, IsCompleted, SentAt, PendingTime)", "function": "Creates CorrelationRequest with all parameters, asserts each field accessible" },
-            { "name": "PendingTime_PositiveWhenElapsed", "purpose": "Verifies PendingTime reflects elapsed time between SentAt and current moment", "function": "Creates CorrelationRequest with past SentAt, asserts PendingTime is positive and matches expected duration" }
-          ]
-        },
-        {
-          "name": "ReconnectPolicyTests",
-          "category": "Peer",
-          "tests": [
-            { "name": "DefaultConstructor_SetsMeaningfulDefaults", "purpose": "Verifies default constructor sets meaningful defaults (Enabled=false, MaxAttempts=5, InitialDelay=1s, MaxDelay=30s, BackoffMultiplier=2.0)", "function": "Creates default ReconnectPolicy(), asserts Enabled=false, MaxAttempts=5, InitialDelay=1s, MaxDelay=30s, BackoffMultiplier=2.0" },
-            { "name": "Constructor_ClampsMaxAttemptsToMinimum", "purpose": "Verifies MaxAttempts is clamped to minimum of 1", "function": "Creates policy with maxAttempts=0, asserts MaxAttempts=1" },
-            { "name": "Constructor_ClampsInitialDelayToDefault", "purpose": "Verifies InitialDelay defaults to 1 second when zero/negative provided", "function": "Creates policy with TimeSpan.Zero initial delay, asserts InitialDelay=1 second" },
-            { "name": "Constructor_ClampsMaxDelayToDefault", "purpose": "Verifies MaxDelay defaults to 30 seconds when zero/negative provided", "function": "Creates policy with TimeSpan.Zero max delay, asserts MaxDelay=30 seconds" },
-            { "name": "Constructor_ClampsBackoffMultiplierLow", "purpose": "Verifies BackoffMultiplier clamped to 0.1 minimum", "function": "Creates policy with backoffMultiplier=0.01, asserts BackoffMultiplier=0.1" },
-            { "name": "Constructor_ClampsBackoffMultiplierHigh", "purpose": "Verifies BackoffMultiplier clamped to 10.0 maximum", "function": "Creates policy with backoffMultiplier=100, asserts BackoffMultiplier=10.0" },
-            { "name": "Constructor_ValidValuesPreserved", "purpose": "Verifies valid constructor arguments are preserved without clamping", "function": "Creates policy with valid values (enabled=true, maxAttempts=3, etc.), asserts all match" }
-          ]
-        },
         {
           "name": "DuneManagedPeerTests",
           "category": "Peer",
           "tests": [
-            { "name": "Constructor_NullPeer_ThrowsArgumentNullException", "purpose": "Verifies constructor throws when IPeer is null", "function": "Calls new DuneManagedPeer(null), asserts ArgumentNullException" },
-            { "name": "Constructor_UniquePeerId", "purpose": "Verifies each instance gets a unique PeerId", "function": "Creates two instances with different mock peers, asserts PeerIds differ and non-empty" },
-            { "name": "Constructor_ConnectedAtSet", "purpose": "Verifies ConnectedAt is set to approximately current UTC time", "function": "Creates peer, asserts ConnectedAt within 100ms of UtcNow" },
-            { "name": "Uptime_WhenConnected_ReturnsPositiveDuration", "purpose": "Verifies Uptime returns positive duration when peer is connected", "function": "Creates connected peer, asserts Uptime >= TimeSpan.Zero" },
-            { "name": "Uptime_WhenDisconnected_ReturnsZero", "purpose": "Verifies Uptime returns TimeSpan.Zero when peer is disconnected", "function": "Creates peer with IsConnected=false, asserts Uptime == TimeSpan.Zero" },
-            { "name": "Dispose_Idempotent", "purpose": "Verifies Dispose can be called multiple times without exception", "function": "Calls Dispose twice, asserts no exception" },
-            { "name": "Dispose_DrainsOutboundQueue", "purpose": "Verifies Dispose releases all segments in outbound queue", "function": "Enqueues several items via EnqueueSend, calls Dispose, verifies all segments released" },
-            { "name": "Dispose_ReleasesCurrentItem", "purpose": "Verifies Dispose releases the item held for send/retry", "function": "Enqueues item so ArmSend holds it in _currentItem, calls Dispose, verifies segment released" },
-            { "name": "Dispose_UnwiresTransportHandlers", "purpose": "Verifies Dispose unwires OnPacketSent and OnPacketSendFailed from transport", "function": "Creates peer with mock transport, calls Dispose, verifies event handlers removed" },
-            { "name": "Metadata_ReadWrite", "purpose": "Verifies Metadata dictionary allows read/write of arbitrary values", "function": "Sets Metadata[key] = value, asserts retrieval returns value" },
-            { "name": "EnqueueSend_AfterDispose_ReleasesSegment", "purpose": "Verifies EnqueueSend releases segment immediately when peer disposed", "function": "Disposes peer, calls EnqueueSend, verifies segment.Release called" },
-            { "name": "EnqueueSend_WhenDisconnected_ReleasesSegment", "purpose": "Verifies EnqueueSend releases segment when peer not connected", "function": "Creates peer with IsConnected=false, calls EnqueueSend, verifies segment released" },
-            { "name": "EnqueueSend_QueuesItemAndArmsSend", "purpose": "Verifies EnqueueSend queues the item and calls ArmSend to start the send loop", "function": "Creates connected peer, calls EnqueueSend, verifies item queued and ArmSend triggered (state transitions to InFlight)" },
-            { "name": "EnqueueSend_ChannelCompleted_ReleasesSegment", "purpose": "Verifies EnqueueSend releases segment when outbound channel is completed (shutdown)", "function": "Triggers channel completion, calls EnqueueSend, verifies segment released" },
-            { "name": "ArmReceive_AfterDispose_NoOp", "purpose": "Verifies ArmReceive does nothing when peer disposed", "function": "Disposes peer, calls ArmReceive, verifies no exception and no ReceiveAsync called" },
-            { "name": "ArmReceive_WhenDisconnected_NoOp", "purpose": "Verifies ArmReceive does nothing when peer not connected", "function": "Creates disconnected peer, calls ArmReceive, verifies no ReceiveAsync called" },
-            { "name": "ArmReceive_OffloadsReceiveAsync", "purpose": "Verifies ArmReceive offloads ReceiveAsync to a pool thread to prevent SAEA sync completion", "function": "Calls ArmReceive, verifies ReceiveAsync invoked on a different thread (via Task.Run)" },
-            { "name": "ArmSend_StateMachine_SingleFlight", "purpose": "Verifies ArmSend uses CompareExchange for single-flight — only one send in flight at a time", "function": "Calls ArmSend twice concurrently, verifies only one CompareExchange succeeds (state transitions from Idle to InFlight)" },
-            { "name": "ArmSend_QueueEmpty_ReturnsIdle", "purpose": "Verifies ArmSend returns to Idle when queue is empty and no retry item", "function": "Calls ArmSend with empty queue, verifies state returns to Idle" },
-            { "name": "OnPacketSent_ReArmsNext", "purpose": "Verifies OnPacketSent resets state to Idle and re-arms the next send via ArmSend", "function": "Simulates packet sent, verifies _retryCount reset and ArmSend called" },
-            { "name": "OnPacketSendFailed_RetriesTransient", "purpose": "Verifies OnPacketSendFailed retries transient errors (SendAlreadyPending, PoolExhausted) with backoff up to MaxTransientRetries", "function": "Mocks transport to return transient error, verifies retry count increments and backoff delay applied" },
-            { "name": "OnPacketSendFailed_ReleasesTerminal", "purpose": "Verifies OnPacketSendFailed releases segment and moves to next item on terminal error", "function": "Mocks transport to return terminal error, verifies segment released, state reset to Idle, and ArmSend called for next" },
-            { "name": "ConfigurePipeline_SetsTokenAndHandlers", "purpose": "Verifies ConfigurePipeline stores the pipeline cancellation token and wires OnPacketSent/OnPacketSendFailed transport handlers", "function": "Calls ConfigurePipeline with token, verifies token stored and transport event handlers subscribed" },
-            { "name": "ConfigurePipeline_BeforeEnqueueSend", "purpose": "Verifies ConfigurePipeline must be called before EnqueueSend for proper cancellation support", "function": "Calls EnqueueSend before ConfigurePipeline, verifies send still proceeds but uses CancellationToken.None" },
-            { "name": "IsConnected_ReturnsPeerConnectionState", "purpose": "Verifies IsConnected reflects underlying peer connection state", "function": "Changes peer.IsConnected, verifies managed peer reflects change" }
-          ]
-        },
-        {
-          "name": "ICorrelationStrategyTests",
-          "category": "RequestResponse",
-          "tests": [
-            { "name": "GenerateCorrelationId_ReturnsNonZeroInt", "purpose": "Verifies GenerateCorrelationId returns a positive int (never 0, which is reserved as unset sentinel)", "function": "Calls GenerateCorrelationId, asserts result > 0" }
+            {
+              "name": "Constructor_NullPeer_ThrowsArgumentNullException",
+              "purpose": "Verifies constructor throws when IPeer is null",
+              "function": "Calls new DuneManagedPeer(null), asserts ArgumentNullException"
+            },
+            {
+              "name": "Constructor_UniquePeerId",
+              "purpose": "Verifies each instance gets a unique PeerId",
+              "function": "Creates two instances with different mock peers, asserts PeerIds differ and non-empty"
+            },
+            {
+              "name": "Constructor_ConnectedAtSet",
+              "purpose": "Verifies ConnectedAt is set to approximately current UTC time",
+              "function": "Creates peer, asserts ConnectedAt within 100ms of UtcNow"
+            },
+            {
+              "name": "Uptime_WhenConnected_ReturnsPositiveDuration",
+              "purpose": "Verifies Uptime returns positive duration when peer is connected",
+              "function": "Creates connected peer, asserts Uptime >= TimeSpan.Zero"
+            },
+            {
+              "name": "Uptime_WhenDisconnected_ReturnsZero",
+              "purpose": "Verifies Uptime returns TimeSpan.Zero when peer is disconnected",
+              "function": "Creates peer with IsConnected=false, asserts Uptime == TimeSpan.Zero"
+            },
+            {
+              "name": "Dispose_Idempotent",
+              "purpose": "Verifies Dispose can be called multiple times without exception",
+              "function": "Calls Dispose twice, asserts no exception"
+            },
+            {
+              "name": "Dispose_InFlightSegment_BelongsToTransport_OnlyQueueDrained",
+              "purpose": "Verifies dispose inFlightSegment belongsToTransport onlyQueueDrained.",
+              "function": "Arrange: inFlightSegment belongsToTransport; Act; Assert onlyQueueDrained."
+            },
+            {
+              "name": "Dispose_RetryHeldSegment_Released",
+              "purpose": "Verifies dispose retryHeldSegment released.",
+              "function": "Arrange: retryHeldSegment; Act; Assert released."
+            },
+            {
+              "name": "EnqueueSend_AfterDispose_ReleasesSegment",
+              "purpose": "Verifies EnqueueSend releases segment immediately when peer disposed",
+              "function": "Disposes peer, calls EnqueueSend, verifies segment.Release called"
+            },
+            {
+              "name": "EnqueueSend_WhenDisconnected_ReleasesSegment",
+              "purpose": "Verifies EnqueueSend releases segment when peer not connected",
+              "function": "Creates peer with IsConnected=false, calls EnqueueSend, verifies segment released"
+            },
+            {
+              "name": "EnqueueSend_QueuesItemAndArmsSend",
+              "purpose": "Verifies EnqueueSend queues the item and calls ArmSend to start the send loop",
+              "function": "Creates connected peer, calls EnqueueSend, verifies item queued and ArmSend triggered (state transitions to InFlight)"
+            },
+            {
+              "name": "ArmReceive_AfterDispose_NoOp",
+              "purpose": "Verifies ArmReceive does nothing when peer disposed",
+              "function": "Disposes peer, calls ArmReceive, verifies no exception and no ReceiveAsync called"
+            },
+            {
+              "name": "ArmReceive_WhenDisconnected_NoOp",
+              "purpose": "Verifies ArmReceive does nothing when peer not connected",
+              "function": "Creates disconnected peer, calls ArmReceive, verifies no ReceiveAsync called"
+            },
+            {
+              "name": "ArmReceive_OffloadsReceiveAsync",
+              "purpose": "Verifies ArmReceive offloads ReceiveAsync to a pool thread to prevent SAEA sync completion",
+              "function": "Calls ArmReceive, verifies ReceiveAsync invoked on a different thread (via Task.Run)"
+            },
+            {
+              "name": "ArmSend_StateMachine_SingleFlight",
+              "purpose": "Verifies ArmSend uses CompareExchange for single-flight — only one send in flight at a time",
+              "function": "Calls ArmSend twice concurrently, verifies only one CompareExchange succeeds (state transitions from Idle to InFlight)"
+            },
+            {
+              "name": "ArmSend_QueueEmpty_ReturnsIdle",
+              "purpose": "Verifies ArmSend returns to Idle when queue is empty and no retry item",
+              "function": "Calls ArmSend with empty queue, verifies state returns to Idle"
+            },
+            {
+              "name": "OnPacketSent_ReArmsNext",
+              "purpose": "Verifies OnPacketSent resets state to Idle and re-arms the next send via ArmSend",
+              "function": "Simulates packet sent, verifies _retryCount reset and ArmSend called"
+            },
+            {
+              "name": "OnPacketSendFailed_RetriesTransient",
+              "purpose": "Verifies OnPacketSendFailed retries transient errors (SendAlreadyPending, PoolExhausted) with backoff up to MaxTransientRetries",
+              "function": "Mocks transport to return transient error, verifies retry count increments and backoff delay applied"
+            },
+            {
+              "name": "OnPacketSendFailed_ReleasesTerminal",
+              "purpose": "Verifies OnPacketSendFailed releases segment and moves to next item on terminal error",
+              "function": "Mocks transport to return terminal error, verifies segment released, state reset to Idle, and ArmSend called for next"
+            },
+            {
+              "name": "ConfigurePipeline_SetsTokenAndHandlers",
+              "purpose": "Verifies ConfigurePipeline stores the pipeline cancellation token and wires OnPacketSent/OnPacketSendFailed transport handlers",
+              "function": "Calls ConfigurePipeline with token, verifies token stored and transport event handlers subscribed"
+            },
+            {
+              "name": "ConfigurePipeline_BeforeEnqueueSend",
+              "purpose": "Verifies ConfigurePipeline must be called before EnqueueSend for proper cancellation support",
+              "function": "Calls EnqueueSend before ConfigurePipeline, verifies send still proceeds but uses CancellationToken.None"
+            },
+            {
+              "name": "EnqueueSend_SendThrows_ReleasesSegmentAndResets",
+              "purpose": "Verifies enqueueSend sendThrows; releasesSegmentAndResets.",
+              "function": "Arrange: sendThrows; Act; Assert releasesSegmentAndResets."
+            },
+            {
+              "name": "OnPacketSendFailed_MaxTransientRetries_ReleasesSegment",
+              "purpose": "Verifies onPacketSendFailed maxTransientRetries; releasesSegment.",
+              "function": "Arrange: maxTransientRetries; Act; Assert releasesSegment."
+            },
+            {
+              "name": "IsConnected_ReturnsPeerConnectionState",
+              "purpose": "Verifies IsConnected reflects underlying peer connection state",
+              "function": "Changes peer.IsConnected, verifies managed peer reflects change"
+            }
           ]
         },
         {
           "name": "IRequestCorrelatorContractTests",
           "category": "RequestResponse",
           "tests": [
-            { "name": "SendRequest_ThrowsOnNullRequest", "purpose": "Verifies SendRequest throws ArgumentNullException for null request", "function": "Calls SendRequest with null request, asserts ArgumentNullException" },
-            { "name": "SendRequest_ThrowsOnNullCallback", "purpose": "Verifies SendRequest throws ArgumentNullException for null callback", "function": "Calls SendRequest with null callback, asserts ArgumentNullException" },
-            { "name": "SendRequest_ThrowsOnNonPositiveTimeout", "purpose": "Verifies SendRequest throws ArgumentOutOfRangeException for zero/negative timeout", "function": "Calls SendRequest with TimeSpan.Zero, asserts ArgumentOutOfRangeException" },
-            { "name": "SendRequest_ThrowsWhenDisposed", "purpose": "Verifies SendRequest throws ObjectDisposedException after Dispose", "function": "Disposes correlator, calls SendRequest, asserts ObjectDisposedException" },
-            { "name": "SendRequest_ConnectionLost_FailsImmediately", "purpose": "Verifies SendRequest fails with ConnectionLost when peer is not connected", "function": "Creates correlator with disconnected peer, calls SendRequest, asserts callback receives CreateFailure with ConnectionLost" },
-            { "name": "SendRequest_SerializationFailure_FailsRequest", "purpose": "Verifies SendRequest fails with SerializationError when SerializeAndEncrypt fails", "function": "Mocks peer.SerializeAndEncrypt to return segment with SegmentIndex=0, asserts callback receives CreateFailure with SerializationError" },
-            { "name": "OnResponse_ThrowsOnNullResponse", "purpose": "Verifies OnResponse throws ArgumentNullException for null response", "function": "Calls OnResponse with null, asserts ArgumentNullException" },
-            { "name": "OnResponse_UnknownCorrelationId_NoOp", "purpose": "Verifies OnResponse with unknown correlation ID is no-op (no exception)", "function": "Calls OnResponse with random CorrelationId, asserts no exception and no callback" },
-            { "name": "OnResponse_MismatchType_FailsWithMismatch", "purpose": "Verifies OnResponse fails with Mismatch when response type doesn't match expected type", "function": "Sends request expecting PongResponse, calls OnResponse with different type, asserts callback receives CreateFailure with Mismatch" },
-            { "name": "ProcessTimeouts_ThrowsWhenDisposed", "purpose": "Verifies ProcessTimeouts throws ObjectDisposedException after Dispose", "function": "Disposes correlator, calls ProcessTimeouts, asserts ObjectDisposedException" },
-            { "name": "ProcessTimeouts_FailsExpiredRequests", "purpose": "Verifies ProcessTimeouts fails expired requests with Timeout", "function": "Sends request with past deadline, calls ProcessTimeouts, asserts callback receives CreateFailure with Timeout" },
-            { "name": "CancelRequest_ReturnsFalseForUnknownId", "purpose": "Verifies CancelRequest returns false for non-existent correlation ID", "function": "Calls CancelRequest with random int, asserts false returned" },
-            { "name": "CancelRequest_ReturnsTrueForKnownId", "purpose": "Verifies CancelRequest returns true and fires callback with Cancelled for known pending request", "function": "Sends request, calls CancelRequest with its ID, asserts true and callback receives CreateFailure with Cancelled" },
-            { "name": "ClearPendingRequests_CancelsAll", "purpose": "Verifies ClearPendingRequests invokes all callbacks with Cancelled reason", "function": "Adds pending requests, calls ClearPendingRequests, verifies all callbacks fired with Cancelled" },
-            { "name": "OnConnectionLost_FailsAllPending", "purpose": "Verifies OnConnectionLost fails all pending requests with ConnectionLost", "function": "Adds pending requests, calls OnConnectionLost, verifies all callbacks fired with ConnectionLost" },
-            { "name": "Dispose_CancelsAllPending", "purpose": "Verifies Dispose cancels all pending requests with Cancelled reason", "function": "Adds pending requests, disposes correlator, verifies callbacks fired with Cancelled" },
-            { "name": "Dispose_Idempotent", "purpose": "Verifies Dispose can be called multiple times", "function": "Calls Dispose twice, asserts no exception" },
-            { "name": "ExternalSendCallback_UsedWhenSet", "purpose": "Verifies ExternalSendCallback is invoked instead of direct peer.SerializeAndEncrypt/Send when set", "function": "Sets ExternalSendCallback, calls SendRequest, verifies callback invoked and peer.SerializeAndEncrypt NOT called" },
-            { "name": "PendingRequests_EnumeratesLive", "purpose": "Verifies PendingRequests returns a lazy enumerable of CorrelationRequest snapshots", "function": "Sends request, iterates PendingRequests, asserts correlation matches pending state" }
+            {
+              "name": "SendRequest_ThrowsOnNullRequest",
+              "purpose": "Verifies SendRequest throws ArgumentNullException for null request",
+              "function": "Calls SendRequest with null request, asserts ArgumentNullException"
+            },
+            {
+              "name": "SendRequest_ThrowsOnNullCallback",
+              "purpose": "Verifies SendRequest throws ArgumentNullException for null callback",
+              "function": "Calls SendRequest with null callback, asserts ArgumentNullException"
+            },
+            {
+              "name": "SendRequest_ThrowsOnNonPositiveTimeout",
+              "purpose": "Verifies SendRequest throws ArgumentOutOfRangeException for zero/negative timeout",
+              "function": "Calls SendRequest with TimeSpan.Zero, asserts ArgumentOutOfRangeException"
+            },
+            {
+              "name": "SendRequest_ThrowsWhenDisposed",
+              "purpose": "Verifies SendRequest throws ObjectDisposedException after Dispose",
+              "function": "Disposes correlator, calls SendRequest, asserts ObjectDisposedException"
+            },
+            {
+              "name": "SendRequest_ConnectionLost_FailsImmediately",
+              "purpose": "Verifies SendRequest fails with ConnectionLost when peer is not connected",
+              "function": "Creates correlator with disconnected peer, calls SendRequest, asserts callback receives CreateFailure with ConnectionLost"
+            },
+            {
+              "name": "SendRequest_SerializationFailure_FailsRequest",
+              "purpose": "Verifies SendRequest fails with SerializationError when SerializeAndEncrypt fails",
+              "function": "Mocks peer.SerializeAndEncrypt to return segment with SegmentIndex=0, asserts callback receives CreateFailure with SerializationError"
+            },
+            {
+              "name": "OnResponse_ThrowsOnNullResponse",
+              "purpose": "Verifies OnResponse throws ArgumentNullException for null response",
+              "function": "Calls OnResponse with null, asserts ArgumentNullException"
+            },
+            {
+              "name": "OnResponse_UnknownCorrelationId_NoOp",
+              "purpose": "Verifies OnResponse with unknown correlation ID is no-op (no exception)",
+              "function": "Calls OnResponse with random CorrelationId, asserts no exception and no callback"
+            },
+            {
+              "name": "OnResponse_MismatchType_FailsWithMismatch",
+              "purpose": "Verifies OnResponse fails with Mismatch when response type doesn't match expected type",
+              "function": "Sends request expecting PongResponse, calls OnResponse with different type, asserts callback receives CreateFailure with Mismatch"
+            },
+            {
+              "name": "ProcessTimeouts_ThrowsWhenDisposed",
+              "purpose": "Verifies ProcessTimeouts throws ObjectDisposedException after Dispose",
+              "function": "Disposes correlator, calls ProcessTimeouts, asserts ObjectDisposedException"
+            },
+            {
+              "name": "ProcessTimeouts_FailsExpiredRequests",
+              "purpose": "Verifies ProcessTimeouts fails expired requests with Timeout",
+              "function": "Sends request with past deadline, calls ProcessTimeouts, asserts callback receives CreateFailure with Timeout"
+            },
+            {
+              "name": "CancelRequest_ReturnsFalseForUnknownId",
+              "purpose": "Verifies CancelRequest returns false for non-existent correlation ID",
+              "function": "Calls CancelRequest with random int, asserts false returned"
+            },
+            {
+              "name": "CancelRequest_ReturnsTrueForKnownId",
+              "purpose": "Verifies CancelRequest returns true and fires callback with Cancelled for known pending request",
+              "function": "Sends request, calls CancelRequest with its ID, asserts true and callback receives CreateFailure with Cancelled"
+            },
+            {
+              "name": "ClearPendingRequests_CancelsAll",
+              "purpose": "Verifies ClearPendingRequests invokes all callbacks with Cancelled reason",
+              "function": "Adds pending requests, calls ClearPendingRequests, verifies all callbacks fired with Cancelled"
+            },
+            {
+              "name": "OnConnectionLost_FailsAllPending",
+              "purpose": "Verifies OnConnectionLost fails all pending requests with ConnectionLost",
+              "function": "Adds pending requests, calls OnConnectionLost, verifies all callbacks fired with ConnectionLost"
+            },
+            {
+              "name": "Dispose_CancelsAllPending",
+              "purpose": "Verifies Dispose cancels all pending requests with Cancelled reason",
+              "function": "Adds pending requests, disposes correlator, verifies callbacks fired with Cancelled"
+            },
+            {
+              "name": "Dispose_Idempotent",
+              "purpose": "Verifies Dispose can be called multiple times without exception",
+              "function": "Calls Dispose twice, asserts no exception"
+            },
+            {
+              "name": "ExternalSendCallback_UsedWhenSet",
+              "purpose": "Verifies ExternalSendCallback is invoked instead of direct peer.SerializeAndEncrypt/Send when set",
+              "function": "Sets ExternalSendCallback, calls SendRequest, verifies callback invoked and peer.SerializeAndEncrypt NOT called"
+            },
+            {
+              "name": "ExternalSendCallback_FailureReason_FailsRequestImmediatelyWithThatReason",
+              "purpose": "Verifies externalSendCallback failureReason; failsRequestImmediatelyWithThatReason.",
+              "function": "Arrange: failureReason; Act; Assert failsRequestImmediatelyWithThatReason."
+            },
+            {
+              "name": "ExternalSendCallback_Accepted_KeepsRequestPending",
+              "purpose": "Verifies externalSendCallback accepted; keepsRequestPending.",
+              "function": "Arrange: accepted; Act; Assert keepsRequestPending."
+            },
+            {
+              "name": "FailPending_FailsMatchingRequestWithGivenReason",
+              "purpose": "Verifies failPending failsMatchingRequestWithGivenReason.",
+              "function": "Verify failPending via failsMatchingRequestWithGivenReason."
+            },
+            {
+              "name": "FailPending_UnknownId_ReturnsFalse",
+              "purpose": "Verifies failPending unknownId; returnsFalse.",
+              "function": "Arrange: unknownId; Act; Assert returnsFalse."
+            },
+            {
+              "name": "FailPending_AfterDispose_Throws",
+              "purpose": "Verifies failPending afterDispose; throws.",
+              "function": "Arrange: afterDispose; Act; Assert throws."
+            },
+            {
+              "name": "PendingRequests_EnumeratesLive",
+              "purpose": "Verifies PendingRequests returns a lazy enumerable of CorrelationRequest snapshots",
+              "function": "Sends request, iterates PendingRequests, asserts correlation matches pending state"
+            },
+            {
+              "name": "OnResponse_Success_MatchesCallbackWithSuccessResult",
+              "purpose": "Verifies onResponse success matchesCallbackWithSuccessResult.",
+              "function": "Arrange: success; Act; Assert matchesCallbackWithSuccessResult."
+            },
+            {
+              "name": "OnResponse_Success_FiresOnResponseReceivedEvent",
+              "purpose": "Verifies onResponse success; firesOnResponseReceivedEvent.",
+              "function": "Arrange: success; Act; Assert firesOnResponseReceivedEvent."
+            },
+            {
+              "name": "OnResponse_ThrowsWhenDisposed",
+              "purpose": "Verifies onResponse throwsWhenDisposed.",
+              "function": "Verify onResponse via throwsWhenDisposed."
+            },
+            {
+              "name": "CancelRequest_ThrowsWhenDisposed",
+              "purpose": "Verifies cancelRequest throwsWhenDisposed.",
+              "function": "Verify cancelRequest via throwsWhenDisposed."
+            },
+            {
+              "name": "ClearPendingRequests_ThrowsWhenDisposed",
+              "purpose": "Verifies clearPendingRequests throwsWhenDisposed.",
+              "function": "Verify clearPendingRequests via throwsWhenDisposed."
+            }
+          ]
+        },
+        {
+          "name": "ManagedPeerSendOwnershipTests",
+          "category": "Peer",
+          "tests": [
+            {
+              "name": "Dispose_InFlight_DoesNotRelease_TransportSweepDoes",
+              "purpose": "Verifies dispose inFlight doesNotRelease transportSweepDoes.",
+              "function": "Arrange: inFlight doesNotRelease; Act; Assert transportSweepDoes."
+            },
+            {
+              "name": "Dispose_RetryHeld_WithPendingBackoff_ReleasesExactlyOnce",
+              "purpose": "Verifies dispose retryHeld withPendingBackoff; releasesExactlyOnce.",
+              "function": "Arrange: retryHeld withPendingBackoff; Act; Assert releasesExactlyOnce."
+            },
+            {
+              "name": "Completion_RacingDispose_OnPacketSent_NoDoubleRelease",
+              "purpose": "Verifies completion racingDispose onPacketSent noDoubleRelease.",
+              "function": "Arrange: racingDispose onPacketSent; Act; Assert noDoubleRelease."
+            },
+            {
+              "name": "Completion_RacingDispose_TerminalFailure_ReleasedOnceByEvent",
+              "purpose": "Verifies completion racingDispose terminalFailure releasedOnceByEvent.",
+              "function": "Arrange: racingDispose terminalFailure; Act; Assert releasedOnceByEvent."
+            },
+            {
+              "name": "Completion_RacingDispose_TransientFailure_FallsToTerminal_ReleasedOnce",
+              "purpose": "Verifies completion racingDispose transientFailure fallsToTerminal releasedOnce.",
+              "function": "Arrange: racingDispose transientFailure fallsToTerminal; Act; Assert releasedOnce."
+            },
+            {
+              "name": "SendThrows_TransportStillArmed_SegmentLeftToTransport",
+              "purpose": "Verifies sendThrows transportStillArmed segmentLeftToTransport.",
+              "function": "Arrange: transportStillArmed; Act; Assert segmentLeftToTransport."
+            },
+            {
+              "name": "SendThrows_TransportNotArmed_SafetyNetReleasesOnce",
+              "purpose": "Verifies sendThrows transportNotArmed safetyNetReleasesOnce.",
+              "function": "Arrange: transportNotArmed; Act; Assert safetyNetReleasesOnce."
+            },
+            {
+              "name": "ArmSend_PipelineTokenCancelled_ReleasesHeldItem",
+              "purpose": "Verifies armSend pipelineTokenCancelled; releasesHeldItem.",
+              "function": "Arrange: pipelineTokenCancelled; Act; Assert releasesHeldItem."
+            },
+            {
+              "name": "Dispose_MixedState_InFlightNotReleased_QueueDrained_OldItemsGone",
+              "purpose": "Verifies dispose mixedState inFlightNotReleased queueDrained oldItemsGone.",
+              "function": "Arrange: mixedState inFlightNotReleased queueDrained; Act; Assert oldItemsGone."
+            }
+          ]
+        },
+        {
+          "name": "ReconnectPolicyTests",
+          "category": "Peer",
+          "tests": [
+            {
+              "name": "ParameterizedConstructor_DefaultArgs_SetsMeaningfulDefaults",
+              "purpose": "Verifies parameterizedConstructor defaultArgs; setsMeaningfulDefaults.",
+              "function": "Arrange: defaultArgs; Act; Assert setsMeaningfulDefaults."
+            },
+            {
+              "name": "Constructor_ClampsMaxAttemptsToMinimum",
+              "purpose": "Verifies MaxAttempts is clamped to minimum of 1",
+              "function": "Creates policy with maxAttempts=0, asserts MaxAttempts=1"
+            },
+            {
+              "name": "Constructor_ClampsInitialDelayToDefault",
+              "purpose": "Verifies InitialDelay defaults to 1 second when zero/negative provided",
+              "function": "Creates policy with TimeSpan.Zero initial delay, asserts InitialDelay=1 second"
+            },
+            {
+              "name": "Constructor_ClampsMaxDelayToDefault",
+              "purpose": "Verifies MaxDelay defaults to 30 seconds when zero/negative provided",
+              "function": "Creates policy with TimeSpan.Zero max delay, asserts MaxDelay=30 seconds"
+            },
+            {
+              "name": "Constructor_ClampsBackoffMultiplierLow",
+              "purpose": "Verifies BackoffMultiplier clamped to 0.1 minimum",
+              "function": "Creates policy with backoffMultiplier=0.01, asserts BackoffMultiplier=0.1"
+            },
+            {
+              "name": "Constructor_ClampsBackoffMultiplierHigh",
+              "purpose": "Verifies BackoffMultiplier clamped to 10.0 maximum",
+              "function": "Creates policy with backoffMultiplier=100, asserts BackoffMultiplier=10.0"
+            },
+            {
+              "name": "Constructor_ValidValuesPreserved",
+              "purpose": "Verifies valid constructor arguments are preserved without clamping",
+              "function": "Creates policy with valid values (enabled=true, maxAttempts=3, etc.), asserts all match"
+            }
+          ]
+        },
+        {
+          "name": "CorrelatedPacketBaseTests",
+          "category": "RequestResponse",
+          "tests": [
+            {
+              "name": "TryWriteCorrelationId_TooSmall",
+              "purpose": "Verifies TryWriteCorrelationId returns false when buffer is too small (less than 4 bytes)",
+              "function": "Calls TryWriteCorrelationId with 3-byte buffer, asserts false returned"
+            },
+            {
+              "name": "TryWriteCorrelationId_Success",
+              "purpose": "Verifies TryWriteCorrelationId writes 4 bytes correctly to sufficient buffer",
+              "function": "Calls TryWriteCorrelationId with 8-byte buffer, asserts true returned and 4 bytes written"
+            },
+            {
+              "name": "TryReadCorrelationId_TooSmall",
+              "purpose": "Verifies TryReadCorrelationId returns false when buffer is too small",
+              "function": "Calls TryReadCorrelationId with 3-byte buffer, asserts false returned"
+            },
+            {
+              "name": "TryReadCorrelationId_Success",
+              "purpose": "Verifies TryReadCorrelationId correctly reads CorrelationId (int) from buffer",
+              "function": "Writes int to 8-byte buffer, calls TryReadCorrelationId, asserts true and correct int read"
+            },
+            {
+              "name": "TryReadCorrelationId_RoundTrip",
+              "purpose": "Verifies write-then-read round-trip preserves CorrelationId exactly",
+              "function": "Sets CorrelationId to known int, writes to buffer, reads back, asserts original and read ints match"
+            }
+          ]
+        },
+        {
+          "name": "CorrelationFailureReasonTests",
+          "category": "RequestResponse",
+          "tests": [
+            {
+              "name": "EnumValues_AreStable",
+              "purpose": "Verifies the public CorrelationFailureReason enum exposes exactly the documented members in order (wire/serialization contract)",
+              "function": "Reads Enum.GetValues, asserts the set is exactly {Timeout, ConnectionLost, SerializationError, Mismatch, Cancelled} and underlying values are stable"
+            },
+            {
+              "name": "CreateFailure_EachReasonRoundTrips",
+              "purpose": "Verifies CreateFailure preserves every enum value in FailureReason (including SerializationError and Mismatch, which no other test exercises)",
+              "function": "Calls CreateFailure once per enum value, asserts result.FailureReason equals the input for all five reasons (Timeout, ConnectionLost, SerializationError, Mismatch, Cancelled)"
+            }
+          ]
+        },
+        {
+          "name": "CorrelationRequestTests",
+          "category": "RequestResponse",
+          "tests": [
+            {
+              "name": "Constructor_PopulatesAllFields",
+              "purpose": "Verifies constructor correctly populates all fields (CorrelationId, Request, Response, IsCompleted, SentAt, PendingTime)",
+              "function": "Creates CorrelationRequest with all parameters, asserts each field accessible"
+            },
+            {
+              "name": "PendingTime_PositiveWhenElapsed",
+              "purpose": "Verifies PendingTime reflects elapsed time between SentAt and current moment",
+              "function": "Creates CorrelationRequest with past SentAt, asserts PendingTime is positive and matches expected duration"
+            }
+          ]
+        },
+        {
+          "name": "CorrelationResultTests",
+          "category": "RequestResponse",
+          "tests": [
+            {
+              "name": "CreateSuccess_PopulatesAllFields",
+              "purpose": "Verifies CreateSuccess creates a result with Success=true, correct Response, CorrelationId, and null FailureReason",
+              "function": "Calls CreateSuccess(response, correlationId, elapsed), asserts all success fields populated correctly"
+            },
+            {
+              "name": "CreateFailure_PopulatesAllFields",
+              "purpose": "Verifies CreateFailure creates a result with Success=false, null Response, correct CorrelationId and FailureReason",
+              "function": "Calls CreateFailure(correlationId, elapsed, CorrelationFailureReason.Timeout), asserts failure fields populated correctly"
+            },
+            {
+              "name": "CreateSuccess_ElapsedTimePreserved",
+              "purpose": "Verifies elapsed time is correctly stored in successful result",
+              "function": "Calls CreateSuccess(response, correlationId, specific TimeSpan), asserts Elapsed matches"
+            },
+            {
+              "name": "CreateFailure_ElapsedTimePreserved",
+              "purpose": "Verifies elapsed time is correctly stored in failure result",
+              "function": "Calls CreateFailure(correlationId, specific TimeSpan, reason), asserts Elapsed matches"
+            }
+          ]
+        },
+        {
+          "name": "CorrelationStrategyTests",
+          "category": "RequestResponse",
+          "tests": [
+            {
+              "name": "GenerateCorrelationId_SequentialAndUnique",
+              "purpose": "Verifies GenerateCorrelationId produces sequential unique int values (not GUIDs)",
+              "function": "Calls GenerateCorrelationId twice with same request type, asserts IDs differ and are positive integers"
+            },
+            {
+              "name": "GenerateCorrelationId_WrapsAtMaxValue",
+              "purpose": "Verifies the correlation ID generator wraps from int.MaxValue back to 1, skipping 0",
+              "function": "Manually sets the internal counter near int.MaxValue, asserts next value wraps to 1 (skipping 0)"
+            },
+            {
+              "name": "GenerateCorrelationId_UniqueAcrossRequests",
+              "purpose": "Verifies GenerateCorrelationId produces unique IDs across different request instances",
+              "function": "Generates IDs for 100 distinct request instances, asserts all values are unique and positive"
+            }
           ]
         }
       ]
     },
     {
       "name": "DuneClient.Tests",
-      "assembly": "DuneClient.Tests",
-      "description": "Client connection management",
-      "project": "tests/DuneClient.Tests/DuneClient.Tests.csproj",
-      "references": ["DuneClient"],
       "testClasses": [
+        {
+          "name": "DuneClientConnectTests",
+          "category": "Client",
+          "tests": [
+            {
+              "name": "OnConnectFailed_FiresConnectFailedWithRealError_NeverPeerDisconnected",
+              "purpose": "Verifies onConnectFailed neverPeerDisconnected; firesConnectFailedWithRealError.",
+              "function": "Arrange: firesConnectFailedWithRealError; Act; Assert neverPeerDisconnected."
+            },
+            {
+              "name": "OnConnectFailed_WithoutAddress_FiresConnectFailed_SetsFailedInitial",
+              "purpose": "Verifies onConnectFailed withoutAddress setsFailedInitial; firesConnectFailed.",
+              "function": "Arrange: withoutAddress firesConnectFailed; Act; Assert setsFailedInitial."
+            },
+            {
+              "name": "OnConnectFailed_RetryBudgetExhausted_FiresConnectFailed_SetsFailedMaxRetries",
+              "purpose": "Verifies onConnectFailed retryBudgetExhausted setsFailedMaxRetries; firesConnectFailed.",
+              "function": "Arrange: retryBudgetExhausted firesConnectFailed; Act; Assert setsFailedMaxRetries."
+            },
+            {
+              "name": "Connect_WhileConnected_SameEndpoint_IsNoOp",
+              "purpose": "Verifies connect whileConnected sameEndpoint; isNoOp.",
+              "function": "Arrange: whileConnected sameEndpoint; Act; Assert isNoOp."
+            },
+            {
+              "name": "Connect_WhileConnected_DifferentEndpoint_PreservesState_FiresAlreadyConnected",
+              "purpose": "Verifies connect whileConnected differentEndpoint preservesState; firesAlreadyConnected.",
+              "function": "Arrange: whileConnected differentEndpoint preservesState; Act; Assert firesAlreadyConnected."
+            }
+          ]
+        },
         {
           "name": "DuneClientLifecycleTests",
           "category": "Client",
           "tests": [
-            { "name": "Constructor_NullPacketRegistry_ThrowsArgumentNullException", "purpose": "Verifies constructor throws when PacketRegistry is null", "function": "Calls new DuneClient(null), asserts ArgumentNullException" },
-            { "name": "Constructor_InitialStateIsDisconnected", "purpose": "Verifies initial State is ConnectionState.Disconnected", "function": "Creates client, asserts State == Disconnected" },
-            { "name": "Connect_SetsStateToConnecting", "purpose": "Verifies Connect immediately sets State to Connecting", "function": "Calls Connect, asserts State == Connecting" },
-            { "name": "Connect_NonExistentServer_FailsToFailedMaxRetries", "purpose": "Verifies connection to non-existent server transitions to FailedMaxRetries when reconnect disabled", "function": "Connects to unused port with reconnect disabled, waits for state change, asserts FailedMaxRetries" },
-            { "name": "StateChanged_FiresOnTransition", "purpose": "Verifies StateChanged event fires on state transitions", "function": "Subscribes to StateChanged, calls Connect, verifies Connecting state received" },
-            { "name": "Disconnect_SetsStateToDisconnected", "purpose": "Verifies Disconnect sets State to Disconnected", "function": "Calls Disconnect, asserts State == Disconnected" },
-            { "name": "Dispose_Idempotent", "purpose": "Verifies Dispose can be called multiple times", "function": "Calls Dispose twice, asserts no exception" },
-            { "name": "Connect_Disconnect_Connect_Cycle", "purpose": "Verifies multiple connect/disconnect cycles work correctly", "function": "Performs Disconnect-Connect-Disconnect-Connect cycle, verifies states" },
-            { "name": "ReconnectPolicy_AccessibleAndSettable", "purpose": "Verifies ReconnectPolicy property can be read and written", "function": "Reads default policy, sets new policy, asserts values match" },
-            { "name": "CurrentPeer_IsNullBeforeConnect", "purpose": "Verifies CurrentPeer returns null before any connection", "function": "Creates client, asserts CurrentPeer == null" },
-            { "name": "PeerConnected_EventSubscribable", "purpose": "Verifies PeerConnected event can be subscribed without error", "function": "Subscribes to PeerConnected, asserts no exception" },
-            { "name": "PeerDisconnected_EventSubscribable", "purpose": "Verifies PeerDisconnected event can be subscribed without error", "function": "Subscribes to PeerDisconnected, asserts no exception" },
-            { "name": "Connect_AfterDispose_NoOp", "purpose": "Verifies Connect after Dispose does nothing and state remains Disconnected", "function": "Disposes client, calls Connect, asserts State == Disconnected" },
-            { "name": "Disconnect_AfterDispose_NoOp", "purpose": "Verifies Disconnect after Dispose does not throw", "function": "Disposes client, calls Disconnect, asserts no exception" },
-            { "name": "Dispose_WhenConnecting_NoException", "purpose": "Verifies Dispose during connection attempt does not throw", "function": "Starts Connect, immediately calls Dispose, asserts no exception" },
-            { "name": "Reconnect_Disabled_GoesToFailedMaxRetries", "purpose": "Verifies failed connection with reconnect disabled goes to FailedMaxRetries", "function": "Connects with disabled reconnect, waits for terminal state, verifies state progression" },
-            { "name": "Pipeline_StartsOnPeerConnected", "purpose": "Verifies Pipeline.Start is called with managed peer when connection established", "function": "Sets Pipeline property, connects, verifies pipeline started with correct peer" },
-            { "name": "Pipeline_StopsOnDisconnect", "purpose": "Verifies Pipeline.Stop is called when peer disconnects", "function": "Sets Pipeline, connects then disconnects, verifies pipeline stopped" },
-            { "name": "Correlator_CreatedOnConnect", "purpose": "Verifies RequestCorrelator is created and accessible via Correlator property on connect", "function": "Connects, asserts Correlator property non-null" },
-            { "name": "Correlator_DisposedOnDisconnect", "purpose": "Verifies correlator is disposed and cleared on disconnect", "function": "Connects, disconnects, asserts Correlator property null" },
-            { "name": "Correlator_OnConnectionLost_FailsPendingRequests", "purpose": "Verifies correlator OnConnectionLost fails pending requests with ConnectionLost", "function": "Connects, sends request, simulates disconnect, verifies callback gets ConnectionLost" },
-            { "name": "ExternalSendCallback_RoutesThroughManagedPeer", "purpose": "Verifies correlator ExternalSendCallback uses managed peer EnqueueSend", "function": "Connects, sends request via correlator, verifies EnqueueSend called on managed peer" },
-            { "name": "Reconnect_Enabled_RetriesWithBackoff", "purpose": "Verifies reconnection attempts with exponential backoff when enabled", "function": "Sets enabled reconnect policy, connects to unavailable server, verifies retry timing" }
+            {
+              "name": "NaturalDisconnect_DisposesManagedPeer_ConnectorSurvives",
+              "purpose": "Verifies naturalDisconnect connectorSurvives; disposesManagedPeer.",
+              "function": "Arrange: disposesManagedPeer; Act; Assert connectorSurvives."
+            },
+            {
+              "name": "StaleDisconnect_LateFinFromOldConnection_DoesNotTouchCurrentPeer",
+              "purpose": "Verifies a stale peer's transport receive-failed report (late FIN from an old connection) disposes only that dead peer and never touches the current peer's pipeline, correlator, state, or events.",
+              "function": "Arrange: two mock peers connected in sequence; Act: raise the first peer's transport OnPacketReceiveFailed(SocketDisconnected); Assert: stale peer disposed, current peer intact, state Connected, no PeerDisconnected."
+            },
+            {
+              "name": "FastFin_ConnectionClosedOnAccept_NeverEndsConnected",
+              "purpose": "Verifies fastFin connectionClosedOnAccept neverEndsConnected.",
+              "function": "Arrange: connectionClosedOnAccept; Act; Assert neverEndsConnected."
+            },
+            {
+              "name": "Disconnect_WithReason_CarriesThatReason",
+              "purpose": "Verifies a local Disconnect(Kick) delivers Kick to PeerDisconnected, not the old None.",
+              "function": "Arrange: mock-connected client; Act: client.Disconnect(DisconnectReason.Kick); Assert PeerDisconnected fires with Kick."
+            },
+            {
+              "name": "RemoteFin_CarriesRemoteDisconnect",
+              "purpose": "Verifies a peer-initiated (remote) disconnect — the peer's transport reporting a graceful close — delivers RemoteDisconnect to PeerDisconnected.",
+              "function": "Arrange: mock-connected client; Act: raise the peer's transport OnPacketReceiveFailed with SocketDisconnected; Assert PeerDisconnected fires with RemoteDisconnect."
+            },
+            {
+              "name": "GracefulClose_TransportReport_TearsDownPeerWithRemoteDisconnect",
+              "purpose": "Verifies the re-driven teardown on a real loopback graceful close: the transport's SocketDisconnected report runs the full cleanup — one PeerDisconnected with RemoteDisconnect, peer removed and disposed, state Disconnected.",
+              "function": "Arrange: real DuneClient connected to a real TcpListener; Act: server side Shutdown+Close (clean FIN); Assert: PeerDisconnected exactly once with RemoteDisconnect, CurrentPeer null, state Disconnected, managed peer disposed."
+            },
+            {
+              "name": "HardReset_TransportReport_TearsDownPeerWithRemoteDisconnect",
+              "purpose": "Verifies the re-driven teardown on a real loopback hard reset (RST): the transport's SocketError report runs the same cleanup as a graceful close — one PeerDisconnected with RemoteDisconnect, peer removed and disposed, state Disconnected.",
+              "function": "Arrange: real DuneClient connected to a real TcpListener; Act: client sends a probe packet the server never reads, then the server closes (unread data forces RST); Assert: PeerDisconnected exactly once with RemoteDisconnect, CurrentPeer null, state Disconnected, managed peer disposed."
+            }
+          ]
+        },
+        {
+          "name": "DuneClientPipelineDropTests",
+          "category": "Client",
+          "tests": [
+            {
+              "name": "OnPacketReceived_ProcessChannelFull_ReleasesSegment_RaisesQueueFullEvent",
+              "purpose": "Verifies onPacketReceived processChannelFull raisesQueueFullEvent; releasesSegment.",
+              "function": "Arrange: processChannelFull releasesSegment; Act; Assert raisesQueueFullEvent."
+            },
+            {
+              "name": "OnPacketReceived_ChannelNull_RaisesPipelineStoppedEvent",
+              "purpose": "Verifies onPacketReceived channelNull raisesPipelineStoppedEvent.",
+              "function": "Arrange: channelNull; Act; Assert raisesPipelineStoppedEvent."
+            }
+          ]
+        },
+        {
+          "name": "DuneClientPipelineSweepTests",
+          "category": "Client",
+          "tests": [
+            {
+              "name": "ProcessLoop_EmptyChannel_TimeoutSweepFiresOnCadence",
+              "purpose": "Verifies processLoop emptyChannel timeoutSweepFiresOnCadence.",
+              "function": "Arrange: emptyChannel; Act; Assert timeoutSweepFiresOnCadence."
+            },
+            {
+              "name": "ProcessLoop_SweepHookThrows_LoopKeepsRunning",
+              "purpose": "Verifies processLoop sweepHookThrows loopKeepsRunning.",
+              "function": "Arrange: sweepHookThrows; Act; Assert loopKeepsRunning."
+            }
           ]
         },
         {
           "name": "DuneClientPipelineTests",
           "category": "Client",
           "tests": [
-            { "name": "Start_Disposed_NoOp", "purpose": "Verifies Start does nothing when pipeline is disposed", "function": "Disposes pipeline, calls Start, verifies no exception and no action taken" },
-            { "name": "Start_ConfiguresManagedPeerToken", "purpose": "Verifies Start calls ConfigurePipeline on the managed peer with the cancellation token", "function": "Starts pipeline with mock peer, verifies ConfigurePipeline called with the pipeline CTS token" },
-            { "name": "Start_WiresTransportEvents", "purpose": "Verifies Start subscribes to OnPacketReceived and OnPacketReceiveFailed", "function": "Starts pipeline, verifies transport event handlers attached" },
-            { "name": "Start_ArmsInitialReceive", "purpose": "Verifies Start calls ArmReceive on managed peer", "function": "Starts pipeline, verifies ArmReceive called once" },
-            { "name": "Start_LaunchesProcessTask", "purpose": "Verifies Start launches the ProcessLoop task", "function": "Starts pipeline, verifies process task running" },
-            { "name": "Start_PreviousPipelineCancelled", "purpose": "Verifies Start cancels and disposes any previous pipeline state before starting anew", "function": "Starts pipeline twice, verifies first CTS cancelled and first channel completed" },
-            { "name": "OnPacketReceived_EnqueuesSegmentAndReArms", "purpose": "Verifies OnPacketReceived enqueues segment to process channel and re-arms receive", "function": "Invokes OnPacketReceived callback, verifies segment enqueued and ArmReceive called" },
-            { "name": "OnPacketReceived_ChannelFull_ReleasesSegment", "purpose": "Verifies OnPacketReceived releases segment when channel write fails (full/complete)", "function": "Fills channel to capacity, invokes callback, verifies segment released" },
-            { "name": "OnPacketReceived_WhenDisconnected_ReleasesSegment", "purpose": "Verifies OnPacketReceived skips re-arm when peer is disconnected", "function": "Disconnects peer, invokes callback, verifies segment enqueued but ArmReceive NOT called" },
-            { "name": "OnReceiveFailed_ReArmsOnRecoverableError", "purpose": "Verifies OnReceiveFailed re-arms receive for PoolExhausted and ReceiveAlreadyPending", "function": "Invokes OnReceiveFailed with recoverable errors, verifies ArmReceive called" },
-            { "name": "OnReceiveFailed_DoesNotReArmOnTerminalError", "purpose": "Verifies OnReceiveFailed does not re-arm for terminal errors", "function": "Invokes OnReceiveFailed with socket error, verifies ArmReceive NOT called" },
-            { "name": "ProcessLoop_DeserializesAndInvokesHandler", "purpose": "Verifies ProcessLoop decrypts/deserializes packets and invokes PacketHandler", "function": "Enqueues encrypted segment, verifies handler invoked with decrypted packet" },
-            { "name": "ProcessLoop_HandlesDeserializeFailure", "purpose": "Verifies ProcessLoop handles deserialize failures gracefully", "function": "Enqueues invalid segment, verifies no crash and segment released" },
-            { "name": "ProcessLoop_DrainsOnShutdown", "purpose": "Verifies ProcessLoop drains remaining segments and releases them on shutdown", "function": "Enqueues segments, stops pipeline, verifies all segments released" },
-            { "name": "Stop_UnwiresTransportEvents", "purpose": "Verifies Stop unsubscribes from transport events", "function": "Starts then stops pipeline, verifies event handlers removed" },
-            { "name": "Stop_CompletesProcessChannel", "purpose": "Verifies Stop completes the process channel", "function": "Stops pipeline, verifies channel writer completed" },
-            { "name": "Stop_CancelsCancellationToken", "purpose": "Verifies Stop cancels the pipeline cancellation token", "function": "Stops pipeline, verifies token cancelled" },
-            { "name": "Stop_Idempotent", "purpose": "Verifies Stop can be called multiple times", "function": "Calls Stop twice, verifies no exception" },
-            { "name": "StopAsync_WaitsForProcessTask", "purpose": "Verifies StopAsync calls Stop and awaits the process task to complete", "function": "Stops pipeline async, verifies process task completed" },
-            { "name": "Dispose_StopsPipeline", "purpose": "Verifies Dispose calls Stop", "function": "Starts pipeline, disposes, verifies pipeline stopped" },
-            { "name": "Dispose_Idempotent", "purpose": "Verifies Dispose can be called multiple times", "function": "Disposes pipeline twice, verifies no exception" }
+            {
+              "name": "Start_WiresManagedPeer",
+              "purpose": "Verifies start wiresManagedPeer.",
+              "function": "Verify start via wiresManagedPeer."
+            },
+            {
+              "name": "Start_ConfiguresPipelineToken",
+              "purpose": "Verifies start configuresPipelineToken.",
+              "function": "Verify start via configuresPipelineToken."
+            },
+            {
+              "name": "Start_ArmsInitialReceive",
+              "purpose": "Verifies Start calls ArmReceive on managed peer",
+              "function": "Starts pipeline, verifies ArmReceive called once"
+            },
+            {
+              "name": "Start_DisposesPreviousPipeline",
+              "purpose": "Verifies start disposesPreviousPipeline.",
+              "function": "Verify start via disposesPreviousPipeline."
+            },
+            {
+              "name": "Start_ThrowsWhenDisposed",
+              "purpose": "Verifies start throwsWhenDisposed.",
+              "function": "Verify start via throwsWhenDisposed."
+            },
+            {
+              "name": "PacketHandler_SetAndGet",
+              "purpose": "Verifies packetHandler setAndGet.",
+              "function": "Verify packetHandler via setAndGet."
+            },
+            {
+              "name": "Stop_Idempotent",
+              "purpose": "Verifies Stop can be called multiple times",
+              "function": "Calls Stop twice, verifies no exception"
+            },
+            {
+              "name": "Stop_UnwiresTransportEvents",
+              "purpose": "Verifies Stop unsubscribes from transport events",
+              "function": "Starts then stops pipeline, verifies event handlers removed"
+            },
+            {
+              "name": "Dispose_CallsStop",
+              "purpose": "Verifies dispose callsStop.",
+              "function": "Verify dispose via callsStop."
+            },
+            {
+              "name": "Dispose_Idempotent",
+              "purpose": "Verifies Dispose can be called multiple times without exception",
+              "function": "Calls Dispose twice, asserts no exception"
+            },
+            {
+              "name": "Dispose_WithoutStart_NoException",
+              "purpose": "Verifies dispose withoutStart noException.",
+              "function": "Arrange: withoutStart; Act; Assert noException."
+            },
+            {
+              "name": "Start_AfterStop_RestartsAndSecondStopStopsIt",
+              "purpose": "Verifies start afterStop restartsAndSecondStopStopsIt.",
+              "function": "Arrange: afterStop; Act; Assert restartsAndSecondStopStopsIt."
+            },
+            {
+              "name": "StartStop_ConcurrentFromTwoThreads_NoExceptions",
+              "purpose": "Verifies startStop concurrentFromTwoThreads noExceptions.",
+              "function": "Arrange: concurrentFromTwoThreads; Act; Assert noExceptions."
+            }
+          ]
+        },
+        {
+          "name": "DuneClientTests",
+          "category": "Client",
+          "tests": [
+            {
+              "name": "Constructor_Default_CreatesClient",
+              "purpose": "Verifies constructor default; createsClient.",
+              "function": "Arrange: default; Act; Assert createsClient."
+            },
+            {
+              "name": "Constructor_WithRegistry_CreatesClient",
+              "purpose": "Verifies constructor withRegistry; createsClient.",
+              "function": "Arrange: withRegistry; Act; Assert createsClient."
+            },
+            {
+              "name": "Constructor_NullRegistry_Throws",
+              "purpose": "Verifies constructor nullRegistry; throws.",
+              "function": "Arrange: nullRegistry; Act; Assert throws."
+            },
+            {
+              "name": "Constructor_DefaultReconnectPolicy_Disabled",
+              "purpose": "Verifies constructor defaultReconnectPolicy disabled.",
+              "function": "Arrange: defaultReconnectPolicy; Act; Assert disabled."
+            },
+            {
+              "name": "State_InitialIsDisconnected",
+              "purpose": "Verifies state initialIsDisconnected.",
+              "function": "Verify state via initialIsDisconnected."
+            },
+            {
+              "name": "StateChanged_EventFiresOnTransition",
+              "purpose": "Verifies stateChanged eventFiresOnTransition.",
+              "function": "Verify stateChanged via eventFiresOnTransition."
+            },
+            {
+              "name": "CurrentPeer_InitialIsNull",
+              "purpose": "Verifies currentPeer initialIsNull.",
+              "function": "Verify currentPeer via initialIsNull."
+            },
+            {
+              "name": "Correlator_InitialIsNull",
+              "purpose": "Verifies correlator initialIsNull.",
+              "function": "Verify correlator via initialIsNull."
+            },
+            {
+              "name": "Connect_SetsStateToConnecting",
+              "purpose": "Verifies Connect immediately sets State to Connecting",
+              "function": "Calls Connect, asserts State == Connecting"
+            },
+            {
+              "name": "Disconnect_SetsStateToDisconnected",
+              "purpose": "Verifies Disconnect sets State to Disconnected",
+              "function": "Calls Disconnect, asserts State == Disconnected"
+            },
+            {
+              "name": "Pipeline_Set_DisposesPrevious",
+              "purpose": "Verifies pipeline set; disposesPrevious.",
+              "function": "Arrange: set; Act; Assert disposesPrevious."
+            },
+            {
+              "name": "OnPeerConnected_CreatesManagedPeer",
+              "purpose": "Verifies onPeerConnected createsManagedPeer.",
+              "function": "Verify onPeerConnected via createsManagedPeer."
+            },
+            {
+              "name": "OnPeerConnected_CreatesCorrelator",
+              "purpose": "Verifies onPeerConnected createsCorrelator.",
+              "function": "Verify onPeerConnected via createsCorrelator."
+            },
+            {
+              "name": "OnPeerConnected_FiresPeerConnectedEvent",
+              "purpose": "Verifies onPeerConnected firesPeerConnectedEvent.",
+              "function": "Verify onPeerConnected via firesPeerConnectedEvent."
+            },
+            {
+              "name": "OnPeerConnected_StartsPipelineIfConfigured",
+              "purpose": "Verifies onPeerConnected startsPipelineIfConfigured.",
+              "function": "Verify onPeerConnected via startsPipelineIfConfigured."
+            },
+            {
+              "name": "OnConnectFailed_WithoutAddress_SetsFailedInitial",
+              "purpose": "Verifies onConnectFailed withoutAddress; setsFailedInitial.",
+              "function": "Arrange: withoutAddress; Act; Assert setsFailedInitial."
+            },
+            {
+              "name": "OnConnectFailed_WithAddress_SetsFailedMaxRetriesWhenReconnectDisabled",
+              "purpose": "Verifies onConnectFailed withAddress; setsFailedMaxRetriesWhenReconnectDisabled.",
+              "function": "Arrange: withAddress; Act; Assert setsFailedMaxRetriesWhenReconnectDisabled."
+            },
+            {
+              "name": "Dispose_CleansUpResources",
+              "purpose": "Verifies dispose cleansUpResources.",
+              "function": "Verify dispose via cleansUpResources."
+            },
+            {
+              "name": "Dispose_Idempotent",
+              "purpose": "Verifies Dispose can be called multiple times without exception",
+              "function": "Calls Dispose twice, asserts no exception"
+            },
+            {
+              "name": "Dispose_AfterConnect_PreventsFurtherOperations",
+              "purpose": "Verifies dispose afterConnect preventsFurtherOperations.",
+              "function": "Arrange: afterConnect; Act; Assert preventsFurtherOperations."
+            }
           ]
         }
       ]
     },
     {
       "name": "DuneServer.Tests",
-      "assembly": "DuneServer.Tests",
-      "description": "Server peer/session management & pipeline",
-      "project": "tests/DuneServer.Tests/DuneServer.Tests.csproj",
-      "references": ["DuneServer"],
       "testClasses": [
         {
-          "name": "DuneSessionTests",
-          "category": "Server.Session",
+          "name": "DropObservabilityTests",
+          "category": "Server.Observability",
           "tests": [
-            { "name": "Constructor_Defaults", "purpose": "Verifies constructor sets name, Created state, empty peers, non-empty metadata, unique SessionId", "function": "Creates session, asserts all default values" },
-            { "name": "Constructor_Metadata", "purpose": "Verifies constructor metadata parameter populates Metadata dictionary", "function": "Creates session with metadata dict, asserts values accessible in session.Metadata" },
-            { "name": "Activate_TransitionsToActive", "purpose": "Verifies Activate transitions state to Active", "function": "Creates session, calls Activate, asserts State == Active" },
-            { "name": "Activate_WhenNotCreated_NoOp", "purpose": "Verifies Activate does nothing when state is not Created", "function": "Calls Activate on already-active session, asserts state unchanged" },
-            { "name": "End_TransitionsToEnding", "purpose": "Verifies End transitions state to Ending", "function": "Creates session, activates, calls End, asserts State == Ending" },
-            { "name": "End_WhenNotActive_NoOp", "purpose": "Verifies End does nothing when state is not Active", "function": "Calls End on Created session, asserts state unchanged" },
-            { "name": "Destroy_TransitionsToDestroyedAndFiresEvent", "purpose": "Verifies Destroy transitions to Destroyed and fires SessionDestroyed", "function": "Subscribes to SessionDestroyed, calls Destroy, asserts state and event fired" },
-            { "name": "Destroy_Idempotent", "purpose": "Verifies Destroy is idempotent — calling on already-destroyed session is a no-op", "function": "Calls Destroy twice, asserts event fired only once" },
-            { "name": "StateChanged_OnlyOnValueChange", "purpose": "Verifies StateChanged event only fires when state actually changes", "function": "Calls Activate twice, asserts event fired only once" },
-            { "name": "AddPeer_FiresPeerJoined", "purpose": "Verifies AddPeer adds peer and fires PeerJoined", "function": "Adds peer, asserts peer in session and PeerJoined fired with correct peer" },
-            { "name": "AddPeer_Duplicate_NoSecondFire", "purpose": "Verifies adding same peer twice only fires PeerJoined once", "function": "Adds same peer twice, asserts PeerJoined fired once and PeerCount=1" },
-            { "name": "RemovePeer_Success", "purpose": "Verifies RemovePeer removes peer and fires PeerLeft", "function": "Adds then removes peer, asserts removal successful and PeerLeft fired" },
-            { "name": "RemovePeer_NotMember", "purpose": "Verifies RemovePeer returns false and does not fire PeerLeft for non-member", "function": "Removes peer not in session, asserts false returned and PeerLeft not fired" },
-            { "name": "Peers_IterationDuringMutationIsSafe", "purpose": "Verifies the Peers collection (a live ConcurrentDictionary.Values view) enumerates without throwing under concurrent add/remove", "function": "Iterates Peers while concurrently adding/removing peers; asserts enumeration completes and every yielded peer is a member at moment of access (does not assert a stable snapshot, since the property returns a live view by design)" },
-            { "name": "ContainsPeer_ReturnsTrueForMember", "purpose": "Verifies ContainsPeer returns true for peer in session", "function": "Adds peer, calls ContainsPeer, asserts true" },
-            { "name": "ContainsPeer_ReturnsFalseForNonMember", "purpose": "Verifies ContainsPeer returns false for peer not in session", "function": "Calls ContainsPeer with random GUID, asserts false" },
-            { "name": "PeerCount_ReflectsActualCount", "purpose": "Verifies PeerCount matches actual number of peers", "function": "Adds/removes peers, asserts PeerCount matches" },
-            { "name": "Dispose_CallsDestroy", "purpose": "Verifies Dispose transitions state to Destroyed", "function": "Creates session, calls Dispose, asserts State == Destroyed" },
-            { "name": "StateTransition_CreatedToDestroyed_Directly", "purpose": "Verifies session can go directly from Created to Destroyed", "function": "Creates session, calls Destroy without Activate, asserts State == Destroyed" }
+            {
+              "name": "EnqueueSerialize_AfterStop_FailsWithSendDropped_AndRaisesEvent",
+              "purpose": "Verifies enqueueSerialize afterStop andRaisesEvent; failsWithSendDropped.",
+              "function": "Arrange: afterStop failsWithSendDropped; Act; Assert andRaisesEvent."
+            },
+            {
+              "name": "EnqueueSerialize_FullChannel_DropsWithObservability_DoesNotBlock",
+              "purpose": "Verifies enqueueSerialize fullChannel dropsWithObservability; doesNotBlock.",
+              "function": "Arrange: fullChannel dropsWithObservability; Act; Assert doesNotBlock."
+            },
+            {
+              "name": "EnqueueDeserialize_FullChannel_ReleasesSegment_RaisesQueueFullEvent",
+              "purpose": "Verifies enqueueDeserialize fullChannel raisesQueueFullEvent; releasesSegment.",
+              "function": "Arrange: fullChannel releasesSegment; Act; Assert raisesQueueFullEvent."
+            },
+            {
+              "name": "ProcessInbound_ProcessChannelFull_CorrelatedResponse_FailsPendingWithReceiveDropped",
+              "purpose": "Verifies processInbound processChannelFull correlatedResponse; failsPendingWithReceiveDropped.",
+              "function": "Arrange: processChannelFull correlatedResponse; Act; Assert failsPendingWithReceiveDropped."
+            },
+            {
+              "name": "ProcessOutbound_PeerUnknown_RaisesPeerUnavailableEvent",
+              "purpose": "Verifies processOutbound peerUnknown raisesPeerUnavailableEvent.",
+              "function": "Arrange: peerUnknown; Act; Assert raisesPeerUnavailableEvent."
+            },
+            {
+              "name": "ProcessOutbound_SerializeFailed_FailsPendingWithSerializationError_RaisesEvent",
+              "purpose": "Verifies processOutbound serializeFailed raisesEvent; failsPendingWithSerializationError.",
+              "function": "Arrange: serializeFailed failsPendingWithSerializationError; Act; Assert raisesEvent."
+            },
+            {
+              "name": "ProcessOutbound_EnqueueSendDropped_FailsPendingWithSendDropped_RaisesEvent",
+              "purpose": "Verifies processOutbound enqueueSendDropped raisesEvent; failsPendingWithSendDropped.",
+              "function": "Arrange: enqueueSendDropped failsPendingWithSendDropped; Act; Assert raisesEvent."
+            },
+            {
+              "name": "PacketDropped_HandlerThrows_PipelineUnaffected",
+              "purpose": "Verifies packetDropped handlerThrows pipelineUnaffected.",
+              "function": "Arrange: handlerThrows; Act; Assert pipelineUnaffected."
+            },
+            {
+              "name": "Dispose_WithoutStop_CompletesChannels_EnqueueSerializeFailsInsteadOfHanging",
+              "purpose": "Verifies dispose withoutStop enqueueSerializeFailsInsteadOfHanging; completesChannels.",
+              "function": "Arrange: withoutStop completesChannels; Act; Assert enqueueSerializeFailsInsteadOfHanging."
+            }
+          ]
+        },
+        {
+          "name": "DuneCorrelatorManagerTests",
+          "category": "Server.Correlator",
+          "tests": [
+            {
+              "name": "Constructor_NullShutdownCts_Throws",
+              "purpose": "Verifies constructor nullShutdownCts; throws.",
+              "function": "Arrange: nullShutdownCts; Act; Assert throws."
+            },
+            {
+              "name": "Constructor_NullPeerManager_Throws",
+              "purpose": "Verifies constructor nullPeerManager; throws.",
+              "function": "Arrange: nullPeerManager; Act; Assert throws."
+            },
+            {
+              "name": "Constructor_NullEnqueueCallback_Throws",
+              "purpose": "Verifies constructor nullEnqueueCallback; throws.",
+              "function": "Arrange: nullEnqueueCallback; Act; Assert throws."
+            },
+            {
+              "name": "WirePeer_ConfiguresPeerWithShutdownToken",
+              "purpose": "Verifies wirePeer configuresPeerWithShutdownToken.",
+              "function": "Verify wirePeer via configuresPeerWithShutdownToken."
+            },
+            {
+              "name": "GetOrCreateCorrelator_CreatesAndCachesCorrelator",
+              "purpose": "Verifies getOrCreateCorrelator createsAndCachesCorrelator.",
+              "function": "Verify getOrCreateCorrelator via createsAndCachesCorrelator."
+            },
+            {
+              "name": "GetOrCreateCorrelator_WiresExternalSendCallback",
+              "purpose": "Verifies correlator ExternalSendCallback routes to EnqueueSerialize",
+              "function": "Gets correlator, invokes ExternalSendCallback, verifies EnqueueSerialize called"
+            },
+            {
+              "name": "GetOrCreateCorrelator_PeerNotInManager_ReturnsNull",
+              "purpose": "Verifies getOrCreateCorrelator peerNotInManager; returnsNull.",
+              "function": "Arrange: peerNotInManager; Act; Assert returnsNull."
+            },
+            {
+              "name": "GetOrCreateCorrelator_PeerDisconnected_ReturnsNull",
+              "purpose": "Verifies getOrCreateCorrelator peerDisconnected; returnsNull.",
+              "function": "Arrange: peerDisconnected; Act; Assert returnsNull."
+            },
+            {
+              "name": "GetOrCreateCorrelator_AfterCancellation_ReturnsNull",
+              "purpose": "Verifies getOrCreateCorrelator afterCancellation; returnsNull.",
+              "function": "Arrange: afterCancellation; Act; Assert returnsNull."
+            },
+            {
+              "name": "TryGetCorrelator_NonExistent_ReturnsNull",
+              "purpose": "Verifies tryGetCorrelator nonExistent; returnsNull.",
+              "function": "Arrange: nonExistent; Act; Assert returnsNull."
+            },
+            {
+              "name": "TryGetCorrelator_Existing_ReturnsCorrelator",
+              "purpose": "Verifies tryGetCorrelator existing; returnsCorrelator.",
+              "function": "Arrange: existing; Act; Assert returnsCorrelator."
+            },
+            {
+              "name": "SweepTimeouts_Empty_NoOp",
+              "purpose": "Verifies sweepTimeouts empty; noOp.",
+              "function": "Arrange: empty; Act; Assert noOp."
+            },
+            {
+              "name": "SweepTimeouts_WithCorrelators_DoesNotThrow",
+              "purpose": "Verifies sweepTimeouts withCorrelators doesNotThrow.",
+              "function": "Arrange: withCorrelators; Act; Assert doesNotThrow."
+            },
+            {
+              "name": "RemoveCorrelator_RemovesAndDisposesCorrelator",
+              "purpose": "Verifies RemoveCorrelator removes from dictionary and disposes",
+              "function": "Gets correlator, removes it, verifies removed and disposed"
+            },
+            {
+              "name": "RemoveCorrelator_Idempotent",
+              "purpose": "Verifies removeCorrelator idempotent.",
+              "function": "Verify removeCorrelator via idempotent."
+            },
+            {
+              "name": "CleanupAll_DisposesAllAndClears",
+              "purpose": "Verifies cleanupAll disposesAllAndClears.",
+              "function": "Verify cleanupAll via disposesAllAndClears."
+            },
+            {
+              "name": "CleanupAll_Idempotent",
+              "purpose": "Verifies cleanupAll idempotent.",
+              "function": "Verify cleanupAll via idempotent."
+            },
+            {
+              "name": "CleanupAll_AfterCancellation_CanStillRun",
+              "purpose": "Verifies cleanupAll afterCancellation canStillRun.",
+              "function": "Arrange: afterCancellation; Act; Assert canStillRun."
+            }
           ]
         },
         {
           "name": "DunePeerManagerTests",
           "category": "Server.PeerManager",
           "tests": [
-            { "name": "AddPeer_FiresPeerConnected", "purpose": "Verifies AddPeer adds peer and fires PeerConnected", "function": "Adds peer, asserts PeerConnected fired with correct peer and PeerCount=1" },
-            { "name": "AddPeer_DuplicateBehavior", "purpose": "Verifies duplicate AddPeer is ignored and PeerConnected fires only once", "function": "Adds same peer twice, asserts PeerCount=1 and PeerConnected fired once" },
-            { "name": "RemovePeer_FiresPeerDisconnected", "purpose": "Verifies RemovePeer removes peer and fires PeerDisconnected with reason (no dispose)", "function": "Adds then removes peer, asserts PeerDisconnected fired with DisconnectReason.None and peer NOT disposed" },
-            { "name": "RemovePeer_NotMember", "purpose": "Verifies RemovePeer does nothing for non-member peer", "function": "Removes unknown peer, asserts PeerDisconnected not fired and PeerCount=0" },
-            { "name": "DisconnectPeer_FiresBeforeDispose", "purpose": "Verifies DisconnectPeer fires PeerDisconnected before calling DisconnectAsync/Dispose on the peer", "function": "Adds peer, calls DisconnectPeer, asserts PeerDisconnected fires before peer disposal" },
-            { "name": "DisconnectPeer_NotFound_NoOp", "purpose": "Verifies DisconnectPeer with unknown ID does not throw", "function": "Calls DisconnectPeer with random GUID, asserts no exception" },
-            { "name": "DisconnectAll_SnapshotAndDisconnect", "purpose": "Verifies DisconnectAll snapshots peers and calls DisconnectPeer for each", "function": "Adds multiple peers, calls DisconnectAll, asserts PeerDisconnected fired for each" },
-            { "name": "Peers_IterationDuringMutationIsSafe", "purpose": "Verifies the Peers collection enumerates without throwing under concurrent add/remove", "function": "Iterates Peers while concurrently adding/removing peers; asserts enumeration completes and yielded peers are members at moment of access (live view, not a snapshot)" },
-            { "name": "FindByPredicate_Match", "purpose": "Verifies FindByPredicate returns first matching peer", "function": "Adds peer, searches by PeerId, asserts correct peer returned" },
-            { "name": "FindByPredicate_NoMatch", "purpose": "Verifies FindByPredicate returns null when no match", "function": "Adds peer, searches by different ID, asserts null returned" },
-            { "name": "FindByPredicateAll_ReturnsAllMatches", "purpose": "Verifies FindByPredicateAll returns all matching peers", "function": "Adds two connected peers, searches IsConnected=true, asserts both returned" },
-            { "name": "GetPeer_ReturnsPeerById", "purpose": "Verifies GetPeer returns correct peer for known ID", "function": "Adds peer, calls GetPeer with ID, asserts correct peer returned" },
-            { "name": "GetPeer_ReturnsNullForUnknownId", "purpose": "Verifies GetPeer returns null for unknown ID", "function": "Calls GetPeer with random GUID, asserts null" },
-            { "name": "PeerCount_ReflectsActualCount", "purpose": "Verifies PeerCount property matches actual peer count", "function": "Adds/removes peers, asserts PeerCount accurate" },
-            { "name": "MaxPeers_PropertyAccessible", "purpose": "Verifies MaxPeers property defaults to int.MaxValue and is settable", "function": "Creates manager, asserts MaxPeers == int.MaxValue; sets to 10, asserts MaxPeers == 10" },
-            { "name": "ConcurrentAddRemoveFind_NoExceptions", "purpose": "Verifies thread-safety under concurrent add/remove/find operations (STRESS test; gate behind [Trait(Category,long-running)] so it is opt-out in fast CI)", "function": "Runs 3 parallel tasks (add, remove, find) for a bounded window (default ~3s, extend to 30s only as an opt-in long-running variant), asserts no exceptions, no duplicate peer additions, and PeerCount consistent across tasks" },
-            { "name": "Dispose_DisposesAllPeers", "purpose": "Verifies Dispose calls Dispose on all managed peers and clears the collection", "function": "Adds peer, disposes manager, asserts peer disposed and collection cleared" }
-          ]
-        },
-        {
-          "name": "DuneSessionManagerTests",
-          "category": "Server.SessionManager",
-          "tests": [
-            { "name": "Constructor_NullPeerManager_ThrowsArgumentNullException", "purpose": "Verifies constructor throws when peerManager is null", "function": "Calls new DuneSessionManager(null), asserts ArgumentNullException" },
-            { "name": "Create_FiresSessionCreated", "purpose": "Verifies Create adds session and fires SessionCreated", "function": "Calls Create, asserts SessionCreated fired and session returned" },
-            { "name": "Create_WithMetadata", "purpose": "Verifies Create with metadata parameter populates session Metadata", "function": "Creates session with metadata dict, asserts values accessible in session.Metadata" },
-            { "name": "Destroy_RemovesSession", "purpose": "Verifies Destroy removes session from manager and clears peer mappings", "function": "Creates session, adds peer, destroys it, asserts GetSession returns null and GetSessionForPeer returns null" },
-            { "name": "Destroy_NonExistent_NoOp", "purpose": "Verifies Destroy with non-existent session ID does not throw", "function": "Calls Destroy with random GUID, asserts no exception" },
-            { "name": "Destroy_FiresSessionDestroyed", "purpose": "Verifies Destroy fires SessionDestroyed event outside the lock", "function": "Subscribes to SessionDestroyed, destroys session, verifies event fired" },
-            { "name": "AddPeerToSession_AddsPeer", "purpose": "Verifies AddPeerToSession adds peer to session and updates reverse mapping", "function": "Creates session, adds peer, asserts peer in session and GetSessionForPeer returns session" },
-            { "name": "AddPeerToSession_MoveFromOtherSession", "purpose": "Verifies AddPeerToSession moves peer from old session and fires PeerMoved", "function": "Adds peer to session A, then to session B, asserts moved and PeerMoved fired" },
-            { "name": "AddPeerToSession_PeerNotFound_NoOp", "purpose": "Verifies AddPeerToSession with unknown peer ID does nothing", "function": "Calls AddPeerToSession with random GUID, asserts no exception" },
-            { "name": "RemovePeerFromSession_RemovesPeer", "purpose": "Verifies RemovePeerFromSession removes peer from the session's own membership and clears mapping", "function": "Adds peer to session, removes it, asserts peer removed and GetSessionForPeer returns null" },
-            { "name": "MovePeer_MovesPeer", "purpose": "Verifies MovePeer moves peer between sessions and fires PeerMoved", "function": "Adds peer to session A, moves to B, asserts moved and PeerMoved fired with correct sessions" },
-            { "name": "GetSessionForPeer_Unmapped", "purpose": "Verifies GetSessionForPeer returns null for peer not in any session", "function": "Calls GetSessionForPeer with random GUID, asserts null" },
-            { "name": "GetSession_ReturnsSessionById", "purpose": "Verifies GetSession returns correct session by ID", "function": "Creates session, calls GetSession with ID, asserts correct session; unknown ID returns null" },
-            { "name": "GetSessionByName_ReturnsCorrectSession", "purpose": "Verifies GetSessionByName finds session by name", "function": "Creates sessions with different names, searches by name, asserts correct session" },
-            { "name": "GetSessionByName_ReturnsNullForUnknown", "purpose": "Verifies GetSessionByName returns null for unknown name", "function": "Searches for non-existent name, asserts null" },
-            { "name": "Sessions_IterationDuringMutationIsSafe", "purpose": "Verifies the Sessions collection enumerates without throwing under concurrent create/destroy", "function": "Iterates Sessions while concurrently creating/destroying sessions; asserts enumeration completes and yielded sessions are members at moment of access (live view, not a snapshot)" },
-            { "name": "SessionCount_ReflectsActualCount", "purpose": "Verifies SessionCount matches number of sessions", "function": "Creates multiple sessions, asserts count increments correctly" },
-            { "name": "PeerMovedEvent_FiredOnMove", "purpose": "Verifies PeerMoved fires with peer, old session, new session", "function": "Moves peer, verifies event args correct" },
-            { "name": "SessionCreatedEvent_FiredOnCreate", "purpose": "Verifies SessionCreated event fires with new session", "function": "Subscribes to SessionCreated, creates session, verifies event fired" },
-            { "name": "SessionDestroyedEvent_FiredOnDestroy", "purpose": "Verifies SessionDestroyed event fires when session destroyed", "function": "Subscribes to SessionDestroyed, destroys session, verifies event fired" },
-            { "name": "ConcurrentSessionOperations_NoExceptions", "purpose": "Verifies thread-safety under concurrent session create/destroy/peer operations", "function": "Runs parallel tasks creating/destroying sessions and moving peers" },
-            { "name": "Dispose_ClearsAllSessions", "purpose": "Verifies Dispose destroys all sessions and clears collections", "function": "Creates sessions, disposes manager, asserts Sessions empty and _peerToSession cleared" }
+            {
+              "name": "AddPeer_DoesNotFirePeerConnected",
+              "purpose": "Verifies addPeer doesNotFirePeerConnected.",
+              "function": "Verify addPeer via doesNotFirePeerConnected."
+            },
+            {
+              "name": "AddPeer_DuplicateNoAdd",
+              "purpose": "Verifies addPeer duplicateNoAdd.",
+              "function": "Verify addPeer via duplicateNoAdd."
+            },
+            {
+              "name": "RemovePeer_FiresPeerDisconnected",
+              "purpose": "Verifies RemovePeer removes peer and fires PeerDisconnected with reason (no dispose)",
+              "function": "Adds then removes peer, asserts PeerDisconnected fired with DisconnectReason.None and peer NOT disposed"
+            },
+            {
+              "name": "RemovePeer_NotMember",
+              "purpose": "Verifies RemovePeer returns false and does not fire PeerLeft for non-member",
+              "function": "Removes peer not in session, asserts false returned and PeerLeft not fired"
+            },
+            {
+              "name": "RemovePeer_DisposesRemovedPeer_AfterEvent",
+              "purpose": "Verifies removePeer afterEvent; disposesRemovedPeer.",
+              "function": "Arrange: disposesRemovedPeer; Act; Assert afterEvent."
+            },
+            {
+              "name": "RemovePeer_Twice_DisposesOnce",
+              "purpose": "Verifies removePeer twice; disposesOnce.",
+              "function": "Arrange: twice; Act; Assert disposesOnce."
+            },
+            {
+              "name": "DisconnectPeer_FiresBeforeDispose",
+              "purpose": "Verifies DisconnectPeer fires PeerDisconnected before calling DisconnectAsync/Dispose on the peer",
+              "function": "Adds peer, calls DisconnectPeer, asserts PeerDisconnected fires before peer disposal"
+            },
+            {
+              "name": "DisconnectPeer_NotFound_NoOp",
+              "purpose": "Verifies DisconnectPeer with unknown ID does not throw",
+              "function": "Calls DisconnectPeer with random GUID, asserts no exception"
+            },
+            {
+              "name": "DisconnectAll_SnapshotAndDisconnect",
+              "purpose": "Verifies DisconnectAll snapshots peers and calls DisconnectPeer for each",
+              "function": "Adds multiple peers, calls DisconnectAll, asserts PeerDisconnected fired for each"
+            },
+            {
+              "name": "Peers_IterationDuringMutationIsSafe",
+              "purpose": "Verifies the Peers collection (a live ConcurrentDictionary.Values view) enumerates without throwing under concurrent add/remove",
+              "function": "Iterates Peers while concurrently adding/removing peers; asserts enumeration completes and every yielded peer is a member at moment of access (does not assert a stable snapshot, since the property returns a live view by design)"
+            },
+            {
+              "name": "FindByPredicate_Match",
+              "purpose": "Verifies FindByPredicate returns first matching peer",
+              "function": "Adds peer, searches by PeerId, asserts correct peer returned"
+            },
+            {
+              "name": "FindByPredicate_NoMatch",
+              "purpose": "Verifies FindByPredicate returns null when no match",
+              "function": "Adds peer, searches by different ID, asserts null returned"
+            },
+            {
+              "name": "FindByPredicateAll_ReturnsAllMatches",
+              "purpose": "Verifies FindByPredicateAll returns all matching peers",
+              "function": "Adds two connected peers, searches IsConnected=true, asserts both returned"
+            },
+            {
+              "name": "GetPeer_ReturnsPeerById",
+              "purpose": "Verifies GetPeer returns correct peer for known ID",
+              "function": "Adds peer, calls GetPeer with ID, asserts correct peer returned"
+            },
+            {
+              "name": "GetPeer_ReturnsNullForUnknownId",
+              "purpose": "Verifies GetPeer returns null for unknown ID",
+              "function": "Calls GetPeer with random GUID, asserts null"
+            },
+            {
+              "name": "PeerCount_ReflectsActualCount",
+              "purpose": "Verifies PeerCount matches actual number of peers",
+              "function": "Adds/removes peers, asserts PeerCount matches"
+            },
+            {
+              "name": "MaxPeers_PropertyAccessible",
+              "purpose": "Verifies MaxPeers property defaults to int.MaxValue and is settable",
+              "function": "Creates manager, asserts MaxPeers == int.MaxValue; sets to 10, asserts MaxPeers == 10"
+            },
+            {
+              "name": "ConcurrentAddRemoveFind_NoExceptions",
+              "purpose": "Verifies thread-safety under concurrent add/remove/find operations (STRESS test; gate behind [Trait(Category,long-running)] so it is opt-out in fast CI)",
+              "function": "Runs 3 parallel tasks (add, remove, find) for a bounded window (default ~3s, extend to 30s only as an opt-in long-running variant), asserts no exceptions, no duplicate peer additions, and PeerCount consistent across tasks"
+            },
+            {
+              "name": "Dispose_DisposesAllPeers",
+              "purpose": "Verifies Dispose calls Dispose on all managed peers and clears the collection",
+              "function": "Adds peer, disposes manager, asserts peer disposed and collection cleared"
+            }
           ]
         },
         {
           "name": "DuneServerPipelineTests",
           "category": "Server.Pipeline",
           "tests": [
-            { "name": "Constructor_CreatesChannels", "purpose": "Verifies constructor initializes all four bounded channels (deserialize, serialize, process, supervisor)", "function": "Creates pipeline, verifies internal channels non-null with correct capacities" },
-            { "name": "Constructor_TaskArrayNull", "purpose": "Verifies constructor initializes _pipelineTasks as null array (tasks created on Start)", "function": "Creates pipeline, asserts _pipelineTasks array has 4 null entries" },
-            { "name": "Start_LaunchesFourTasks", "purpose": "Verifies Start launches the 4 worker tasks: Connection, Serialization, Processing, Supervisor", "function": "Starts pipeline, verifies _pipelineTasks array has 4 non-null tasks; note DuneServer.cs comments call this a '5-thread pipeline' because the accept loop runs on the Connection worker, but only 4 tasks are stored" },
-            { "name": "Start_WiresPeerServerEvents", "purpose": "Verifies Start subscribes to PeerServer OnPeerConnected and OnAcceptFailed", "function": "Starts pipeline, verifies event handlers attached" },
-            { "name": "Start_PrimesAcceptSemaphore", "purpose": "Verifies Start releases accept semaphore to prime connection loop", "function": "Starts pipeline, verifies semaphore count allows first accept" },
-            { "name": "StopAsync_CancelsTokenAndCompletesChannels", "purpose": "Verifies StopAsync cancels shutdown token and completes all producer channels", "function": "Starts pipeline, stops it, verifies token cancelled and channels completed" },
-            { "name": "StopAsync_WaitsForAllTasks", "purpose": "Verifies StopAsync awaits all pipeline tasks completion", "function": "Starts pipeline, stops it, verifies all tasks completed" },
-            { "name": "Stop_UnwiresPeerServerEvents", "purpose": "Verifies Stop unsubscribes from PeerServer events", "function": "Starts then stops pipeline, verifies event handlers removed" },
-            { "name": "Stop_CleanupAllCorrelators", "purpose": "Verifies Stop calls CleanupAllCorrelators to fail pending requests", "function": "Starts pipeline, adds correlator, stops, verifies correlator cleaned up" },
-            { "name": "Stop_Idempotent", "purpose": "Verifies Stop can be called multiple times", "function": "Calls Stop twice, verifies no exception" },
-            { "name": "EnqueueDeserialize_WritesToDeserializeChannel", "purpose": "Verifies EnqueueDeserialize writes peerId+segment to deserialize channel", "function": "Calls EnqueueDeserialize, verifies item in channel" },
-            { "name": "EnqueueDeserialize_ChannelCompleted_ReleasesSegment", "purpose": "Verifies EnqueueDeserialize releases segment when channel write fails (channel completed)", "function": "Completes deserialize channel, calls EnqueueDeserialize, verifies segment released" },
-            { "name": "EnqueueSerialize_WritesToSerializeChannel", "purpose": "Verifies EnqueueSerialize writes peerId+packet to serialize channel", "function": "Calls EnqueueSerialize, verifies item in channel" },
-            { "name": "RequestReceiveArm_WritesToSupervisorChannel", "purpose": "Verifies RequestReceiveArm writes ReArmReceive work to supervisor channel", "function": "Calls RequestReceiveArm, verifies SupervisorWork with ReArmReceive in channel" },
-            { "name": "WirePeer_ConfiguresPeerWithToken", "purpose": "Verifies WirePeer calls ConfigurePipeline on the managed peer with the shutdown cancellation token", "function": "Calls WirePeer with mock peer, verifies ConfigurePipeline called with token" },
-            { "name": "GetOrCreateCorrelator_CreatesCorrelatorForPeer", "purpose": "Verifies GetOrCreateCorrelator creates RequestCorrelator for peer", "function": "Calls GetOrCreateCorrelator, verifies correlator created and cached" },
-            { "name": "GetOrCreateCorrelator_ReturnsExistingCorrelator", "purpose": "Verifies subsequent calls return same correlator instance", "function": "Calls twice, asserts same instance returned" },
-            { "name": "GetOrCreateCorrelator_WiresExternalSendCallback", "purpose": "Verifies correlator ExternalSendCallback routes to EnqueueSerialize", "function": "Gets correlator, invokes ExternalSendCallback, verifies EnqueueSerialize called" },
-            { "name": "GetOrCreateCorrelator_PeerNotConnected_ReturnsNull", "purpose": "Verifies GetOrCreateCorrelator returns null when peer is not connected", "function": "Calls GetOrCreateCorrelator for disconnected peer, asserts null" },
-            { "name": "RemoveCorrelator_RemovesAndDisposesCorrelator", "purpose": "Verifies RemoveCorrelator removes from dictionary and disposes", "function": "Gets correlator, removes it, verifies removed and disposed" },
-            { "name": "Dispose_CancelsAndDisposesCts", "purpose": "Verifies Dispose cancels and disposes the shutdown CTS", "function": "Disposes pipeline, verifies CTS disposed" },
-            { "name": "Dispose_Idempotent", "purpose": "Verifies Dispose can be called multiple times", "function": "Disposes pipeline twice, asserts no exception" }
+            {
+              "name": "Constructor_CreatesChannels",
+              "purpose": "Verifies constructor initializes all four bounded channels (deserialize, serialize, process, supervisor)",
+              "function": "Creates pipeline, verifies internal channels non-null with correct capacities"
+            },
+            {
+              "name": "Constructor_TaskArrayInitialized",
+              "purpose": "Verifies constructor taskArrayInitialized.",
+              "function": "Verify constructor via taskArrayInitialized."
+            },
+            {
+              "name": "Start_LaunchesFourTasks",
+              "purpose": "Verifies Start launches the 4 worker tasks: Connection, Serialization, Processing, Supervisor",
+              "function": "Starts pipeline, verifies _pipelineTasks array has 4 non-null tasks; note DuneServer.cs comments call this a '5-thread pipeline' because the accept loop runs on the Connection worker, but only 4 tasks are stored"
+            },
+            {
+              "name": "Start_WiresPeerServerEvents",
+              "purpose": "Verifies Start subscribes to PeerServer OnPeerConnected and OnAcceptFailed",
+              "function": "Starts pipeline, verifies event handlers attached"
+            },
+            {
+              "name": "StopAsync_CancelsTokenAndCompletesChannels",
+              "purpose": "Verifies StopAsync cancels shutdown token and completes all producer channels",
+              "function": "Starts pipeline, stops it, verifies token cancelled and channels completed"
+            },
+            {
+              "name": "StopAsync_WaitsForAllTasks",
+              "purpose": "Verifies StopAsync awaits all pipeline tasks completion",
+              "function": "Starts pipeline, stops it, verifies all tasks completed"
+            },
+            {
+              "name": "Stop_PreservesPeerServerReference",
+              "purpose": "Verifies stop preservesPeerServerReference.",
+              "function": "Verify stop via preservesPeerServerReference."
+            },
+            {
+              "name": "Stop_CleanupAllCorrelators",
+              "purpose": "Verifies Stop calls CleanupAllCorrelators to fail pending requests",
+              "function": "Starts pipeline, adds correlator, stops, verifies correlator cleaned up"
+            },
+            {
+              "name": "Stop_Idempotent",
+              "purpose": "Verifies Stop can be called multiple times",
+              "function": "Calls Stop twice, verifies no exception"
+            },
+            {
+              "name": "EnqueueDeserialize_WritesToDeserializeChannel",
+              "purpose": "Verifies EnqueueDeserialize writes peerId+segment to deserialize channel",
+              "function": "Calls EnqueueDeserialize, verifies item in channel"
+            },
+            {
+              "name": "EnqueueDeserialize_ChannelCompleted_ReleasesSegment",
+              "purpose": "Verifies EnqueueDeserialize releases segment when channel write fails (channel completed)",
+              "function": "Completes deserialize channel, calls EnqueueDeserialize, verifies segment released"
+            },
+            {
+              "name": "EnqueueSerialize_WritesToSerializeChannel",
+              "purpose": "Verifies EnqueueSerialize writes peerId+packet to serialize channel",
+              "function": "Calls EnqueueSerialize, verifies item in channel"
+            },
+            {
+              "name": "WirePeer_ConfiguresPeerWithToken",
+              "purpose": "Verifies WirePeer calls ConfigurePipeline on the managed peer with the shutdown cancellation token",
+              "function": "Calls WirePeer with mock peer, verifies ConfigurePipeline called with token"
+            },
+            {
+              "name": "GetOrCreateCorrelator_CreatesCorrelatorForPeer",
+              "purpose": "Verifies GetOrCreateCorrelator creates RequestCorrelator for peer",
+              "function": "Calls GetOrCreateCorrelator, verifies correlator created and cached"
+            },
+            {
+              "name": "GetOrCreateCorrelator_ReturnsExistingCorrelator",
+              "purpose": "Verifies subsequent calls return same correlator instance",
+              "function": "Calls twice, asserts same instance returned"
+            },
+            {
+              "name": "GetOrCreateCorrelator_WiresExternalSendCallback",
+              "purpose": "Verifies correlator ExternalSendCallback routes to EnqueueSerialize",
+              "function": "Gets correlator, invokes ExternalSendCallback, verifies EnqueueSerialize called"
+            },
+            {
+              "name": "GetOrCreateCorrelator_PeerNotConnected_ReturnsNull",
+              "purpose": "Verifies GetOrCreateCorrelator returns null when peer is not connected",
+              "function": "Calls GetOrCreateCorrelator for disconnected peer, asserts null"
+            },
+            {
+              "name": "RemoveCorrelator_RemovesAndDisposesCorrelator",
+              "purpose": "Verifies RemoveCorrelator removes from dictionary and disposes",
+              "function": "Gets correlator, removes it, verifies removed and disposed"
+            },
+            {
+              "name": "Dispose_CancelsAndDisposesCts",
+              "purpose": "Verifies Dispose cancels and disposes the shutdown CTS",
+              "function": "Disposes pipeline, verifies CTS disposed"
+            },
+            {
+              "name": "Dispose_Idempotent",
+              "purpose": "Verifies Dispose can be called multiple times without exception",
+              "function": "Calls Dispose twice, asserts no exception"
+            }
           ]
         },
         {
-          "name": "ConnectionThreadTests",
-          "category": "Server.Pipeline.Connection",
-          "tests": [
-            { "name": "ConnectionThreadLoop_AcceptsConnections", "purpose": "Verifies connection thread loops accepting connections", "function": "Starts pipeline, triggers accept, verifies PeerServer.AcceptConnection called" },
-            { "name": "ConnectionThreadLoop_HandlesAcceptFailure", "purpose": "Verifies accept failure releases semaphore and retries after delay", "function": "Mocks PeerServer to throw on AcceptConnection, verifies semaphore released and retry" },
-            { "name": "ConnectionThreadLoop_CancellationStopsLoop", "purpose": "Verifies cancellation token stops connection loop", "function": "Cancels token, verifies loop exits cleanly" }
-          ]
-        },
-        {
-          "name": "SerializationThreadTests",
-          "category": "Server.Pipeline.Serialization",
-          "tests": [
-            { "name": "SerializationThreadLoop_ProcessesInbound", "purpose": "Verifies inbound segments decrypted/deserialized and sent to process channel", "function": "Enqueues segment, verifies ProcessInbound called and packet enqueued to process channel" },
-            { "name": "SerializationThreadLoop_ProcessesOutbound", "purpose": "Verifies outbound packets serialized and sent to peer EnqueueSend", "function": "Enqueues packet, verifies ProcessOutbound called and peer.EnqueueSend invoked" },
-            { "name": "SerializationThreadLoop_HandlesDeserializeFailure", "purpose": "Verifies deserialize failure releases segment and logs error", "function": "Enqueues invalid segment, verifies segment released and error logged" },
-            { "name": "SerializationThreadLoop_HandlesSerializeFailure", "purpose": "Verifies serialize failure is handled — SerializeAndEncrypt fails silently (peer fires OnSerializeFailed internally), segment already released; pipeline catches exceptions and logs", "function": "Enqueues packet that throws during SerializeAndEncrypt, verifies exception caught, logged, and no crash" },
-            { "name": "SerializationThreadLoop_ProcessOutbound_PeerNotFound_NoOp", "purpose": "Verifies ProcessOutbound does nothing when peer is not found or disconnected", "function": "Enqueues packet for unknown peerId, verifies no action taken" },
-            { "name": "SerializationThreadLoop_DrainsOnShutdown", "purpose": "Verifies remaining items drained and released on shutdown", "function": "Enqueues items, stops pipeline, verifies segments released" },
-            { "name": "SerializationThreadLoop_BothChannels_Drained", "purpose": "Verifies serialization loop drains both inbound and outbound channels on shutdown", "function": "Enqueues items to both channels, stops pipeline, verifies inbound segments released and outbound drained" },
-            { "name": "SerializationThreadLoop_BothChannelsEmpty_Breaks", "purpose": "Verifies loop breaks when both WaitToRead calls return false (channels completed)", "function": "Completes both channels, verifies loop exits" }
-          ]
-        },
-        {
-          "name": "ProcessingThreadTests",
-          "category": "Server.Pipeline.Processing",
-          "tests": [
-            { "name": "ProcessingThreadLoop_DispatchesPackets", "purpose": "Verifies packets dispatched to correlator or handler", "function": "Enqueues packet, verifies ProcessPacket called" },
-            { "name": "ProcessingThreadLoop_CorrelatedPacketsToCorrelator", "purpose": "Verifies ICorrelatedPacket responses routed to correlator", "function": "Enqueues correlated packet, verifies correlator.OnResponse called" },
-            { "name": "ProcessingThreadLoop_CorrelatedPacketNoCorrelator_Fallthrough", "purpose": "Verifies correlated packet with no correlator falls through to handler (not swallowed)", "function": "Enqueues correlated packet for peer without correlator, verifies handler invoked" },
-            { "name": "ProcessingThreadLoop_NonCorrelatedToHandler", "purpose": "Verifies non-correlated packets invoke registered handler", "function": "Enqueues plain packet, verifies handler invoked" },
-            { "name": "ProcessingThreadLoop_PacketHandlerExtensionPoint", "purpose": "Verifies HandlePacket extension point can intercept packets", "function": "Creates pipeline with packetHandler returning true, verifies handler NOT invoked" },
-            { "name": "ProcessingThreadLoop_HandlerException_Caught", "purpose": "Verifies handler exceptions are caught and logged, not thrown", "function": "Sets handler to throw, enqueues packet, verifies exception caught and logged" },
-            { "name": "ProcessingThreadLoop_TimeoutSweepsCorrelators", "purpose": "Verifies periodic ProcessTimeouts called on all correlators", "function": "Drive the pipeline's timeout sweep with a controlled now value, verifies each peer's correlator.ProcessTimeouts(now) is invoked and expired requests are failed with Timeout" },
-            { "name": "ProcessingThreadLoop_CancellationStopsLoop", "purpose": "Verifies cancellation stops processing loop", "function": "Cancels token, verifies loop exits" },
-            { "name": "ProcessingThreadLoop_DrainsOnShutdown", "purpose": "Verifies remaining packets are dropped on shutdown (no release needed — packets are not pooled segments)", "function": "Enqueues packets, stops pipeline, verifies packets drained without exception" }
-          ]
-        },
-        {
-          "name": "SupervisorThreadTests",
-          "category": "Server.Pipeline.Supervisor",
-          "tests": [
-            { "name": "SupervisorLoop_ReArmsReceiveOnWork", "purpose": "Verifies ReArmReceive work item calls managedPeer.ArmReceive", "function": "Enqueues ReArmReceive work, verifies ArmReceive called on peer" },
-            { "name": "SupervisorLoop_IgnoresDisconnectedPeers", "purpose": "Verifies supervisor skips work for disconnected/missing peers", "function": "Enqueues work for disconnected peer, verifies no action taken" },
-            { "name": "SupervisorLoop_IgnoresNonDuneManagedPeer", "purpose": "Verifies supervisor skips work when peer is not a DuneManagedPeer", "function": "Enqueues work for peer that is not DuneManagedPeer, verifies no action taken" },
-            { "name": "SupervisorLoop_ExceptionCaught", "purpose": "Verifies supervisor catches exceptions from work execution and logs them", "function": "Enqueues work that throws, verifies exception caught and logged" },
-            { "name": "SupervisorLoop_CancellationStopsLoop", "purpose": "Verifies cancellation stops supervisor loop", "function": "Cancels token, verifies loop exits" },
-            { "name": "SupervisorLoop_NeverPolls", "purpose": "Verifies supervisor uses WaitToReadAsync (no polling)", "function": "Verifies no busy-wait or polling in supervisor implementation" }
-          ]
-        },
-        {
-          "name": "DuneServerFacadeTests",
+          "name": "DuneServerTests",
           "category": "Server.Facade",
           "tests": [
-            { "name": "Constructor_DefaultSessionCreated", "purpose": "Verifies constructor creates default session named 'default' and activates it", "function": "Creates server, asserts server.SessionManager.SessionCount=1, server.DefaultSession.Name=default and State=Active" },
-            { "name": "Constructor_WiresEvents", "purpose": "Verifies constructor wires PeerServer.OnPeerConnected and PeerManager events", "function": "Creates server, verifies event handlers subscribed" },
-            { "name": "Constructor_MaxPeers_Validates", "purpose": "Verifies constructor validates maxPeers >= 1", "function": "Creates server with maxPeers=0, asserts ArgumentOutOfRangeException" },
-            { "name": "Dispose_Idempotent", "purpose": "Verifies Dispose can be called multiple times", "function": "Disposes server twice, asserts no exception" },
-            { "name": "Dispose_DisconnectsAllThenStops", "purpose": "Verifies Dispose calls DisconnectAll before Stop, in correct order", "function": "Disposes server, verifies peers disconnected and pipeline stopped" },
-            { "name": "DisposeAsync_GracefulShutdown", "purpose": "Verifies DisposeAsync cancels CTS, disconnects peers, awaits StopAsync, and best-effort disposes all components", "function": "Calls DisposeAsync, verifies graceful drain and all components disposed" },
-            { "name": "CreateSession_AddsCustomSession", "purpose": "Verifies Create adds session and increments count", "function": "Creates server, calls Create(custom), asserts server.SessionManager.SessionCount=2 and new session Name matches" },
-            { "name": "DestroySession_RemovesSession", "purpose": "Verifies Destroy removes session and decrements count", "function": "Creates session, destroys it, asserts server.SessionManager.SessionCount=1 (default remains)" },
-            { "name": "PeerEvents_Wired", "purpose": "Verifies PeerManager events subscribable", "function": "Subscribes to PeerConnected/PeerDisconnected, asserts no exception" },
-            { "name": "SessionEvents_Wired", "purpose": "Verifies SessionManager events subscribable", "function": "Subscribes to SessionCreated/SessionDestroyed/PeerMoved, asserts no exception" },
-            { "name": "StartListening_AndStopListening", "purpose": "Verifies StartListening/StopListening control PeerServer listening state", "function": "Starts listening, asserts server.PeerServer.IsListening=true; stops, asserts server.PeerServer.IsListening=false (facade does not re-expose IsListening)" },
-            { "name": "ExposesManagersDirectly", "purpose": "Verifies PeerServer, PeerManager, SessionManager exposed as public properties", "function": "Creates server, asserts all three managers accessible and functional" },
-            { "name": "ExposesPipelineDirectly", "purpose": "Verifies Pipeline exposed as public property for diagnostics and external enqueue", "function": "Creates server, asserts Pipeline non-null and accessible" },
-            { "name": "ExposesDiagnostics", "purpose": "Verifies Diagnostics exposed as public property", "function": "Creates server, asserts Diagnostics non-null and accessible" },
-            { "name": "ExposesMaxPeers", "purpose": "Verifies MaxPeers exposed as public property", "function": "Creates server with custom maxPeers, asserts MaxPeers matches" },
-            { "name": "StartPipeline_StartsPipeline", "purpose": "Verifies StartPipeline calls pipeline.Start", "function": "Creates server, calls StartPipeline, verifies pipeline tasks running" },
-            { "name": "Stop_CancelsShutdownToken", "purpose": "Verifies Stop cancels shutdown cancellation token", "function": "Uses a test-only derived DuneServer subclass to access protected ShutdownWaitHandle; calls Stop, verifies handle signaled" },
-            { "name": "Stop_DisconnectsAllPeers", "purpose": "Verifies Stop calls DisconnectAll on the peer manager", "function": "Adds peer, calls Stop, verifies PeerDisconnected fired" },
-            { "name": "DisconnectPeer_DelegatesToPeerManager", "purpose": "Verifies DisconnectPeer calls PeerManager.DisconnectPeer", "function": "Calls DisconnectPeer, verifies peer disconnected" },
-            { "name": "AddPeerToSession_DelegatesToSessionManager", "purpose": "Verifies AddPeerToSession calls SessionManager.AddPeerToSession", "function": "Adds peer to session via facade, verifies peer in session" },
-            { "name": "RemovePeerFromSession_DelegatesToSessionManager", "purpose": "Verifies RemovePeerFromSession calls SessionManager.RemovePeerFromSession", "function": "Removes peer via facade, verifies peer removed from session" },
-            { "name": "MovePeer_DelegatesToSessionManager", "purpose": "Verifies MovePeer calls SessionManager.MovePeer", "function": "Moves peer via facade, verifies peer in new session" },
-            { "name": "GetSessionForPeer_DelegatesToSessionManager", "purpose": "Verifies GetSessionForPeer calls SessionManager.GetSessionForPeer", "function": "Calls facade method, verifies correct session returned" },
-            { "name": "GetSession_DelegatesToSessionManager", "purpose": "Verifies GetSession calls SessionManager.GetSession", "function": "Calls facade method, verifies correct session returned" },
-            { "name": "OnServerPeerConnected_CreatesManagedPeerAndWiresPipeline", "purpose": "Verifies peer connection creates DuneManagedPeer, adds to peer manager, fires PeerConnected event driving session assignment, WirePeer, correlator creation, callback wiring, and receive arm", "function": "Triggers OnPeerConnected, verifies all wiring steps completed in order" },
-            { "name": "OnServerPeerConnected_PeerLimit_Rejects", "purpose": "Verifies OnServerPeerConnected rejects connections when peer limit is reached", "function": "Sets MaxPeers=1, connects one peer, triggers second connection, verifies second peer connection disposed" },
-            { "name": "OnPeerConnectedWired_GuardsDisposedPeer", "purpose": "Verifies OnPeerConnected hook is not invoked if the peer disconnects during wiring", "function": "Triggers disconnect during WirePeerCallbacks, asserts OnPeerConnected was NOT invoked for disposed peer" },
-            { "name": "OnPeerDisconnectedWired_CleansUp", "purpose": "Verifies OnPeerDisconnectedWired removes peer from session and removes correlator", "function": "Triggers PeerDisconnected event, verifies RemovePeerFromSession and RemoveCorrelator called" },
-            { "name": "WirePeerCallbacks_CallbackChainedReceive", "purpose": "Verifies OnPacketReceived callback enqueues to pipeline and re-arms receive", "function": "Invokes callback, verifies EnqueueDeserialize and ArmReceive called" },
-            { "name": "WirePeerCallbacks_ReceiveFailedReArmsViaSupervisor", "purpose": "Verifies OnPacketReceiveFailed calls RequestReceiveArm for recoverable errors", "function": "Invokes callback with recoverable error, verifies RequestReceiveArm called" },
-            { "name": "WirePeerCallbacks_DisconnectedCleansUp", "purpose": "Verifies OnDisconnected unwires transport handlers, reads DisconnectReason from metadata, and calls RemovePeer — which fires PeerDisconnected driving session and correlator cleanup", "function": "Invokes disconnect callback, verifies transport unwired and RemovePeer called; verify PeerDisconnected event drives RemovePeerFromSession and RemoveCorrelator" },
-            { "name": "HandlePacket_ExtensionPoint", "purpose": "Verifies derived classes can override HandlePacket to intercept packets", "function": "Creates derived server overriding HandlePacket, sends packet, verifies override called" },
-            { "name": "HandlePacket_ReturnsFalse_InvokesHandler", "purpose": "Verifies HandlePacket returning false allows the registered handler to be invoked", "function": "Creates derived server with HandlePacket returning false, sends packet, verifies handler invoked" },
-            { "name": "EnqueueResponse_RoutesToPipeline", "purpose": "Verifies EnqueueResponse calls pipeline.EnqueueSerialize", "function": "Calls EnqueueResponse, verifies pipeline serialize channel receives packet" }
+            {
+              "name": "Constructor_WiresAllComponents",
+              "purpose": "Verifies constructor wiresAllComponents.",
+              "function": "Verify constructor via wiresAllComponents."
+            },
+            {
+              "name": "Constructor_CreatesDefaultSession",
+              "purpose": "Verifies constructor createsDefaultSession.",
+              "function": "Verify constructor via createsDefaultSession."
+            },
+            {
+              "name": "Constructor_MaxPeersZero_Throws",
+              "purpose": "Verifies constructor maxPeersZero; throws.",
+              "function": "Arrange: maxPeersZero; Act; Assert throws."
+            },
+            {
+              "name": "OnServerPeerConnected_AddsPeerToManagerAndSession",
+              "purpose": "Verifies onServerPeerConnected addsPeerToManagerAndSession.",
+              "function": "Verify onServerPeerConnected via addsPeerToManagerAndSession."
+            },
+            {
+              "name": "OnServerPeerConnected_RejectsWhenMaxPeersReached",
+              "purpose": "Verifies onServerPeerConnected rejectsWhenMaxPeersReached.",
+              "function": "Verify onServerPeerConnected via rejectsWhenMaxPeersReached."
+            },
+            {
+              "name": "OnServerPeerConnected_CreatesManagedPeer",
+              "purpose": "Verifies onServerPeerConnected createsManagedPeer.",
+              "function": "Verify onServerPeerConnected via createsManagedPeer."
+            },
+            {
+              "name": "OnServerPeerConnected_WiresPeerIntoPipeline",
+              "purpose": "Verifies onServerPeerConnected wiresPeerIntoPipeline.",
+              "function": "Verify onServerPeerConnected via wiresPeerIntoPipeline."
+            },
+            {
+              "name": "DisconnectPeer_RemovesFromSession",
+              "purpose": "Verifies disconnectPeer removesFromSession.",
+              "function": "Verify disconnectPeer via removesFromSession."
+            },
+            {
+              "name": "Dispose_CleansUpPeers",
+              "purpose": "Verifies dispose cleansUpPeers.",
+              "function": "Verify dispose via cleansUpPeers."
+            },
+            {
+              "name": "Dispose_Idempotent",
+              "purpose": "Verifies Dispose can be called multiple times without exception",
+              "function": "Calls Dispose twice, asserts no exception"
+            },
+            {
+              "name": "CreateSession_CreatesNewSession",
+              "purpose": "Verifies createSession createsNewSession.",
+              "function": "Verify createSession via createsNewSession."
+            },
+            {
+              "name": "DestroySession_RemovesSession",
+              "purpose": "Verifies Destroy removes session and decrements count",
+              "function": "Creates session, destroys it, asserts server.SessionManager.SessionCount=1 (default remains)"
+            },
+            {
+              "name": "AddPeerToSession_RoutesToSessionManager",
+              "purpose": "Verifies addPeerToSession routesToSessionManager.",
+              "function": "Verify addPeerToSession via routesToSessionManager."
+            },
+            {
+              "name": "RemovePeerFromSession_RemovesPeer",
+              "purpose": "Verifies RemovePeerFromSession removes peer from the session's own membership and clears mapping",
+              "function": "Adds peer to session, removes it, asserts peer removed and GetSessionForPeer returns null"
+            },
+            {
+              "name": "MovePeer_RoutesToSessionManager",
+              "purpose": "Verifies movePeer routesToSessionManager.",
+              "function": "Verify movePeer via routesToSessionManager."
+            },
+            {
+              "name": "GetSession_ReturnsSession",
+              "purpose": "Verifies getSession returnsSession.",
+              "function": "Verify getSession via returnsSession."
+            },
+            {
+              "name": "GetSessionForPeer_ReturnsSession",
+              "purpose": "Verifies getSessionForPeer returnsSession.",
+              "function": "Verify getSessionForPeer via returnsSession."
+            },
+            {
+              "name": "HandlePacket_ReturnsFalseByDefault",
+              "purpose": "Verifies handlePacket returnsFalseByDefault.",
+              "function": "Verify handlePacket via returnsFalseByDefault."
+            },
+            {
+              "name": "WirePeerCallbacks_WiresTransportEvents",
+              "purpose": "Verifies wirePeerCallbacks wiresTransportEvents.",
+              "function": "Verify wirePeerCallbacks via wiresTransportEvents."
+            },
+            {
+              "name": "SetupPeer_SynchronousPath_WithoutSetupThread",
+              "purpose": "Verifies setupPeer synchronousPath withoutSetupThread.",
+              "function": "Arrange: synchronousPath; Act; Assert withoutSetupThread."
+            },
+            {
+              "name": "SetupPeer_VirtualDispatch_AllowsOverride",
+              "purpose": "Verifies setupPeer virtualDispatch allowsOverride.",
+              "function": "Arrange: virtualDispatch; Act; Assert allowsOverride."
+            },
+            {
+              "name": "SetupPeer_WithStartPipeline_UsesChannel",
+              "purpose": "Verifies setupPeer withStartPipeline usesChannel.",
+              "function": "Arrange: withStartPipeline; Act; Assert usesChannel."
+            },
+            {
+              "name": "SetupThread_Dispose_WaitsForCompletion",
+              "purpose": "Verifies setupThread dispose; waitsForCompletion.",
+              "function": "Arrange: dispose; Act; Assert waitsForCompletion."
+            },
+            {
+              "name": "SetupThread_DisposeAfterStartPipeline_WaitsForSetupThread",
+              "purpose": "Verifies setupThread disposeAfterStartPipeline; waitsForSetupThread.",
+              "function": "Arrange: disposeAfterStartPipeline; Act; Assert waitsForSetupThread."
+            }
           ]
         },
         {
-          "name": "DuneManagedPeerServerIntegrationTests",
-          "category": "Server.PeerIntegration",
+          "name": "DuneSessionManagerTests",
+          "category": "Server.SessionManager",
           "tests": [
-            { "name": "EnqueueSend_ArmsSendDirectly", "purpose": "Verifies EnqueueSend calls ArmSend directly (callback-chained, no supervisor round-trip)", "function": "Creates wired peer, calls EnqueueSend, verifies ArmSend triggered (state transitions from Idle to InFlight)" },
-            { "name": "ArmReceive_CalledByPipelineOnReceive", "purpose": "Verifies pipeline OnPacketReceived callback calls ArmReceive", "function": "Simulates packet received, verifies ArmReceive called on managed peer" },
-            { "name": "SendLoop_SingleFlightViaCompareExchange", "purpose": "Verifies send loop respects transport single-flight contract via CompareExchange — only one send in-flight at a time", "function": "Mocks transport to track concurrent sends, calls ArmSend concurrently, verifies only one CompareExchange succeeds" },
-            { "name": "Send_RetriesTransientErrors", "purpose": "Verifies OnPacketSendFailed retries transient errors (SendAlreadyPending, PoolExhausted) with backoff up to MaxTransientRetries", "function": "Mocks transport to return transient error, verifies retry count increments and state transitions to Retrying" },
-            { "name": "Send_StopsOnTerminalError", "purpose": "Verifies OnPacketSendFailed releases segment and re-arms next on terminal error", "function": "Mocks transport to return terminal error, verifies segment released and ArmSend called for next" },
-            { "name": "Send_DrainsQueueOnDisconnect", "purpose": "Verifies send loop stops and remaining queue is drained when peer disconnects", "function": "Enqueues multiple items, disconnects peer, verifies all segments released" },
-            { "name": "Send_CancellationTokenStopsRetry", "purpose": "Verifies pipeline cancellation token stops pending retry backoff", "function": "Triggers transient retry, cancels token, verifies retry does not proceed" },
-            { "name": "ConfigurePipeline_BeforeEnqueueSend", "purpose": "Verifies ConfigurePipeline sets the cancellation token before any send/receive — EnqueueSend works without ConfigurePipeline but uses CancellationToken.None", "function": "Calls EnqueueSend before ConfigurePipeline, verifies send proceeds with default token" },
-            { "name": "Dispose_DrainsOutboundQueue", "purpose": "Verifies Dispose releases all queued segments", "function": "Enqueues items, disposes peer, verifies all segments released" },
-            { "name": "CorrelatorManager_WirePeer_SetsToken", "purpose": "Verifies CorrelatorManager.WirePeer calls ConfigurePipeline with the pipeline cancellation token", "function": "Calls WirePeer, verifies ConfigurePipeline invoked" },
-            { "name": "CorrelatorManager_GetOrCreateCorrelator_WiresExternalSend", "purpose": "Verifies GetOrCreateCorrelator creates correlator with ExternalSendCallback routing to EnqueueSerialize", "function": "Calls GetOrCreateCorrelator, invokes ExternalSendCallback, verifies EnqueueSerialize called" },
-            { "name": "CorrelatorManager_RemoveCorrelator_Disposes", "purpose": "Verifies RemoveCorrelator removes and disposes the correlator", "function": "Creates correlator, calls RemoveCorrelator, asserts disposed" },
-            { "name": "CorrelatorManager_CleanupAllCorrelators_ConnectionLost", "purpose": "Verifies CleanupAllCorrelators calls OnConnectionLost and Dispose on each correlator", "function": "Adds correlators, calls CleanupAllCorrelators, verifies all pending requests failed with ConnectionLost" }
+            {
+              "name": "Constructor_NullPeerManager_ThrowsArgumentNullException",
+              "purpose": "Verifies constructor throws when peerManager is null",
+              "function": "Calls new DuneSessionManager(null), asserts ArgumentNullException"
+            },
+            {
+              "name": "Create_FiresSessionCreated",
+              "purpose": "Verifies Create adds session and fires SessionCreated",
+              "function": "Calls Create, asserts SessionCreated fired and session returned"
+            },
+            {
+              "name": "Destroy_RemovesSession",
+              "purpose": "Verifies Destroy removes session from manager and clears peer mappings",
+              "function": "Creates session, adds peer, destroys it, asserts GetSession returns null and GetSessionForPeer returns null"
+            },
+            {
+              "name": "Destroy_NonExistent_NoOp",
+              "purpose": "Verifies Destroy with non-existent session ID does not throw",
+              "function": "Calls Destroy with random GUID, asserts no exception"
+            },
+            {
+              "name": "Destroy_FiresSessionDestroyed",
+              "purpose": "Verifies Destroy fires SessionDestroyed event outside the lock",
+              "function": "Subscribes to SessionDestroyed, destroys session, verifies event fired"
+            },
+            {
+              "name": "AddPeerToSession_AddsPeer",
+              "purpose": "Verifies AddPeerToSession adds peer to session and updates reverse mapping",
+              "function": "Creates session, adds peer, asserts peer in session and GetSessionForPeer returns session"
+            },
+            {
+              "name": "AddPeerToSession_MoveFromOtherSession",
+              "purpose": "Verifies AddPeerToSession moves peer from old session and fires PeerMoved",
+              "function": "Adds peer to session A, then to session B, asserts moved and PeerMoved fired"
+            },
+            {
+              "name": "AddPeerToSession_PeerNotFound_NoOp",
+              "purpose": "Verifies AddPeerToSession with unknown peer ID does nothing",
+              "function": "Calls AddPeerToSession with random GUID, asserts no exception"
+            },
+            {
+              "name": "RemovePeerFromSession_RemovesPeer",
+              "purpose": "Verifies RemovePeerFromSession removes peer from the session's own membership and clears mapping",
+              "function": "Adds peer to session, removes it, asserts peer removed and GetSessionForPeer returns null"
+            },
+            {
+              "name": "MovePeer_MovesPeer",
+              "purpose": "Verifies MovePeer moves peer between sessions and fires PeerMoved",
+              "function": "Adds peer to session A, moves to B, asserts moved and PeerMoved fired with correct sessions"
+            },
+            {
+              "name": "GetSessionForPeer_Unmapped",
+              "purpose": "Verifies GetSessionForPeer returns null for peer not in any session",
+              "function": "Calls GetSessionForPeer with random GUID, asserts null"
+            },
+            {
+              "name": "GetSession_ReturnsSessionById",
+              "purpose": "Verifies GetSession returns correct session by ID",
+              "function": "Creates session, calls GetSession with ID, asserts correct session; unknown ID returns null"
+            },
+            {
+              "name": "GetSessionByName_ReturnsCorrectSession",
+              "purpose": "Verifies GetSessionByName finds session by name",
+              "function": "Creates sessions with different names, searches by name, asserts correct session"
+            },
+            {
+              "name": "GetSessionByName_ReturnsNullForUnknown",
+              "purpose": "Verifies GetSessionByName returns null for unknown name",
+              "function": "Searches for non-existent name, asserts null"
+            },
+            {
+              "name": "Sessions_IterationDuringMutationIsSafe",
+              "purpose": "Verifies the Sessions collection enumerates without throwing under concurrent create/destroy",
+              "function": "Iterates Sessions while concurrently creating/destroying sessions; asserts enumeration completes and yielded sessions are members at moment of access (live view, not a snapshot)"
+            },
+            {
+              "name": "SessionCount_ReflectsActualCount",
+              "purpose": "Verifies SessionCount matches number of sessions",
+              "function": "Creates multiple sessions, asserts count increments correctly"
+            },
+            {
+              "name": "PeerMovedEvent_FiredOnMove",
+              "purpose": "Verifies PeerMoved fires with peer, old session, new session",
+              "function": "Moves peer, verifies event args correct"
+            },
+            {
+              "name": "SessionCreatedEvent_FiredOnCreate",
+              "purpose": "Verifies SessionCreated event fires with new session",
+              "function": "Subscribes to SessionCreated, creates session, verifies event fired"
+            },
+            {
+              "name": "SessionDestroyedEvent_FiredOnDestroy",
+              "purpose": "Verifies SessionDestroyed event fires when session destroyed",
+              "function": "Subscribes to SessionDestroyed, destroys session, verifies event fired"
+            },
+            {
+              "name": "Dispose_ClearsAllSessions",
+              "purpose": "Verifies Dispose destroys all sessions and clears collections",
+              "function": "Creates sessions, disposes manager, asserts Sessions empty and _peerToSession cleared"
+            },
+            {
+              "name": "ConcurrentSessionOperations_NoExceptions",
+              "purpose": "Verifies thread-safety under concurrent session create/destroy/peer operations",
+              "function": "Runs parallel tasks creating/destroying sessions and moving peers"
+            }
+          ]
+        },
+        {
+          "name": "DuneSessionTests",
+          "category": "Server.Session",
+          "tests": [
+            {
+              "name": "Constructor_Defaults",
+              "purpose": "Verifies constructor sets name, Created state, empty peers, non-empty metadata, unique SessionId",
+              "function": "Creates session, asserts all default values"
+            },
+            {
+              "name": "Destroy_FiresSessionDestroyedOnce_AndClearsPeers",
+              "purpose": "Verifies destroy andClearsPeers; firesSessionDestroyedOnce.",
+              "function": "Arrange: firesSessionDestroyedOnce; Act; Assert andClearsPeers."
+            },
+            {
+              "name": "Destroy_IsIdempotent_FiresOnce",
+              "purpose": "Verifies destroy isIdempotent; firesOnce.",
+              "function": "Arrange: isIdempotent; Act; Assert firesOnce."
+            },
+            {
+              "name": "Dispose_CallsDestroy_FiresSessionDestroyed",
+              "purpose": "Verifies dispose callsDestroy; firesSessionDestroyed.",
+              "function": "Arrange: callsDestroy; Act; Assert firesSessionDestroyed."
+            },
+            {
+              "name": "AddPeer_FiresPeerJoined",
+              "purpose": "Verifies AddPeer adds peer and fires PeerJoined",
+              "function": "Adds peer, asserts peer in session and PeerJoined fired with correct peer"
+            },
+            {
+              "name": "AddPeer_Duplicate_NoSecondFire",
+              "purpose": "Verifies adding same peer twice only fires PeerJoined once",
+              "function": "Adds same peer twice, asserts PeerJoined fired once and PeerCount=1"
+            },
+            {
+              "name": "RemovePeer_Success_FiresPeerLeft",
+              "purpose": "Verifies removePeer success; firesPeerLeft.",
+              "function": "Arrange: success; Act; Assert firesPeerLeft."
+            },
+            {
+              "name": "RemovePeer_NotMember_NoFire",
+              "purpose": "Verifies removePeer notMember; noFire.",
+              "function": "Arrange: notMember; Act; Assert noFire."
+            },
+            {
+              "name": "ContainsPeer_ReturnsTrueForMember",
+              "purpose": "Verifies ContainsPeer returns true for peer in session",
+              "function": "Adds peer, calls ContainsPeer, asserts true"
+            },
+            {
+              "name": "ContainsPeer_ReturnsFalseForNonMember",
+              "purpose": "Verifies ContainsPeer returns false for peer not in session",
+              "function": "Calls ContainsPeer with random GUID, asserts false"
+            },
+            {
+              "name": "PeerCount_ReflectsActualCount",
+              "purpose": "Verifies PeerCount matches actual number of peers",
+              "function": "Adds/removes peers, asserts PeerCount matches"
+            },
+            {
+              "name": "Peers_IterationSafeUnderConcurrentMutation",
+              "purpose": "Verifies peers iterationSafeUnderConcurrentMutation.",
+              "function": "Verify peers via iterationSafeUnderConcurrentMutation."
+            },
+            {
+              "name": "R8_SessionDestroyedReentersManager_DoesNotDeadlock",
+              "purpose": "Verifies r8 sessionDestroyedReentersManager doesNotDeadlock.",
+              "function": "Arrange: sessionDestroyedReentersManager; Act; Assert doesNotDeadlock."
+            }
+          ]
+        },
+        {
+          "name": "PipelineIntegrationTests",
+          "category": "Server.Integration",
+          "tests": [
+            {
+              "name": "FullReceivePath_ProcessInbound_RoutesToProcessChannel",
+              "purpose": "Verifies fullReceivePath processInbound routesToProcessChannel.",
+              "function": "Arrange: processInbound; Act; Assert routesToProcessChannel."
+            },
+            {
+              "name": "FullReceivePath_ProcessPacket_CallsHandlerForNonCorrelated",
+              "purpose": "Verifies fullReceivePath processPacket callsHandlerForNonCorrelated.",
+              "function": "Arrange: processPacket; Act; Assert callsHandlerForNonCorrelated."
+            },
+            {
+              "name": "FullSendPath_ProcessOutbound_SerializesAndEnqueues",
+              "purpose": "Verifies fullSendPath processOutbound serializesAndEnqueues.",
+              "function": "Arrange: processOutbound; Act; Assert serializesAndEnqueues."
+            },
+            {
+              "name": "FullReceivePath_CorrelatedPacketWithCorrelator_RoutesToCorrelatorNotHandler",
+              "purpose": "Verifies fullReceivePath correlatedPacketWithCorrelator routesToCorrelatorNotHandler.",
+              "function": "Arrange: correlatedPacketWithCorrelator; Act; Assert routesToCorrelatorNotHandler."
+            },
+            {
+              "name": "FullReceivePath_NonCorrelatedPacketWithCorrelator_RoutesToHandler",
+              "purpose": "Verifies fullReceivePath nonCorrelatedPacketWithCorrelator routesToHandler.",
+              "function": "Arrange: nonCorrelatedPacketWithCorrelator; Act; Assert routesToHandler."
+            },
+            {
+              "name": "FullReceivePath_PacketHandlerIntercepts_SkipsNormalHandler",
+              "purpose": "Verifies fullReceivePath packetHandlerIntercepts skipsNormalHandler.",
+              "function": "Arrange: packetHandlerIntercepts; Act; Assert skipsNormalHandler."
+            },
+            {
+              "name": "FullReceivePath_CorrelatedPacketWithoutCorrelator_FallsThroughToHandler",
+              "purpose": "Verifies fullReceivePath correlatedPacketWithoutCorrelator fallsThroughToHandler.",
+              "function": "Arrange: correlatedPacketWithoutCorrelator; Act; Assert fallsThroughToHandler."
+            },
+            {
+              "name": "FullCrossStage_DeserializeThroughHandler_CompleteFlow",
+              "purpose": "Verifies fullCrossStage deserializeThroughHandler completeFlow.",
+              "function": "Arrange: deserializeThroughHandler; Act; Assert completeFlow."
+            }
+          ]
+        },
+        {
+          "name": "ServerWiringTests",
+          "category": "Server.Wiring",
+          "tests": [
+            {
+              "name": "SetupPeer_VisiblePeerIsWired",
+              "purpose": "Verifies setupPeer visiblePeerIsWired.",
+              "function": "Verify setupPeer via visiblePeerIsWired."
+            },
+            {
+              "name": "OnServerPeerConnected_VisiblePeerIsWired",
+              "purpose": "Verifies onServerPeerConnected visiblePeerIsWired.",
+              "function": "Verify onServerPeerConnected via visiblePeerIsWired."
+            },
+            {
+              "name": "SetupPeer_PeerAlreadyDisconnected_DisposesWithoutVisibility",
+              "purpose": "Verifies setupPeer peerAlreadyDisconnected; disposesWithoutVisibility.",
+              "function": "Arrange: peerAlreadyDisconnected; Act; Assert disposesWithoutVisibility."
+            },
+            {
+              "name": "SetupPeer_AfterStop_DisposesWithoutVisibility",
+              "purpose": "Verifies setupPeer afterStop; disposesWithoutVisibility.",
+              "function": "Arrange: afterStop; Act; Assert disposesWithoutVisibility."
+            },
+            {
+              "name": "SetupPeer_RemoteDisconnect_HandlerTearsDownAndFiresDisconnected",
+              "purpose": "Verifies a peer announced during setup is torn down by the transport receive-failed handler (not a SetupPeer re-check) when the peer's transport reports a remote close: removed from the peer manager and session, PeerDisconnected fired, peer disposed.",
+              "function": "Arrange: connected peer with mock transport; Act: SetupPeerForTest then raise the transport's OnPacketReceiveFailed(SocketDisconnected); Assert: announced once, then GetPeer null + session clean + PeerDisconnected once + peer disposed once."
+            },
+            {
+              "name": "SetupPeer_HardReset_EndToEnd_PeerIsCleanedUp",
+              "purpose": "End-to-end hard reset on the real production path (no mock stands in for the fix): a real Connection over a real loopback socket pair, a real Peer/DuneManagedPeer, registered on a real server. Forcing an RST (not a FIN) makes the peer's transport report SocketError, and the server's receive-failed handler then tears the peer down — verifying the whole chain cleans a hard-reset peer up.",
+              "function": "Arrange: real socket pair + real Connection + real Peer/DuneManagedPeer; Act: SetupPeerForTest, then force an RST (client sends, far end closes with unread data) and poll; Assert: GetPeer null + session clean + PeerDisconnected exactly once."
+            },
+            {
+              "name": "GracefulClose_TransportReport_TearsDownPeerWithRemoteDisconnect",
+              "purpose": "Verifies the re-driven teardown on a real loopback graceful close: the peer's transport SocketDisconnected report runs the full per-peer cleanup — removed from the manager and the session, exactly one PeerDisconnected with RemoteDisconnect, managed peer disposed.",
+              "function": "Arrange: real loopback socket pair, real Connection/Peer/DuneManagedPeer registered via SetupPeerForTest; Act: client side Shutdown+Close (clean FIN) and poll; Assert: GetPeer null, session clean, PeerDisconnected exactly once with RemoteDisconnect, managed peer disposed."
+            },
+            {
+              "name": "HardReset_TransportReport_TearsDownPeerWithRemoteDisconnect",
+              "purpose": "Verifies the re-driven teardown on a real loopback hard reset (RST): the peer's transport SocketError report runs the same cleanup as a graceful close — removed from the manager and the session, exactly one PeerDisconnected with RemoteDisconnect, managed peer disposed.",
+              "function": "Arrange: real loopback socket pair, real Connection/Peer/DuneManagedPeer registered via SetupPeerForTest; Act: force an RST (the server's own socket sends unread bytes, far end closes) and poll; Assert: GetPeer null, session clean, PeerDisconnected exactly once with RemoteDisconnect, managed peer disposed."
+            },
+            {
+              "name": "OnServerPeerConnected_MaxPeersCountsQueuedPeers",
+              "purpose": "Verifies onServerPeerConnected maxPeersCountsQueuedPeers.",
+              "function": "Verify onServerPeerConnected via maxPeersCountsQueuedPeers."
+            },
+            {
+              "name": "OnServerPeerConnected_ChannelFull_DisposesManagedPeer",
+              "purpose": "Verifies onServerPeerConnected channelFull; disposesManagedPeer.",
+              "function": "Arrange: channelFull; Act; Assert disposesManagedPeer."
+            }
+          ]
+        },
+        {
+          "name": "SweepCadenceTests",
+          "category": "Server.Sweep",
+          "tests": [
+            {
+              "name": "RunLoop_IdleChannel_PendingRequestTimesOutWithoutAnyTraffic",
+              "purpose": "Verifies runLoop idleChannel pendingRequestTimesOutWithoutAnyTraffic.",
+              "function": "Arrange: idleChannel; Act; Assert pendingRequestTimesOutWithoutAnyTraffic."
+            },
+            {
+              "name": "RunLoop_ContinuousTraffic_PendingRequestStillTimesOut",
+              "purpose": "Verifies runLoop continuousTraffic pendingRequestStillTimesOut.",
+              "function": "Arrange: continuousTraffic; Act; Assert pendingRequestStillTimesOut."
+            }
           ]
         }
       ]

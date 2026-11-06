@@ -9,24 +9,24 @@ namespace DuneServer
 {
     public partial class DuneServerPipeline
     {
-        /// <summary>
-        /// Processing thread: dequeues deserialized packets, executes business logic, enqueues
-        /// responses to the serialize channel. Also sweeps correlator timeouts periodically.
-        /// </summary>
         internal static class ProcessingStage
         {
             public static async Task RunLoop(DuneServerPipeline owner, CancellationToken token)
             {
                 var reader = owner._processChannel.Reader;
-                var timeoutCheckInterval = TimeSpan.FromMilliseconds(100);
-                var lastTimeoutCheck = DateTime.UtcNow;
+                var sweepInterval = TimeSpan.FromMilliseconds(100);
+                var lastSweep = DateTime.UtcNow;
 
-                while (!token.IsCancellationRequested)
+                try
                 {
-                    try
+                    while (!token.IsCancellationRequested)
                     {
-                        if (await reader.WaitToReadAsync(token).ConfigureAwait(false))
+                        try
                         {
+                            var readTask = reader.WaitToReadAsync(token).AsTask();
+                            var delayTask = Task.Delay(sweepInterval, token);
+                            var winner = await Task.WhenAny(readTask, delayTask).ConfigureAwait(false);
+
                             while (reader.TryRead(out var item))
                             {
                                 var peerId = item.Item1;
@@ -34,39 +34,38 @@ namespace DuneServer
                                 var handler = item.Item3;
                                 ProcessPacket(owner, peerId, packet, handler);
                             }
-                        }
 
-                        // Periodic timeout processing for all correlators
-                        var now = DateTime.UtcNow;
-                        if (now - lastTimeoutCheck >= timeoutCheckInterval)
-                        {
-                            lastTimeoutCheck = now;
-                            var nowOffset = new DateTimeOffset(now);
-                            owner._correlatorManager.SweepTimeouts(nowOffset);
+                            var now = DateTime.UtcNow;
+                            if (now - lastSweep >= sweepInterval)
+                            {
+                                lastSweep = now;
+                                owner._correlatorManager.SweepTimeouts(new DateTimeOffset(now));
+                            }
+
+                            if (winner == readTask && readTask.IsCompletedSuccessfully && !readTask.Result)
+                                break;
                         }
-                    }
-                    catch (OperationCanceledException)
-                    {
-                        break;
-                    }
-                    catch (Exception ex)
-                    {
-                        owner.LogPipelineError("ProcessingLoop", Guid.Empty, ex);
+                        catch (OperationCanceledException)
+                        {
+                            break;
+                        }
+                        catch (Exception ex)
+                        {
+                            owner.LogPipelineError("ProcessingLoop", Guid.Empty, ex);
+                        }
                     }
                 }
-
-                // Drain remaining
-                while (reader.TryRead(out var item)) { /* packet dropped */ }
+                finally
+                {
+                    // Runs on every exit path, including an unexpected fault. (Items are
+                    // packets, not segments — nothing to release, but the drain keeps the
+                    // channel empty for whatever reads it next.)
+                    while (reader.TryRead(out var item)) { }
+                }
             }
 
-            /// <summary>
-            /// Routes a deserialized packet: extension point, correlator lookup, then registered handler.
-            /// Correlated packets with no correlator fall through to the handler (instead of being swallowed).
-            /// </summary>
             internal static void ProcessPacket(DuneServerPipeline owner, Guid peerId, IPacket packet, Action<IPacket> handler)
             {
-                // Extension point: derived server classes can intercept packets before
-                // correlator lookup and handler invocation
                 if (owner._packetHandler != null && owner._packetHandler(peerId, packet))
                     return;
 
@@ -76,9 +75,8 @@ namespace DuneServer
                     if (correlator != null)
                     {
                         correlator.OnResponse(correlatedPacket);
-                        return; // consumed by correlator — skip the normal handler
+                        return; 
                     }
-                    // No correlator available (e.g., peer disconnecting) — fall through to handler
                 }
 
                 try

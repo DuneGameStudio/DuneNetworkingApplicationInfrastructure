@@ -3,6 +3,9 @@ using System.Threading;
 using System.Threading.Channels;
 using System.Threading.Tasks;
 using DuneApplication.Peer;
+using DuneApplication.Pipeline;
+using DuneApplication.RequestResponse;
+using DuneApplication.RequestResponse.Interfaces;
 using DunePresentation.Packet.Interfaces;
 using DuneTransport.BufferManager;
 
@@ -10,62 +13,67 @@ namespace DuneServer
 {
     public partial class DuneServerPipeline
     {
-        /// <summary>
-        /// Serialization thread: handles both inbound (decrypt/deserialize) and outbound
-        /// (serialize/encrypt). Inbound → ProcessChannel. Outbound → per-peer send queue via
-        /// <see cref="DuneManagedPeer.EnqueueSend"/>, which wakes the supervisor to start the
-        /// peer's send loop.
-        /// </summary>
         internal static class SerializationStage
         {
-            public static async Task RunLoop(DuneServerPipeline owner, CancellationToken token)
+            public static async Task InboundLoop(DuneServerPipeline owner, CancellationToken token)
             {
-                var deserializeReader = owner._deserializeChannel.Reader;
-                var serializeReader = owner._serializeChannel.Reader;
-
-                while (!token.IsCancellationRequested)
+                var reader = owner._deserializeChannel.Reader;
+                try
                 {
-                    try
+                    while (true)
                     {
-                        // Wait for data on either channel
-                        var inboundTask = deserializeReader.WaitToReadAsync(token).AsTask();
-                        var outboundTask = serializeReader.WaitToReadAsync(token).AsTask();
-
-                        await Task.WhenAny(inboundTask, outboundTask).ConfigureAwait(false);
-
-                        // Drain both channels — TryRead is non-blocking and returns false if empty.
-                        bool gotInbound = false;
-                        bool gotOutbound = false;
-
-                        while (deserializeReader.TryRead(out var inItem))
+                        try
                         {
-                            gotInbound = true;
-                            ProcessInbound(owner, inItem.Item1, inItem.Item2);
+                            if (!await reader.WaitToReadAsync(token).ConfigureAwait(false))
+                                break;
+                            while (reader.TryRead(out var item))
+                            {
+                                ProcessInbound(owner, item.Item1, item.Item2);
+                            }
                         }
-
-                        while (serializeReader.TryRead(out var outItem))
+                        catch (OperationCanceledException)
                         {
-                            gotOutbound = true;
-                            ProcessOutbound(owner, outItem.Item1, outItem.Item2);
-                        }
-
-                        // If both returned nothing, channels are likely completed — avoid a tight spin.
-                        if (!gotInbound && !gotOutbound)
                             break;
-                    }
-                    catch (OperationCanceledException)
-                    {
-                        break;
-                    }
-                    catch (Exception ex)
-                    {
-                        owner.LogPipelineError("SerializationLoop", Guid.Empty, ex);
+                        }
                     }
                 }
+                finally
+                {
+                    // Runs on every exit path, including an unexpected fault: each queued
+                    // segment owns pooled memory released here.
+                    DrainInbound(owner);
+                }
+            }
 
-                // Drain remaining items
-                DrainInbound(owner);
-                DrainOutbound(owner);
+            public static async Task OutboundLoop(DuneServerPipeline owner, CancellationToken token)
+            {
+                var reader = owner._serializeChannel.Reader;
+                try
+                {
+                    while (true)
+                    {
+                        try
+                        {
+                            if (!await reader.WaitToReadAsync(token).ConfigureAwait(false))
+                                break;
+                            while (reader.TryRead(out var item))
+                            {
+                                ProcessOutbound(owner, item.Item1, item.Item2);
+                            }
+                        }
+                        catch (OperationCanceledException)
+                        {
+                            break;
+                        }
+                    }
+                }
+                finally
+                {
+                    // Runs on every exit path, including an unexpected fault. (Outbound
+                    // items are packets, not segments — nothing to release, but the
+                    // symmetry keeps the drain contract explicit.)
+                    DrainOutbound(owner);
+                }
             }
 
             internal static void ProcessInbound(DuneServerPipeline owner, Guid peerId, Segment segment)
@@ -74,23 +82,33 @@ namespace DuneServer
                 if (peer == null || !peer.IsConnected)
                 {
                     segment.Release();
+                    owner.RaisePacketDropped(new PacketDropInfo(peerId, null, PacketDropDirection.Inbound, PacketDropReason.PeerUnavailable));
                     return;
                 }
 
                 try
                 {
-                    var result = peer.Peer.DecryptAndDeserialize(segment);
+                    var (result, _) = peer.Peer.DecryptAndDeserialize(segment);
                     if (result.HasValue)
                     {
                         var packet = result.Value.Packet;
                         var handler = result.Value.Handler;
-                        owner._processChannel.Writer.TryWrite(new ValueTuple<Guid, IPacket, Action<IPacket>>(peerId, packet, handler));
+                        if (owner._processChannel.Writer.TryWrite(new ValueTuple<Guid, IPacket, Action<IPacket>>(peerId, packet, handler)))
+                        {
+                        }
+                        else
+                        {
+                            if (packet is ICorrelatedPacket correlated)
+                                owner._correlatorManager.TryGetCorrelator(peerId)?.FailPending(correlated.CorrelationId, CorrelationFailureReason.ReceiveDropped);
+                            owner.RaisePacketDropped(new PacketDropInfo(peerId, packet, PacketDropDirection.Inbound, PacketDropReason.QueueFull));
+                        }
                     }
                 }
                 catch (Exception ex)
                 {
                     segment.Release();
                     owner.LogPipelineError("ProcessInbound", peerId, ex);
+                    owner.RaisePacketDropped(new PacketDropInfo(peerId, null, PacketDropDirection.Inbound, PacketDropReason.DecryptFailed));
                 }
             }
 
@@ -98,34 +116,47 @@ namespace DuneServer
             {
                 var peer = owner._peerManager.GetPeer(peerId);
                 if (peer == null || !peer.IsConnected)
+                {
+                    owner.RaisePacketDropped(new PacketDropInfo(peerId, packet, PacketDropDirection.Outbound, PacketDropReason.PeerUnavailable));
                     return;
+                }
 
                 try
                 {
-                    var segment = peer.Peer.SerializeAndEncrypt(packet);
-                    if (segment.SegmentIndex != 0)
+                    var (segment, _) = peer.Peer.SerializeAndEncrypt(packet);
+                    if (segment == null)
                     {
-                        // Route into the peer's per-peer send queue. EnqueueSend wakes the supervisor
-                        // (via the injected notify callback) to start the send loop if it's idle.
-                        peer.EnqueueSend(packet, segment, packet.PacketSize);
+                        if (packet is ICorrelatedPacket correlated)
+                            owner._correlatorManager.TryGetCorrelator(peerId)?.FailPending(correlated.CorrelationId, CorrelationFailureReason.SerializationError);
+                        owner.RaisePacketDropped(new PacketDropInfo(peerId, packet, PacketDropDirection.Outbound, PacketDropReason.SerializeFailed));
+                        return;
                     }
-                    // On serialize failure, Peer.OnSerializeFailed fires; segment already released.
+                    if (!peer.EnqueueSend(packet, segment.Value, packet.PacketSize))
+                    {
+                        if (packet is ICorrelatedPacket correlated)
+                            owner._correlatorManager.TryGetCorrelator(peerId)?.FailPending(correlated.CorrelationId, CorrelationFailureReason.SendDropped);
+                        owner.RaisePacketDropped(new PacketDropInfo(peerId, packet, PacketDropDirection.Outbound,
+                        peer.IsConnected ? PacketDropReason.QueueFull : PacketDropReason.PeerUnavailable));
+                        return;
+                    }
                 }
                 catch (Exception ex)
                 {
                     owner.LogPipelineError("ProcessOutbound", peerId, ex);
+                    owner.RaisePacketDropped(new PacketDropInfo(peerId, packet, PacketDropDirection.Outbound, PacketDropReason.SerializeFailed));
                 }
             }
 
             private static void DrainInbound(DuneServerPipeline owner)
             {
                 while (owner._deserializeChannel.Reader.TryRead(out var item))
+                {
                     item.Item2.Release();
+                }
             }
 
             private static void DrainOutbound(DuneServerPipeline owner)
             {
-                // Outbound packets have no segment yet (serialization was never attempted); nothing to release.
                 while (owner._serializeChannel.Reader.TryRead(out var _)) { }
             }
         }

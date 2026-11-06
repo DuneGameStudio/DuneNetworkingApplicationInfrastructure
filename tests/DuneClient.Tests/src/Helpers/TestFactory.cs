@@ -13,14 +13,9 @@ using Moq;
 
 namespace DuneTestingHelpers
 {
-    /// <summary>
-    /// Factory methods for creating pre-configured mocks used across client test classes.
-    /// </summary>
     public static class TestFactory
     {
-        // ── IPeer ──────────────────────────────────────────────────────────
 
-        /// <summary>Creates a mock IPeer with a mock IConnection and ITransport.</summary>
         public static Mock<IPeer> CreateMockPeer(bool connected = true)
         {
             var transport = CreateMockTransport(connected);
@@ -31,18 +26,15 @@ namespace DuneTestingHelpers
             return mock;
         }
 
-        /// <summary>Creates a mock IPeer configured for serialization.</summary>
         public static Mock<IPeer> CreateMockPeerWithSerialization(bool connected = true)
         {
             var peer = CreateMockPeer(connected);
             var segment = CreateSegment(new byte[256]);
-            peer.Setup(p => p.SerializeAndEncrypt(It.IsAny<IPacket>())).Returns(segment);
+            peer.Setup(p => p.SerializeAndEncrypt(It.IsAny<IPacket>())).Returns((segment, default(DunePresentation.Packet.PacketError)));
             return peer;
         }
 
-        // ── IConnection ───────────────────────────────────────────────────
 
-        /// <summary>Creates a mock IConnection with a mock ITransport.</summary>
         public static Mock<IConnection> CreateMockConnection(ITransport? transport = null)
         {
             var mock = new Mock<IConnection>();
@@ -52,9 +44,7 @@ namespace DuneTestingHelpers
             return mock;
         }
 
-        // ── ITransport ────────────────────────────────────────────────────
 
-        /// <summary>Creates a mock ITransport with default behavior.</summary>
         public static Mock<ITransport> CreateMockTransport(bool connected = true)
         {
             var mock = new Mock<ITransport>();
@@ -68,9 +58,7 @@ namespace DuneTestingHelpers
             return mock;
         }
 
-        // ── Segment ───────────────────────────────────────────────────────
 
-        /// <summary>Creates a real Segment from raw bytes with a release tracker.</summary>
         public static Segment CreateSegment(byte[] data, bool[] tracker, int segmentIndex = 1)
         {
             var memory = new Memory<byte>(data);
@@ -78,16 +66,13 @@ namespace DuneTestingHelpers
             return new Segment(segmentIndex, memory, callback);
         }
 
-        /// <summary>Creates a real Segment from raw bytes without a release tracker.</summary>
         public static Segment CreateSegment(byte[] data, int segmentIndex = 1)
         {
             var memory = new Memory<byte>(data);
             return new Segment(segmentIndex, memory, null!);
         }
 
-        // ── IPacket ───────────────────────────────────────────────────────
 
-        /// <summary>Creates a mock IPacket with the given PacketId.</summary>
         public static Mock<IPacket> CreateMockPacket(ushort packetId = 1)
         {
             var mock = new Mock<IPacket>();
@@ -95,9 +80,7 @@ namespace DuneTestingHelpers
             return mock;
         }
 
-        // ── IManagedPeer ──────────────────────────────────────────────────
 
-        /// <summary>Creates a mock IManagedPeer with default behavior.</summary>
         public static Mock<IManagedPeer> CreateMockManagedPeer(bool connected = true)
         {
             var mock = new Mock<IManagedPeer>();
@@ -111,9 +94,7 @@ namespace DuneTestingHelpers
             return mock;
         }
 
-        // ── DuneManagedPeer ───────────────────────────────────────────────
 
-        /// <summary>Creates a real DuneManagedPeer with a mock IPeer.</summary>
         public static DuneManagedPeer CreateManagedPeer(bool connected = true)
         {
             var mockPeer = CreateMockPeer(connected);

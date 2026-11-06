@@ -2,6 +2,7 @@ using System;
 using System.Collections.Generic;
 using System.Reflection;
 using System.Threading;
+using System.Threading.Tasks;
 using DuneApplication.Peer;
 using DuneApplication.Peer.Interfaces;
 using DuneApplication.RequestResponse;
@@ -9,75 +10,63 @@ using DuneApplication.RequestResponse.Interfaces;
 using DunePresentation.Packet;
 using DunePresentation.Packet.Interfaces;
 using DuneServer;
+using DuneTransport.BufferManager;
 using DuneTestingHelpers;
 using Moq;
 using Xunit;
 
 namespace DuneServer.Tests
 {
-    /// <summary>
-    /// Tests for <see cref="DuneCorrelatorManager"/> — the extracted correlator management entity.
-    /// Tests the manager directly (via InternalsVisibleTo) rather than through the pipeline.
-    /// </summary>
     public class DuneCorrelatorManagerTests
     {
 
-        // ── Factory helper ────────────────────────────────────────────────
 
         private DuneCorrelatorManager CreateManager(
             CancellationTokenSource? cts = null,
             IPeerManager? peerManager = null,
-            Action<Guid, IPacket>? enqueueCallback = null)
+            Func<Guid, IPacket, CorrelationFailureReason?>? enqueueCallback = null)
         {
             return new DuneCorrelatorManager(
                 cts ?? new CancellationTokenSource(),
                 peerManager ?? new DunePeerManager(),
-                enqueueCallback ?? ((_, _) => { }));
+                enqueueCallback ?? ((_, _) => null));
         }
 
-        // ── Constructor null-guards ───────────────────────────────────────
 
         [Fact]
         public void Constructor_NullShutdownCts_Throws()
         {
-            // Act + Assert — call constructor directly (not through helper which coalesces nulls)
             var ex = Assert.Throws<ArgumentNullException>(() =>
-                new DuneCorrelatorManager(null!, new DunePeerManager(), (_, _) => { }));
+                new DuneCorrelatorManager(null!, new DunePeerManager(), (_, _) => null));
             Assert.Equal("shutdownCts", ex.ParamName);
         }
 
         [Fact]
         public void Constructor_NullPeerManager_Throws()
         {
-            // Act + Assert
             var ex = Assert.Throws<ArgumentNullException>(() =>
-                new DuneCorrelatorManager(new CancellationTokenSource(), null!, (_, _) => { }));
+                new DuneCorrelatorManager(new CancellationTokenSource(), null!, (_, _) => null));
             Assert.Equal("peerManager", ex.ParamName);
         }
 
         [Fact]
         public void Constructor_NullEnqueueCallback_Throws()
         {
-            // Act + Assert
             var ex = Assert.Throws<ArgumentNullException>(() =>
                 new DuneCorrelatorManager(new CancellationTokenSource(), new DunePeerManager(), null!));
             Assert.Equal("enqueueSerialize", ex.ParamName);
         }
 
-        // ── WirePeer ──────────────────────────────────────────────────────
 
         [Fact]
         public void WirePeer_ConfiguresPeerWithShutdownToken()
         {
-            // Arrange
             var cts = new CancellationTokenSource();
             var manager = CreateManager(cts: cts);
             var peer = TestFactory.CreateManagedPeer();
 
-            // Act
             manager.WirePeer(peer);
 
-            // Assert — the managed peer's _pipelineToken should match the CTS token
             var peerTokenField = peer.GetType().GetField("_pipelineToken", BindingFlags.NonPublic | BindingFlags.Instance);
             Assert.NotNull(peerTokenField);
 
@@ -88,12 +77,10 @@ namespace DuneServer.Tests
             Assert.Equal(cts.Token, peerToken);
         }
 
-        // ── GetOrCreateCorrelator ─────────────────────────────────────────
 
         [Fact]
         public void GetOrCreateCorrelator_CreatesAndCachesCorrelator()
         {
-            // Arrange
             var cts = new CancellationTokenSource();
             var peerManager = new DunePeerManager();
             var manager = CreateManager(cts: cts, peerManager: peerManager);
@@ -101,11 +88,9 @@ namespace DuneServer.Tests
             var managed = TestFactory.CreateManagedPeer();
             peerManager.AddPeer(managed);
 
-            // Act
             var correlator1 = manager.GetOrCreateCorrelator(managed.PeerId);
             var correlator2 = manager.GetOrCreateCorrelator(managed.PeerId);
 
-            // Assert — non-null and same instance (cached)
             Assert.NotNull(correlator1);
             Assert.Same(correlator1, correlator2);
         }
@@ -113,46 +98,40 @@ namespace DuneServer.Tests
         [Fact]
         public void GetOrCreateCorrelator_WiresExternalSendCallback()
         {
-            // Arrange
             var cts = new CancellationTokenSource();
             var peerManager = new DunePeerManager();
             bool callbackInvoked = false;
-            Action<Guid, IPacket> trackCallback = (_, _) => callbackInvoked = true;
+            Func<Guid, IPacket, CorrelationFailureReason?> trackCallback = (_, _) => { callbackInvoked = true; return null; };
             var manager = CreateManager(cts: cts, peerManager: peerManager, enqueueCallback: trackCallback);
 
             var managed = TestFactory.CreateManagedPeer();
             peerManager.AddPeer(managed);
 
-            // Act
             var correlator = manager.GetOrCreateCorrelator(managed.PeerId) as RequestCorrelator;
 
-            // Assert — ExternalSendCallback is wired; invoking it calls the tracker
             Assert.NotNull(correlator);
             Assert.NotNull(correlator!.ExternalSendCallback);
 
             var testPacket = TestFactory.CreateMockPacket();
-            correlator!.ExternalSendCallback!(testPacket.Object);
+            var failure = correlator!.ExternalSendCallback!(testPacket.Object);
 
             Assert.True(callbackInvoked, "ExternalSendCallback should invoke the provided enqueue callback");
+            Assert.Null(failure); 
         }
 
         [Fact]
         public void GetOrCreateCorrelator_PeerNotInManager_ReturnsNull()
         {
-            // Arrange
             var manager = CreateManager();
 
-            // Act — use arbitrary GUID not in the peer manager
             var result = manager.GetOrCreateCorrelator(Guid.NewGuid());
 
-            // Assert
             Assert.Null(result);
         }
 
         [Fact]
         public void GetOrCreateCorrelator_PeerDisconnected_ReturnsNull()
         {
-            // Arrange
             var cts = new CancellationTokenSource();
             var peerManager = new DunePeerManager();
             var manager = CreateManager(cts: cts, peerManager: peerManager);
@@ -160,17 +139,14 @@ namespace DuneServer.Tests
             var peer = TestFactory.CreateMockManagedPeer(connected: false);
             peerManager.AddPeer(peer.Object);
 
-            // Act
             var result = manager.GetOrCreateCorrelator(peer.Object.PeerId);
 
-            // Assert
             Assert.Null(result);
         }
 
         [Fact]
         public void GetOrCreateCorrelator_AfterCancellation_ReturnsNull()
         {
-            // Arrange — shutdown guard: cancellation requested prevents creation
             var cts = new CancellationTokenSource();
             var peerManager = new DunePeerManager();
             var manager = CreateManager(cts: cts, peerManager: peerManager);
@@ -178,32 +154,25 @@ namespace DuneServer.Tests
             var managed = TestFactory.CreateManagedPeer();
             peerManager.AddPeer(managed);
 
-            // Cancel before creation
             cts.Cancel();
 
-            // Act
             var result = manager.GetOrCreateCorrelator(managed.PeerId);
 
-            // Assert — shutdown guard prevents correlator creation
             Assert.Null(result);
         }
 
-        // ── TryGetCorrelator ──────────────────────────────────────────────
 
         [Fact]
         public void TryGetCorrelator_NonExistent_ReturnsNull()
         {
-            // Arrange
             var manager = CreateManager();
 
-            // Act + Assert
             Assert.Null(manager.TryGetCorrelator(Guid.NewGuid()));
         }
 
         [Fact]
         public void TryGetCorrelator_Existing_ReturnsCorrelator()
         {
-            // Arrange
             var cts = new CancellationTokenSource();
             var peerManager = new DunePeerManager();
             var manager = CreateManager(cts: cts, peerManager: peerManager);
@@ -214,29 +183,23 @@ namespace DuneServer.Tests
             var correlator = manager.GetOrCreateCorrelator(managed.PeerId);
             Assert.NotNull(correlator);
 
-            // Act
             var result = manager.TryGetCorrelator(managed.PeerId);
 
-            // Assert — same instance
             Assert.Same(correlator, result);
         }
 
-        // ── SweepTimeouts ─────────────────────────────────────────────────
 
         [Fact]
         public void SweepTimeouts_Empty_NoOp()
         {
-            // Arrange
             var manager = CreateManager();
 
-            // Act + Assert — no exception on empty sweep
             manager.SweepTimeouts(DateTimeOffset.UtcNow);
         }
 
         [Fact]
         public void SweepTimeouts_WithCorrelators_DoesNotThrow()
         {
-            // Arrange — create multiple correlators and sweep
             var cts = new CancellationTokenSource();
             var peerManager = new DunePeerManager();
             var manager = CreateManager(cts: cts, peerManager: peerManager);
@@ -249,16 +212,13 @@ namespace DuneServer.Tests
             manager.GetOrCreateCorrelator(peer1.PeerId);
             manager.GetOrCreateCorrelator(peer2.PeerId);
 
-            // Act + Assert — sweep does not throw (no pending requests, so ProcessTimeouts is a no-op)
             manager.SweepTimeouts(DateTimeOffset.UtcNow);
         }
 
-        // ── RemoveCorrelator ──────────────────────────────────────────────
 
         [Fact]
         public void RemoveCorrelator_RemovesAndDisposesCorrelator()
         {
-            // Arrange
             var cts = new CancellationTokenSource();
             var peerManager = new DunePeerManager();
             var manager = CreateManager(cts: cts, peerManager: peerManager);
@@ -269,17 +229,47 @@ namespace DuneServer.Tests
             var correlator = manager.GetOrCreateCorrelator(managed.PeerId);
             Assert.NotNull(correlator);
 
-            // Act
             manager.RemoveCorrelator(managed.PeerId);
 
-            // Assert — entry is removed
             Assert.Null(manager.TryGetCorrelator(managed.PeerId));
+        }
+
+        [Fact]
+        public async Task RemoveCorrelator_FailsPendingRequestWithConnectionLost()
+        {
+            // The connection-lost teardown order (OnConnectionLost before Dispose) must
+            // fail the in-flight request with the true reason — not Cancelled (a bare
+            // Dispose). The manager's ExternalSendCallback reports "send succeeded"
+            // (null), so the request is genuinely pending; no segment is ever touched.
+            var cts = new CancellationTokenSource();
+            var peerManager = new DunePeerManager();
+            var manager = CreateManager(cts: cts, peerManager: peerManager);
+
+            var managed = TestFactory.CreateManagedPeer();
+            peerManager.AddPeer(managed);
+
+            var correlator = manager.GetOrCreateCorrelator(managed.PeerId);
+            Assert.NotNull(correlator);
+
+            var tcs = new TaskCompletionSource<CorrelationFailureReason>(TaskCreationOptions.RunContinuationsAsynchronously);
+            correlator!.SendRequest<ProbeRequest, ProbeResponse>(
+                new ProbeRequest(),
+                TimeSpan.FromSeconds(30),
+                r => { if (!r.Success) tcs.TrySetResult(r.FailureReason!.Value); });
+            Assert.Equal(1, correlator.PendingCount);
+
+            manager.RemoveCorrelator(managed.PeerId);
+
+            var finished = await Task.WhenAny(tcs.Task, Task.Delay(TimeSpan.FromSeconds(5)));
+            Assert.True(finished == tcs.Task, "the pending request must be failed by the removal, not leak");
+            Assert.Equal(CorrelationFailureReason.ConnectionLost, await tcs.Task);
+            Assert.Null(manager.TryGetCorrelator(managed.PeerId));
+            Assert.Equal(0, correlator.PendingCount);
         }
 
         [Fact]
         public void RemoveCorrelator_Idempotent()
         {
-            // Arrange
             var cts = new CancellationTokenSource();
             var peerManager = new DunePeerManager();
             var manager = CreateManager(cts: cts, peerManager: peerManager);
@@ -289,17 +279,14 @@ namespace DuneServer.Tests
 
             manager.GetOrCreateCorrelator(managed.PeerId);
 
-            // Act + Assert — calling twice does not throw
             manager.RemoveCorrelator(managed.PeerId);
             manager.RemoveCorrelator(managed.PeerId);
         }
 
-        // ── CleanupAll ────────────────────────────────────────────────────
 
         [Fact]
         public void CleanupAll_DisposesAllAndClears()
         {
-            // Arrange — create correlators for two peers
             var cts = new CancellationTokenSource();
             var peerManager = new DunePeerManager();
             var manager = CreateManager(cts: cts, peerManager: peerManager);
@@ -312,14 +299,11 @@ namespace DuneServer.Tests
             manager.GetOrCreateCorrelator(peer1.PeerId);
             manager.GetOrCreateCorrelator(peer2.PeerId);
 
-            // Assert pre-condition
             Assert.NotNull(manager.TryGetCorrelator(peer1.PeerId));
             Assert.NotNull(manager.TryGetCorrelator(peer2.PeerId));
 
-            // Act
             manager.CleanupAll();
 
-            // Assert — both correlators removed
             Assert.Null(manager.TryGetCorrelator(peer1.PeerId));
             Assert.Null(manager.TryGetCorrelator(peer2.PeerId));
         }
@@ -327,7 +311,6 @@ namespace DuneServer.Tests
         [Fact]
         public void CleanupAll_Idempotent()
         {
-            // Arrange
             var cts = new CancellationTokenSource();
             var peerManager = new DunePeerManager();
             var manager = CreateManager(cts: cts, peerManager: peerManager);
@@ -337,7 +320,6 @@ namespace DuneServer.Tests
 
             manager.GetOrCreateCorrelator(managed.PeerId);
 
-            // Act + Assert — calling twice does not throw
             manager.CleanupAll();
             manager.CleanupAll();
         }
@@ -345,7 +327,6 @@ namespace DuneServer.Tests
         [Fact]
         public void CleanupAll_AfterCancellation_CanStillRun()
         {
-            // Arrange — cancel CTS before cleanup (simulates Stop() sequence)
             var cts = new CancellationTokenSource();
             var peerManager = new DunePeerManager();
             var manager = CreateManager(cts: cts, peerManager: peerManager);
@@ -356,12 +337,56 @@ namespace DuneServer.Tests
             manager.GetOrCreateCorrelator(managed.PeerId);
             Assert.NotNull(manager.TryGetCorrelator(managed.PeerId));
 
-            // Cancel before cleanup (mirrors real Stop(): cancel → cleanup)
             cts.Cancel();
 
-            // Act + Assert — cleanup proceeds despite cancellation
             manager.CleanupAll();
             Assert.Null(manager.TryGetCorrelator(managed.PeerId));
+        }
+
+        // Minimal correlated probe pair — DuneServer.Tests has no DemoPackets reference.
+        // The correlator's ExternalSendCallback short-circuits before any serialization,
+        // so the packet is only ever carried by reference; the IPacket shape exists to
+        // satisfy the SendRequest constraints.
+        private sealed class ProbeRequest : IPacket, ICorrelatedPacket
+        {
+            public Segment segment { get; set; }
+            public int PacketSize { get; set; }
+            public int CorrelationId { get; set; }
+            public ushort PacketId => 0x00C1;
+
+            public void WriteFieldsToBuffer(Span<byte> buffer, out int bytesWritten)
+            {
+                if (buffer.Length < 1)
+                {
+                    bytesWritten = 0;
+                    return;
+                }
+                buffer[0] = 1;
+                bytesWritten = 1;
+            }
+
+            public bool ReadFieldsFromBuffer(ReadOnlySpan<byte> buffer, int length) => length >= 1;
+        }
+
+        private sealed class ProbeResponse : IPacket, ICorrelatedPacket
+        {
+            public Segment segment { get; set; }
+            public int PacketSize { get; set; }
+            public int CorrelationId { get; set; }
+            public ushort PacketId => 0x00C2;
+
+            public void WriteFieldsToBuffer(Span<byte> buffer, out int bytesWritten)
+            {
+                if (buffer.Length < 1)
+                {
+                    bytesWritten = 0;
+                    return;
+                }
+                buffer[0] = 1;
+                bytesWritten = 1;
+            }
+
+            public bool ReadFieldsFromBuffer(ReadOnlySpan<byte> buffer, int length) => length >= 1;
         }
     }
 }

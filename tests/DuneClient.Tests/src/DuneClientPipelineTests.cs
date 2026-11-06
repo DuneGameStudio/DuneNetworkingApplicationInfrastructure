@@ -1,4 +1,6 @@
 using System;
+using System.Collections.Generic;
+using System.Reflection;
 using System.Threading;
 using System.Threading.Tasks;
 using DuneApplication.Peer;
@@ -16,20 +18,15 @@ namespace DuneClient.Tests
 {
     public class DuneClientPipelineTests
     {
-        // ── Start ─────────────────────────────────────────────────────────
 
         [Fact]
         public void Start_WiresManagedPeer()
         {
-            // Arrange
             var managedPeer = TestFactory.CreateManagedPeer(connected: true);
             var pipeline = new DuneClientPipeline();
 
-            // Act
             pipeline.Start(managedPeer);
 
-            // Assert — no exception, peer is wired internally
-            // We can't inspect internals directly, but we can stop without issues
             pipeline.Stop();
             pipeline.Dispose();
             managedPeer.Dispose();
@@ -38,16 +35,12 @@ namespace DuneClient.Tests
         [Fact]
         public void Start_ConfiguresPipelineToken()
         {
-            // Arrange
             var mockPeer = TestFactory.CreateMockManagedPeer(connected: true);
             var pipeline = new DuneClientPipeline();
 
-            // Act — this will fail because the mock doesn't have Peer set up,
-            // but we can test with a real managed peer
             var managedPeer = TestFactory.CreateManagedPeer(connected: true);
             pipeline.Start(managedPeer);
 
-            // Assert — ConfigurePipeline was called (no exception)
             pipeline.Stop();
             pipeline.Dispose();
             managedPeer.Dispose();
@@ -56,14 +49,11 @@ namespace DuneClient.Tests
         [Fact]
         public void Start_ArmsInitialReceive()
         {
-            // Arrange
             var managedPeer = TestFactory.CreateManagedPeer(connected: true);
             var pipeline = new DuneClientPipeline();
 
-            // Act
             pipeline.Start(managedPeer);
 
-            // Assert — no exception, ArmReceive was called
             pipeline.Stop();
             pipeline.Dispose();
             managedPeer.Dispose();
@@ -72,15 +62,12 @@ namespace DuneClient.Tests
         [Fact]
         public void Start_DisposesPreviousPipeline()
         {
-            // Arrange
             var managedPeer = TestFactory.CreateManagedPeer(connected: true);
             var pipeline = new DuneClientPipeline();
             pipeline.Start(managedPeer);
 
-            // Act — start again (should dispose previous state)
             pipeline.Start(managedPeer);
 
-            // Assert — no exception
             pipeline.Stop();
             pipeline.Dispose();
             managedPeer.Dispose();
@@ -89,48 +76,39 @@ namespace DuneClient.Tests
         [Fact]
         public void Start_ThrowsWhenDisposed()
         {
-            // Arrange
             var managedPeer = TestFactory.CreateManagedPeer(connected: true);
             var pipeline = new DuneClientPipeline();
             pipeline.Dispose();
 
-            // Act + Assert — should not throw (returns early)
             pipeline.Start(managedPeer);
 
             managedPeer.Dispose();
         }
 
-        // ── PacketHandler ─────────────────────────────────────────────────
 
         [Fact]
         public void PacketHandler_SetAndGet()
         {
-            // Arrange
             var pipeline = new DuneClientPipeline();
 
-            // Act
             bool handlerFired = false;
             pipeline.PacketHandler = pkt => handlerFired = true;
 
-            // Assert
             Assert.NotNull(pipeline.PacketHandler);
 
             pipeline.Dispose();
         }
 
-        // ── Stop ──────────────────────────────────────────────────────────
 
         [Fact]
         public void Stop_Idempotent()
         {
-            // Arrange
             var managedPeer = TestFactory.CreateManagedPeer(connected: true);
             var pipeline = new DuneClientPipeline();
             pipeline.Start(managedPeer);
 
-            // Act
             pipeline.Stop();
-            pipeline.Stop(); // Should not throw
+            pipeline.Stop(); 
 
             pipeline.Dispose();
             managedPeer.Dispose();
@@ -139,33 +117,26 @@ namespace DuneClient.Tests
         [Fact]
         public void Stop_UnwiresTransportEvents()
         {
-            // Arrange
             var managedPeer = TestFactory.CreateManagedPeer(connected: true);
             var pipeline = new DuneClientPipeline();
             pipeline.Start(managedPeer);
 
-            // Act
             pipeline.Stop();
 
-            // Assert — no exception; events are unwired
             pipeline.Dispose();
             managedPeer.Dispose();
         }
 
-        // ── Dispose ───────────────────────────────────────────────────────
 
         [Fact]
         public void Dispose_CallsStop()
         {
-            // Arrange
             var managedPeer = TestFactory.CreateManagedPeer(connected: true);
             var pipeline = new DuneClientPipeline();
             pipeline.Start(managedPeer);
 
-            // Act
             pipeline.Dispose();
 
-            // Assert — stop was called, no exception on subsequent stop
             pipeline.Stop();
 
             managedPeer.Dispose();
@@ -176,14 +147,83 @@ namespace DuneClient.Tests
         {
             var pipeline = new DuneClientPipeline();
             pipeline.Dispose();
-            pipeline.Dispose(); // Should not throw
+            pipeline.Dispose(); 
         }
 
         [Fact]
         public void Dispose_WithoutStart_NoException()
         {
             var pipeline = new DuneClientPipeline();
-            pipeline.Dispose(); // Should not throw
+            pipeline.Dispose();
+        }
+
+
+        private static object? GetField(object obj, string name) =>
+            obj.GetType().GetField(name, BindingFlags.NonPublic | BindingFlags.Instance)?.GetValue(obj);
+
+        [Fact]
+        public async Task Start_AfterStop_RestartsAndSecondStopStopsIt()
+        {
+            var pipeline = new DuneClientPipeline();
+            var peer1 = TestFactory.CreateManagedPeer(connected: true);
+            var peer2 = TestFactory.CreateManagedPeer(connected: true);
+
+            pipeline.Start(peer1);
+            await pipeline.StopAsync().WaitAsync(TimeSpan.FromSeconds(3));
+
+            pipeline.Start(peer2);
+
+            // Start/Stop is a re-entrant pair: Start must reset the one-shot stop flag,
+            // or the second Stop is a no-op and this await hangs on the restarted loop.
+            await pipeline.StopAsync().WaitAsync(TimeSpan.FromSeconds(3));
+
+            var processTask = GetField(pipeline, "_processTask") as Task;
+            Assert.NotNull(processTask);
+            Assert.True(processTask!.IsCompleted, "the restarted process loop must have exited");
+
+            pipeline.Dispose();
+            peer1.Dispose();
+            peer2.Dispose();
+        }
+
+        [Fact]
+        public void StartStop_ConcurrentFromTwoThreads_NoExceptions()
+        {
+            var managed = TestFactory.CreateManagedPeer(connected: true);
+            var pipeline = new DuneClientPipeline();
+            var exceptions = new List<Exception>();
+            const int iterations = 500;
+
+            var startThread = new Thread(() =>
+            {
+                try
+                {
+                    for (int i = 0; i < iterations; i++) pipeline.Start(managed);
+                }
+                catch (Exception ex) { lock (exceptions) exceptions.Add(ex); }
+            }) { IsBackground = true };
+
+            var stopThread = new Thread(() =>
+            {
+                try
+                {
+                    for (int i = 0; i < iterations; i++) pipeline.Stop();
+                }
+                catch (Exception ex) { lock (exceptions) exceptions.Add(ex); }
+            }) { IsBackground = true };
+
+            startThread.Start();
+            stopThread.Start();
+            Assert.True(startThread.Join(TimeSpan.FromSeconds(30)));
+            Assert.True(stopThread.Join(TimeSpan.FromSeconds(30)));
+
+            // Start swaps the CTS (Dispose + new) and Stop cancels the field's CTS.
+            // Without mutual exclusion a Stop reads the old reference between the swap
+            // and throws ObjectDisposedException on a raw thread.
+            Assert.Empty(exceptions);
+
+            pipeline.Dispose();
+            managed.Dispose();
         }
     }
 }
