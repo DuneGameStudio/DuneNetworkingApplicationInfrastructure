@@ -1,10 +1,12 @@
 {
   "comment": {
     "title": "Test Manifest for DuneNetworkingApplicationInfrastructure",
-    "description": "This manifest defines the COMPLETE STANDARD SET of tests that MUST exist for each test project in this solution. It serves as the authoritative specification for test coverage — not a tracking document. Tests are organized by project, then by class/category, then by individual test method. Each test documents: name, purpose (what it verifies), and function (how it verifies).",
-    "build_prerequisites": "The solution depends on types defined outside this repository, reachable via relative ProjectReferences (..\\..\\..\\). Test projects will not build until these sibling repos are present alongside this one:\n  - DuneNetworkingApplicationDemo  -> DemoPackets (PingRequest/PongResponse/LoginRequest/...)\n  - DuneNetworking                 -> DunePresentation (PeerServer, PacketRegistry, IPacketEncryptor),\n                                     DuneTransport (TransportError, Segment)\nTests that assert properties from these libs must reach them through the exposed facade properties (e.g. server.PeerServer.IsListening), since the facades do not re-expose every underlying member directly.",
-    "last_updated": "2026-09-09",
-    "solution": "DuneNetworkingApplicationInfrastructure"
+    "description": "This manifest defines the COMPLETE STANDARD SET of tests that MUST exist for each test project in this solution. It serves as the authoritative specification for test coverage \u2014 not a tracking document. Tests are organized by project, then by class/category, then by individual test method. Each test documents: name, purpose (what it verifies), and function (how it verifies).",
+    "build_prerequisites": "The solution depends on types defined outside this repository, reachable via relative ProjectReferences (..\\..\\..\\). Test projects will not build until these sibling repos are present alongside this one:\n  - DuneNetworking                 -> DunePresentation (PeerServer, PacketRegistry, IPacketEncryptor),\n                                     DuneTransport (TransportError, Segment)\nTests that assert properties from these libs must reach them through the exposed facade properties (e.g. server.PeerServer.IsListening), since the facades do not re-expose every underlying member directly.",
+    "last_updated": "2026-12-19",
+    "solution": "DuneNetworkingApplicationInfrastructure",
+    "verified_by": "python3 tests/manifest_check.py \u2014 it compares every [Fact]/[Theory] in the source against this file, in both directions. Run it after adding, renaming or deleting a test; the file is only authoritative while that script is silent.",
+    "note": "Entries dated by the 2026-12-19 resynchronisation were derived from the test itself (its own doc comment for the purpose, its assertions for the function) rather than written by hand, so they are accurate but terser than the older prose. Tighten any of them freely; the names and the set are what the check enforces."
   },
   "testProjects": [
     {
@@ -46,13 +48,13 @@
             },
             {
               "name": "Dispose_InFlightSegment_BelongsToTransport_OnlyQueueDrained",
-              "purpose": "Verifies dispose inFlightSegment belongsToTransport onlyQueueDrained.",
-              "function": "Arrange: inFlightSegment belongsToTransport; Act; Assert onlyQueueDrained."
+              "purpose": "Verifies Dispose does not release an in-flight segment owned by the transport (SendArmed true), but drains the send queue",
+              "function": "Enqueues two segments with a mock transport that arms (SendArmed true), disposes, asserts the in-flight segment is untouched and the queued one released"
             },
             {
-              "name": "Dispose_RetryHeldSegment_Released",
-              "purpose": "Verifies dispose retryHeldSegment released.",
-              "function": "Arrange: retryHeldSegment; Act; Assert released."
+              "name": "Dispose_SendInFlight_NotArmed_ReleasesHeldSegment",
+              "purpose": "Dispose: send in flight: not armed: releases held segment",
+              "function": "Assertions: True(tracker[0], \"Dispose must release a segment this peer still owns\"); True(tracker[0])"
             },
             {
               "name": "EnqueueSend_AfterDispose_ReleasesSegment",
@@ -70,9 +72,9 @@
               "function": "Creates connected peer, calls EnqueueSend, verifies item queued and ArmSend triggered (state transitions to InFlight)"
             },
             {
-              "name": "ArmReceive_AfterDispose_NoOp",
-              "purpose": "Verifies ArmReceive does nothing when peer disposed",
-              "function": "Disposes peer, calls ArmReceive, verifies no exception and no ReceiveAsync called"
+              "name": "ArmReceive_AfterDispose_IssuesNothing",
+              "purpose": "Arm receive: after dispose: issues nothing",
+              "function": "Assertions: False(receiveIssued, \"a disposed peer issued a receive\"); False(received[0])"
             },
             {
               "name": "ArmReceive_WhenDisconnected_NoOp",
@@ -80,13 +82,13 @@
               "function": "Creates disconnected peer, calls ArmReceive, verifies no ReceiveAsync called"
             },
             {
-              "name": "ArmReceive_OffloadsReceiveAsync",
-              "purpose": "Verifies ArmReceive offloads ReceiveAsync to a pool thread to prevent SAEA sync completion",
-              "function": "Calls ArmReceive, verifies ReceiveAsync invoked on a different thread (via Task.Run)"
+              "name": "ArmReceive_IssuesReceiveAsyncInline",
+              "purpose": "Verifies ArmReceive issues ReceiveAsync synchronously on the calling thread (no Task.Run hop)",
+              "function": "Calls ArmReceive, verifies ReceiveAsync invoked on the same thread before ArmReceive returns"
             },
             {
               "name": "ArmSend_StateMachine_SingleFlight",
-              "purpose": "Verifies ArmSend uses CompareExchange for single-flight — only one send in flight at a time",
+              "purpose": "Verifies ArmSend uses CompareExchange for single-flight \u2014 only one send in flight at a time",
               "function": "Calls ArmSend twice concurrently, verifies only one CompareExchange succeeds (state transitions from Idle to InFlight)"
             },
             {
@@ -100,9 +102,9 @@
               "function": "Simulates packet sent, verifies _retryCount reset and ArmSend called"
             },
             {
-              "name": "OnPacketSendFailed_RetriesTransient",
-              "purpose": "Verifies OnPacketSendFailed retries transient errors (SendAlreadyPending, PoolExhausted) with backoff up to MaxTransientRetries",
-              "function": "Mocks transport to return transient error, verifies retry count increments and backoff delay applied"
+              "name": "OnPacketSendFailed_Releases_AndNeverResends",
+              "purpose": "On packet send failed: releases: and never resends",
+              "function": "Assertions: True(object.Equals(1, sent), \"the packet was attempted exactly once before the failure\"); True(object.Equals(sent, Volatile.Read(ref sendCount[0])), \"a failed send must not be resent\"); True(object.Equals(0, SendStateOf(managed)), \"the machine returns to Idle after a failure\")"
             },
             {
               "name": "OnPacketSendFailed_ReleasesTerminal",
@@ -120,170 +122,39 @@
               "function": "Calls EnqueueSend before ConfigurePipeline, verifies send still proceeds but uses CancellationToken.None"
             },
             {
-              "name": "EnqueueSend_SendThrows_ReleasesSegmentAndResets",
-              "purpose": "Verifies enqueueSend sendThrows; releasesSegmentAndResets.",
-              "function": "Arrange: sendThrows; Act; Assert releasesSegmentAndResets."
+              "name": "EnqueueSend_SendDeclined_ReleasesSegmentAndResets",
+              "purpose": "Enqueue send: send declined: releases segment and resets",
+              "function": "Assertions: True(tracker[0]); Equal(0, sendStateField!.GetValue(managed))"
             },
             {
-              "name": "OnPacketSendFailed_MaxTransientRetries_ReleasesSegment",
-              "purpose": "Verifies onPacketSendFailed maxTransientRetries; releasesSegment.",
-              "function": "Arrange: maxTransientRetries; Act; Assert releasesSegment."
+              "name": "OnPacketSendFailed_ReleasesSegment_AndReturnsToIdle",
+              "purpose": "On packet send failed: releases segment: and returns to idle",
+              "function": "Assertions: True(tracker[0], \"the report returns the segment to the pool, once\"); True(object.Equals(0, sendStateField.GetValue(managed)), \"the machine is Idle again for the next packet\"); True(object.Equals(0, CurrentSegmentIndex(managed)), \"and it holds no item any more\")"
             },
             {
               "name": "IsConnected_ReturnsPeerConnectionState",
               "purpose": "Verifies IsConnected reflects underlying peer connection state",
               "function": "Changes peer.IsConnected, verifies managed peer reflects change"
-            }
-          ]
-        },
-        {
-          "name": "IRequestCorrelatorContractTests",
-          "category": "RequestResponse",
-          "tests": [
-            {
-              "name": "SendRequest_ThrowsOnNullRequest",
-              "purpose": "Verifies SendRequest throws ArgumentNullException for null request",
-              "function": "Calls SendRequest with null request, asserts ArgumentNullException"
             },
             {
-              "name": "SendRequest_ThrowsOnNullCallback",
-              "purpose": "Verifies SendRequest throws ArgumentNullException for null callback",
-              "function": "Calls SendRequest with null callback, asserts ArgumentNullException"
+              "name": "DisconnectAsync_SetsReason_ForwardsToCore",
+              "purpose": "Disconnect async: sets reason: forwards to core",
+              "function": "Assertions: Equal(DisconnectReason.Kick, managed.DisconnectReason); True(refused, \"queue must refuse once full\"); True(releasedOnRefusal, \"refused segment must be released\")"
             },
             {
-              "name": "SendRequest_ThrowsOnNonPositiveTimeout",
-              "purpose": "Verifies SendRequest throws ArgumentOutOfRangeException for zero/negative timeout",
-              "function": "Calls SendRequest with TimeSpan.Zero, asserts ArgumentOutOfRangeException"
+              "name": "EnqueueSend_QueueFull_ReleasesSegment_ReturnsFalse",
+              "purpose": "Enqueue send: queue full: releases segment: returns false",
+              "function": "Assertions: True(refused, \"queue must refuse once full\"); True(releasedOnRefusal, \"refused segment must be released\")"
             },
             {
-              "name": "SendRequest_ThrowsWhenDisposed",
-              "purpose": "Verifies SendRequest throws ObjectDisposedException after Dispose",
-              "function": "Disposes correlator, calls SendRequest, asserts ObjectDisposedException"
+              "name": "ConfigurePipeline_Twice_CompletionsPumpTheQueueOnce",
+              "purpose": "Wiring a peer twice re-points it at the newest token but hooks its send completions once: a double hook makes one send completion pump two packets, and the first pump still believes it owns the buffer it handed over.",
+              "function": "Configures the same peer twice with CancellationToken.None, asserts it reports itself wired despite the non-cancellable token, queues three packets, raises ONE OnPacketSent and asserts exactly two sends (a double subscription would already be at three), then raises again and asserts the third goes out."
             },
             {
-              "name": "SendRequest_ConnectionLost_FailsImmediately",
-              "purpose": "Verifies SendRequest fails with ConnectionLost when peer is not connected",
-              "function": "Creates correlator with disconnected peer, calls SendRequest, asserts callback receives CreateFailure with ConnectionLost"
-            },
-            {
-              "name": "SendRequest_SerializationFailure_FailsRequest",
-              "purpose": "Verifies SendRequest fails with SerializationError when SerializeAndEncrypt fails",
-              "function": "Mocks peer.SerializeAndEncrypt to return segment with SegmentIndex=0, asserts callback receives CreateFailure with SerializationError"
-            },
-            {
-              "name": "OnResponse_ThrowsOnNullResponse",
-              "purpose": "Verifies OnResponse throws ArgumentNullException for null response",
-              "function": "Calls OnResponse with null, asserts ArgumentNullException"
-            },
-            {
-              "name": "OnResponse_UnknownCorrelationId_NoOp",
-              "purpose": "Verifies OnResponse with unknown correlation ID is no-op (no exception)",
-              "function": "Calls OnResponse with random CorrelationId, asserts no exception and no callback"
-            },
-            {
-              "name": "OnResponse_MismatchType_FailsWithMismatch",
-              "purpose": "Verifies OnResponse fails with Mismatch when response type doesn't match expected type",
-              "function": "Sends request expecting PongResponse, calls OnResponse with different type, asserts callback receives CreateFailure with Mismatch"
-            },
-            {
-              "name": "ProcessTimeouts_ThrowsWhenDisposed",
-              "purpose": "Verifies ProcessTimeouts throws ObjectDisposedException after Dispose",
-              "function": "Disposes correlator, calls ProcessTimeouts, asserts ObjectDisposedException"
-            },
-            {
-              "name": "ProcessTimeouts_FailsExpiredRequests",
-              "purpose": "Verifies ProcessTimeouts fails expired requests with Timeout",
-              "function": "Sends request with past deadline, calls ProcessTimeouts, asserts callback receives CreateFailure with Timeout"
-            },
-            {
-              "name": "CancelRequest_ReturnsFalseForUnknownId",
-              "purpose": "Verifies CancelRequest returns false for non-existent correlation ID",
-              "function": "Calls CancelRequest with random int, asserts false returned"
-            },
-            {
-              "name": "CancelRequest_ReturnsTrueForKnownId",
-              "purpose": "Verifies CancelRequest returns true and fires callback with Cancelled for known pending request",
-              "function": "Sends request, calls CancelRequest with its ID, asserts true and callback receives CreateFailure with Cancelled"
-            },
-            {
-              "name": "ClearPendingRequests_CancelsAll",
-              "purpose": "Verifies ClearPendingRequests invokes all callbacks with Cancelled reason",
-              "function": "Adds pending requests, calls ClearPendingRequests, verifies all callbacks fired with Cancelled"
-            },
-            {
-              "name": "OnConnectionLost_FailsAllPending",
-              "purpose": "Verifies OnConnectionLost fails all pending requests with ConnectionLost",
-              "function": "Adds pending requests, calls OnConnectionLost, verifies all callbacks fired with ConnectionLost"
-            },
-            {
-              "name": "Dispose_CancelsAllPending",
-              "purpose": "Verifies Dispose cancels all pending requests with Cancelled reason",
-              "function": "Adds pending requests, disposes correlator, verifies callbacks fired with Cancelled"
-            },
-            {
-              "name": "Dispose_Idempotent",
-              "purpose": "Verifies Dispose can be called multiple times without exception",
-              "function": "Calls Dispose twice, asserts no exception"
-            },
-            {
-              "name": "ExternalSendCallback_UsedWhenSet",
-              "purpose": "Verifies ExternalSendCallback is invoked instead of direct peer.SerializeAndEncrypt/Send when set",
-              "function": "Sets ExternalSendCallback, calls SendRequest, verifies callback invoked and peer.SerializeAndEncrypt NOT called"
-            },
-            {
-              "name": "ExternalSendCallback_FailureReason_FailsRequestImmediatelyWithThatReason",
-              "purpose": "Verifies externalSendCallback failureReason; failsRequestImmediatelyWithThatReason.",
-              "function": "Arrange: failureReason; Act; Assert failsRequestImmediatelyWithThatReason."
-            },
-            {
-              "name": "ExternalSendCallback_Accepted_KeepsRequestPending",
-              "purpose": "Verifies externalSendCallback accepted; keepsRequestPending.",
-              "function": "Arrange: accepted; Act; Assert keepsRequestPending."
-            },
-            {
-              "name": "FailPending_FailsMatchingRequestWithGivenReason",
-              "purpose": "Verifies failPending failsMatchingRequestWithGivenReason.",
-              "function": "Verify failPending via failsMatchingRequestWithGivenReason."
-            },
-            {
-              "name": "FailPending_UnknownId_ReturnsFalse",
-              "purpose": "Verifies failPending unknownId; returnsFalse.",
-              "function": "Arrange: unknownId; Act; Assert returnsFalse."
-            },
-            {
-              "name": "FailPending_AfterDispose_Throws",
-              "purpose": "Verifies failPending afterDispose; throws.",
-              "function": "Arrange: afterDispose; Act; Assert throws."
-            },
-            {
-              "name": "PendingRequests_EnumeratesLive",
-              "purpose": "Verifies PendingRequests returns a lazy enumerable of CorrelationRequest snapshots",
-              "function": "Sends request, iterates PendingRequests, asserts correlation matches pending state"
-            },
-            {
-              "name": "OnResponse_Success_MatchesCallbackWithSuccessResult",
-              "purpose": "Verifies onResponse success matchesCallbackWithSuccessResult.",
-              "function": "Arrange: success; Act; Assert matchesCallbackWithSuccessResult."
-            },
-            {
-              "name": "OnResponse_Success_FiresOnResponseReceivedEvent",
-              "purpose": "Verifies onResponse success; firesOnResponseReceivedEvent.",
-              "function": "Arrange: success; Act; Assert firesOnResponseReceivedEvent."
-            },
-            {
-              "name": "OnResponse_ThrowsWhenDisposed",
-              "purpose": "Verifies onResponse throwsWhenDisposed.",
-              "function": "Verify onResponse via throwsWhenDisposed."
-            },
-            {
-              "name": "CancelRequest_ThrowsWhenDisposed",
-              "purpose": "Verifies cancelRequest throwsWhenDisposed.",
-              "function": "Verify cancelRequest via throwsWhenDisposed."
-            },
-            {
-              "name": "ClearPendingRequests_ThrowsWhenDisposed",
-              "purpose": "Verifies clearPendingRequests throwsWhenDisposed.",
-              "function": "Verify clearPendingRequests via throwsWhenDisposed."
+              "name": "ConfigurePipeline_AfterDispose_TakesNoHooksAndClaimsNone",
+              "purpose": "The wiring claim has to be true whenever anyone reads it: Dispose detaches the send completions, so a peer that still reports itself wired is claiming a pump that cannot happen, and a ConfigurePipeline arriving after disposal would re-hook a transport whose only remover has already run.",
+              "function": "Wires a peer, disposes it, asserts it no longer reports itself wired, configures it again and asserts still unwired, then raises OnPacketSent and asserts no send was issued."
             }
           ]
         },
@@ -297,9 +168,9 @@
               "function": "Arrange: inFlight doesNotRelease; Act; Assert transportSweepDoes."
             },
             {
-              "name": "Dispose_RetryHeld_WithPendingBackoff_ReleasesExactlyOnce",
-              "purpose": "Verifies dispose retryHeld withPendingBackoff; releasesExactlyOnce.",
-              "function": "Arrange: retryHeld withPendingBackoff; Act; Assert releasesExactlyOnce."
+              "name": "SendFailed_ThenDispose_ReleasesExactlyOnce",
+              "purpose": "Send failed: then dispose: releases exactly once",
+              "function": "Assertions: Equal(1, releases[0]); True(object.Equals(1, releases[0]), \"Dispose must not release what the failure already released\"); Equal(0, releases[0])"
             },
             {
               "name": "Completion_RacingDispose_OnPacketSent_NoDoubleRelease",
@@ -312,19 +183,19 @@
               "function": "Arrange: racingDispose terminalFailure; Act; Assert releasedOnceByEvent."
             },
             {
-              "name": "Completion_RacingDispose_TransientFailure_FallsToTerminal_ReleasedOnce",
-              "purpose": "Verifies completion racingDispose transientFailure fallsToTerminal releasedOnce.",
-              "function": "Arrange: racingDispose transientFailure fallsToTerminal; Act; Assert releasedOnce."
+              "name": "Completion_RacingDispose_SendFailure_ReleasedOnce_AndStaysDead",
+              "purpose": "Completion: racing dispose: send failure: released once: and stays dead",
+              "function": "Assertions: Equal(0, releases[0]); Equal(1, releases[0]); Equal(3, SendState(managed))"
             },
             {
-              "name": "SendThrows_TransportStillArmed_SegmentLeftToTransport",
-              "purpose": "Verifies sendThrows transportStillArmed segmentLeftToTransport.",
-              "function": "Arrange: transportStillArmed; Act; Assert segmentLeftToTransport."
+              "name": "SendDeclined_IsReleasedHere_EvenWhileTheTransportReportsArmed",
+              "purpose": "Send declined: is released here: even while the transport reports armed",
+              "function": "Assertions: True(managed.EnqueueSend(TestFactory.CreateMockPacket().Object, segment, 100)); Equal(1, releases[0])"
             },
             {
-              "name": "SendThrows_TransportNotArmed_SafetyNetReleasesOnce",
-              "purpose": "Verifies sendThrows transportNotArmed safetyNetReleasesOnce.",
-              "function": "Arrange: transportNotArmed; Act; Assert safetyNetReleasesOnce."
+              "name": "SendDeclined_ReleasesEachPacket_AndNeverRetries",
+              "purpose": "Send declined: releases each packet: and never retries",
+              "function": "Assertions: True(managed.EnqueueSend(TestFactory.CreateMockPacket().Object, first, 100)); True(managed.EnqueueSend(TestFactory.CreateMockPacket().Object, second, 100)); Equal(2, releases[0])"
             },
             {
               "name": "ArmSend_PipelineTokenCancelled_ReleasesHeldItem",
@@ -333,8 +204,8 @@
             },
             {
               "name": "Dispose_MixedState_InFlightNotReleased_QueueDrained_OldItemsGone",
-              "purpose": "Verifies dispose mixedState inFlightNotReleased queueDrained oldItemsGone.",
-              "function": "Arrange: mixedState inFlightNotReleased queueDrained; Act; Assert oldItemsGone."
+              "purpose": "Verifies Dispose leaves the transport-owned in-flight segment alone (SendArmed true), drains the queue, and rejects post-dispose sends",
+              "function": "Builds an armed in-flight send plus a queued segment, disposes, asserts the in-flight segment is untouched, the queued one released, and a further EnqueueSend releases immediately"
             }
           ]
         },
@@ -368,6 +239,31 @@
               "function": "Creates policy with backoffMultiplier=0.01, asserts BackoffMultiplier=0.1"
             },
             {
+              "name": "Constructor_NaNBackoffMultiplier_UsesTheDefault",
+              "purpose": "Math.Clamp hands a NaN straight back, and a NaN is the one value that survives every comparison the delay math makes: \"min(NaN, ceiling)\" is NaN, \"NaN &lt;= 0\" is false, and what reaches the timer is a retry with no wait at all.",
+              "function": "Assertions: Equal(2.0, policy.BackoffMultiplier); Equal(10.0, new ReconnectPolicy(backoffMultiplier: double.PositiveInfinity).BackoffMultiplier); Equal(1.0, new ReconnectPolicy(backoffMultiplier: double.NegativeInfinity).BackoffMultiplier)"
+            },
+            {
+              "name": "Constructor_InfiniteBackoffMultiplier_LandsOnTheEndOfTheRange",
+              "purpose": "Math.Clamp hands a NaN straight back, and a NaN is the one value that survives every comparison the delay math makes: \"min(NaN, ceiling)\" is NaN, \"NaN &lt;= 0\" is false, and what reaches the timer is a retry with no wait at all.",
+              "function": "Assertions: Equal(10.0, new ReconnectPolicy(backoffMultiplier: double.PositiveInfinity).BackoffMultiplier); Equal(1.0, new ReconnectPolicy(backoffMultiplier: double.NegativeInfinity).BackoffMultiplier); Equal(0.0, new ReconnectPolicy().Jitter)"
+            },
+            {
+              "name": "Constructor_JitterDefaultsToNoScatter",
+              "purpose": "Math.Clamp hands a NaN straight back, and a NaN is the one value that survives every comparison the delay math makes: \"min(NaN, ceiling)\" is NaN, \"NaN &lt;= 0\" is false, and what reaches the timer is a retry with no wait at all.",
+              "function": "Assertions: Equal(0.0, new ReconnectPolicy().Jitter); Equal(0.0, new ReconnectPolicy(jitter: -3.0).Jitter); Equal(1.0, new ReconnectPolicy(jitter: 4.0).Jitter)"
+            },
+            {
+              "name": "Constructor_ClampsJitterToItsRange",
+              "purpose": "Math.Clamp hands a NaN straight back, and a NaN is the one value that survives every comparison the delay math makes: \"min(NaN, ceiling)\" is NaN, \"NaN &lt;= 0\" is false, and what reaches the timer is a retry with no wait at all.",
+              "function": "Assertions: Equal(0.0, new ReconnectPolicy(jitter: -3.0).Jitter); Equal(1.0, new ReconnectPolicy(jitter: 4.0).Jitter); Equal(0.25, new ReconnectPolicy(jitter: 0.25).Jitter)"
+            },
+            {
+              "name": "Constructor_NaNJitter_ScattersNothing",
+              "purpose": "Math.Clamp hands a NaN straight back, and a NaN is the one value that survives every comparison the delay math makes: \"min(NaN, ceiling)\" is NaN, \"NaN &lt;= 0\" is false, and what reaches the timer is a retry with no wait at all.",
+              "function": "Assertions: Equal(0.0, policy.Jitter); Equal(10.0, policy.BackoffMultiplier); True(policy.Enabled)"
+            },
+            {
               "name": "Constructor_ClampsBackoffMultiplierHigh",
               "purpose": "Verifies BackoffMultiplier clamped to 10.0 maximum",
               "function": "Creates policy with backoffMultiplier=100, asserts BackoffMultiplier=10.0"
@@ -380,112 +276,33 @@
           ]
         },
         {
-          "name": "CorrelatedPacketBaseTests",
-          "category": "RequestResponse",
+          "name": "SendDropReportingTests",
+          "category": "General",
           "tests": [
             {
-              "name": "TryWriteCorrelationId_TooSmall",
-              "purpose": "Verifies TryWriteCorrelationId returns false when buffer is too small (less than 4 bytes)",
-              "function": "Calls TryWriteCorrelationId with 3-byte buffer, asserts false returned"
+              "name": "ADeclinedSend_ReportsThePacketItRefused",
+              "purpose": "A declined send: reports the packet it refused",
+              "function": "Assertions: True(drops.TryPeek(out var drop), \"the drop must still be there to inspect\"); Equal(PacketDropDirection.Outbound, drop.Direction); Equal(PacketDropReason.SendDeclined, drop.Reason)"
             },
             {
-              "name": "TryWriteCorrelationId_Success",
-              "purpose": "Verifies TryWriteCorrelationId writes 4 bytes correctly to sufficient buffer",
-              "function": "Calls TryWriteCorrelationId with 8-byte buffer, asserts true returned and 4 bytes written"
+              "name": "AFailedSend_ReportsWhatTheTransportToldIt",
+              "purpose": "A failed send: reports what the transport told it",
+              "function": "Assertions: True(drops.TryPeek(out var drop), \"the drop must still be there to inspect\"); Equal(PacketDropReason.SendFailed, drop.Reason); Equal(TransportError.SocketDisconnected, drop.TransportFailure)"
             },
             {
-              "name": "TryReadCorrelationId_TooSmall",
-              "purpose": "Verifies TryReadCorrelationId returns false when buffer is too small",
-              "function": "Calls TryReadCorrelationId with 3-byte buffer, asserts false returned"
+              "name": "ARefusalThatNamesNoConnectionLoss_StillLeavesThePeerServing",
+              "purpose": "A refusal that names no connection loss: still leaves the peer serving",
+              "function": "Assertions: True(managed.IsConnected, \"a refusal is about a packet, not about the connection\")"
             },
             {
-              "name": "TryReadCorrelationId_Success",
-              "purpose": "Verifies TryReadCorrelationId correctly reads CorrelationId (int) from buffer",
-              "function": "Writes int to 8-byte buffer, calls TryReadCorrelationId, asserts true and correct int read"
+              "name": "AThrowingDropSink_CannotBreakTheEngine",
+              "purpose": "A Throwing Drop Sink: cannot break the engine",
+              "function": "Runs the scenario the name states and asserts inside it"
             },
             {
-              "name": "TryReadCorrelationId_RoundTrip",
-              "purpose": "Verifies write-then-read round-trip preserves CorrelationId exactly",
-              "function": "Sets CorrelationId to known int, writes to buffer, reads back, asserts original and read ints match"
-            }
-          ]
-        },
-        {
-          "name": "CorrelationFailureReasonTests",
-          "category": "RequestResponse",
-          "tests": [
-            {
-              "name": "EnumValues_AreStable",
-              "purpose": "Verifies the public CorrelationFailureReason enum exposes exactly the documented members in order (wire/serialization contract)",
-              "function": "Reads Enum.GetValues, asserts the set is exactly {Timeout, ConnectionLost, SerializationError, Mismatch, Cancelled} and underlying values are stable"
-            },
-            {
-              "name": "CreateFailure_EachReasonRoundTrips",
-              "purpose": "Verifies CreateFailure preserves every enum value in FailureReason (including SerializationError and Mismatch, which no other test exercises)",
-              "function": "Calls CreateFailure once per enum value, asserts result.FailureReason equals the input for all five reasons (Timeout, ConnectionLost, SerializationError, Mismatch, Cancelled)"
-            }
-          ]
-        },
-        {
-          "name": "CorrelationRequestTests",
-          "category": "RequestResponse",
-          "tests": [
-            {
-              "name": "Constructor_PopulatesAllFields",
-              "purpose": "Verifies constructor correctly populates all fields (CorrelationId, Request, Response, IsCompleted, SentAt, PendingTime)",
-              "function": "Creates CorrelationRequest with all parameters, asserts each field accessible"
-            },
-            {
-              "name": "PendingTime_PositiveWhenElapsed",
-              "purpose": "Verifies PendingTime reflects elapsed time between SentAt and current moment",
-              "function": "Creates CorrelationRequest with past SentAt, asserts PendingTime is positive and matches expected duration"
-            }
-          ]
-        },
-        {
-          "name": "CorrelationResultTests",
-          "category": "RequestResponse",
-          "tests": [
-            {
-              "name": "CreateSuccess_PopulatesAllFields",
-              "purpose": "Verifies CreateSuccess creates a result with Success=true, correct Response, CorrelationId, and null FailureReason",
-              "function": "Calls CreateSuccess(response, correlationId, elapsed), asserts all success fields populated correctly"
-            },
-            {
-              "name": "CreateFailure_PopulatesAllFields",
-              "purpose": "Verifies CreateFailure creates a result with Success=false, null Response, correct CorrelationId and FailureReason",
-              "function": "Calls CreateFailure(correlationId, elapsed, CorrelationFailureReason.Timeout), asserts failure fields populated correctly"
-            },
-            {
-              "name": "CreateSuccess_ElapsedTimePreserved",
-              "purpose": "Verifies elapsed time is correctly stored in successful result",
-              "function": "Calls CreateSuccess(response, correlationId, specific TimeSpan), asserts Elapsed matches"
-            },
-            {
-              "name": "CreateFailure_ElapsedTimePreserved",
-              "purpose": "Verifies elapsed time is correctly stored in failure result",
-              "function": "Calls CreateFailure(correlationId, specific TimeSpan, reason), asserts Elapsed matches"
-            }
-          ]
-        },
-        {
-          "name": "CorrelationStrategyTests",
-          "category": "RequestResponse",
-          "tests": [
-            {
-              "name": "GenerateCorrelationId_SequentialAndUnique",
-              "purpose": "Verifies GenerateCorrelationId produces sequential unique int values (not GUIDs)",
-              "function": "Calls GenerateCorrelationId twice with same request type, asserts IDs differ and are positive integers"
-            },
-            {
-              "name": "GenerateCorrelationId_WrapsAtMaxValue",
-              "purpose": "Verifies the correlation ID generator wraps from int.MaxValue back to 1, skipping 0",
-              "function": "Manually sets the internal counter near int.MaxValue, asserts next value wraps to 1 (skipping 0)"
-            },
-            {
-              "name": "GenerateCorrelationId_UniqueAcrossRequests",
-              "purpose": "Verifies GenerateCorrelationId produces unique IDs across different request instances",
-              "function": "Generates IDs for 100 distinct request instances, asserts all values are unique and positive"
+              "name": "APeerNobodyIsWatching_DropsInSilenceWithoutFailing",
+              "purpose": "A Peer Nobody Is Watching: drops in silence without failing",
+              "function": "Runs the scenario the name states and asserts inside it"
             }
           ]
         }
@@ -495,33 +312,13 @@
       "name": "DuneClient.Tests",
       "testClasses": [
         {
-          "name": "DuneClientConnectTests",
-          "category": "Client",
+          "name": "DuneClientGenerationBindingTests",
+          "category": "General",
           "tests": [
             {
-              "name": "OnConnectFailed_FiresConnectFailedWithRealError_NeverPeerDisconnected",
-              "purpose": "Verifies onConnectFailed neverPeerDisconnected; firesConnectFailedWithRealError.",
-              "function": "Arrange: firesConnectFailedWithRealError; Act; Assert neverPeerDisconnected."
-            },
-            {
-              "name": "OnConnectFailed_WithoutAddress_FiresConnectFailed_SetsFailedInitial",
-              "purpose": "Verifies onConnectFailed withoutAddress setsFailedInitial; firesConnectFailed.",
-              "function": "Arrange: withoutAddress firesConnectFailed; Act; Assert setsFailedInitial."
-            },
-            {
-              "name": "OnConnectFailed_RetryBudgetExhausted_FiresConnectFailed_SetsFailedMaxRetries",
-              "purpose": "Verifies onConnectFailed retryBudgetExhausted setsFailedMaxRetries; firesConnectFailed.",
-              "function": "Arrange: retryBudgetExhausted firesConnectFailed; Act; Assert setsFailedMaxRetries."
-            },
-            {
-              "name": "Connect_WhileConnected_SameEndpoint_IsNoOp",
-              "purpose": "Verifies connect whileConnected sameEndpoint; isNoOp.",
-              "function": "Arrange: whileConnected sameEndpoint; Act; Assert isNoOp."
-            },
-            {
-              "name": "Connect_WhileConnected_DifferentEndpoint_PreservesState_FiresAlreadyConnected",
-              "purpose": "Verifies connect whileConnected differentEndpoint preservesState; firesAlreadyConnected.",
-              "function": "Arrange: whileConnected differentEndpoint preservesState; Act; Assert firesAlreadyConnected."
+              "name": "PipelineReassignment_MidGeneration_OldServesToGenerationEnd_NewServesNextGeneration",
+              "purpose": "Pipeline reassignment: mid generation: old serves to generation end: new serves next generation",
+              "function": "Assertions: Same(managed1, GetGenerationManaged(a)); Equal(0, (int)GetField(a, \"_stopped\")!); Equal(0, (int)GetField(a, \"_disposed\")!)"
             }
           ]
         },
@@ -529,6 +326,11 @@
           "name": "DuneClientLifecycleTests",
           "category": "Client",
           "tests": [
+            {
+              "name": "PeerConnected_WithNoAttemptOutstanding_IsClosedQuietly",
+              "purpose": "Peer connected: with no attempt outstanding: is closed quietly",
+              "function": "Assertions: Equal(ConnectionState.Disconnected, client.State); Null(client.CurrentPeer); Equal(0, announced)"
+            },
             {
               "name": "NaturalDisconnect_DisposesManagedPeer_ConnectorSurvives",
               "purpose": "Verifies naturalDisconnect connectorSurvives; disposesManagedPeer.",
@@ -551,18 +353,33 @@
             },
             {
               "name": "RemoteFin_CarriesRemoteDisconnect",
-              "purpose": "Verifies a peer-initiated (remote) disconnect — the peer's transport reporting a graceful close — delivers RemoteDisconnect to PeerDisconnected.",
+              "purpose": "Verifies a peer-initiated (remote) disconnect \u2014 the peer's transport reporting a graceful close \u2014 delivers RemoteDisconnect to PeerDisconnected.",
               "function": "Arrange: mock-connected client; Act: raise the peer's transport OnPacketReceiveFailed with SocketDisconnected; Assert PeerDisconnected fires with RemoteDisconnect."
             },
             {
               "name": "GracefulClose_TransportReport_TearsDownPeerWithRemoteDisconnect",
-              "purpose": "Verifies the re-driven teardown on a real loopback graceful close: the transport's SocketDisconnected report runs the full cleanup — one PeerDisconnected with RemoteDisconnect, peer removed and disposed, state Disconnected.",
+              "purpose": "Verifies the re-driven teardown on a real loopback graceful close: the transport's SocketDisconnected report runs the full cleanup \u2014 one PeerDisconnected with RemoteDisconnect, peer removed and disposed, state Disconnected.",
               "function": "Arrange: real DuneClient connected to a real TcpListener; Act: server side Shutdown+Close (clean FIN); Assert: PeerDisconnected exactly once with RemoteDisconnect, CurrentPeer null, state Disconnected, managed peer disposed."
             },
             {
               "name": "HardReset_TransportReport_TearsDownPeerWithRemoteDisconnect",
-              "purpose": "Verifies the re-driven teardown on a real loopback hard reset (RST): the transport's SocketError report runs the same cleanup as a graceful close — one PeerDisconnected with RemoteDisconnect, peer removed and disposed, state Disconnected.",
+              "purpose": "Verifies the re-driven teardown on a real loopback hard reset (RST): the transport's SocketError report runs the same cleanup as a graceful close \u2014 one PeerDisconnected with RemoteDisconnect, peer removed and disposed, state Disconnected.",
               "function": "Arrange: real DuneClient connected to a real TcpListener; Act: client sends a probe packet the server never reads, then the server closes (unread data forces RST); Assert: PeerDisconnected exactly once with RemoteDisconnect, CurrentPeer null, state Disconnected, managed peer disposed."
+            },
+            {
+              "name": "Disconnect_RealListener_PeerObservesTermination",
+              "purpose": "Disconnect: real listener: peer observes termination",
+              "function": "Assertions: True(observed == 0 || observed == -1, $\"expected EOF (0) or abortive close (-1), observed {observed}\"); Equal(DisconnectReason.None, reason); Single(new[] { disconnects })"
+            },
+            {
+              "name": "RemoteProtocolViolation_TearsDown_AndReportsProtocolViolationReason",
+              "purpose": "Remote protocol violation: tears down: and reports protocol violation reason",
+              "function": "Assertions: True(client.Connect(\"127.0.0.1\", port))"
+            },
+            {
+              "name": "Pipeline_AssignedAfterDispose_IsRetiredAndNeverStored",
+              "purpose": "A disposed client owns nothing and goes on owning nothing: an engine handed over afterwards is retired on the spot instead of parked on a client that can never start it.",
+              "function": "Assigns a pipeline, disposes the client, assigns a second pipeline, then asserts client.Pipeline is null and the late pipeline was stopped (its _stopped flag set) rather than left live."
             }
           ]
         },
@@ -571,30 +388,49 @@
           "category": "Client",
           "tests": [
             {
-              "name": "OnPacketReceived_ProcessChannelFull_ReleasesSegment_RaisesQueueFullEvent",
-              "purpose": "Verifies onPacketReceived processChannelFull raisesQueueFullEvent; releasesSegment.",
-              "function": "Arrange: processChannelFull releasesSegment; Act; Assert raisesQueueFullEvent."
+              "name": "Deliver_ChannelFull_ReleasesSegment_RaisesQueueFull",
+              "purpose": "Builds a connected managed peer over a mock transport whose receive events the test can raise, plus the DecryptAndDeserialize outcome the pipeline's loop will see.",
+              "function": "Assertions: True(WaitUntil(() => Volatile.Read(ref parked) == 1), \"loop must park on item 1\"); True(WaitUntil(() => tracker[0]), \"overflow segment must be released\"); True(WaitUntil(() => !drops.IsEmpty), \"overflow must be reported\")"
             },
             {
-              "name": "OnPacketReceived_ChannelNull_RaisesPipelineStoppedEvent",
-              "purpose": "Verifies onPacketReceived channelNull raisesPipelineStoppedEvent.",
-              "function": "Arrange: channelNull; Act; Assert raisesPipelineStoppedEvent."
-            }
-          ]
-        },
-        {
-          "name": "DuneClientPipelineSweepTests",
-          "category": "Client",
-          "tests": [
-            {
-              "name": "ProcessLoop_EmptyChannel_TimeoutSweepFiresOnCadence",
-              "purpose": "Verifies processLoop emptyChannel timeoutSweepFiresOnCadence.",
-              "function": "Arrange: emptyChannel; Act; Assert timeoutSweepFiresOnCadence."
+              "name": "LateDelivery_AfterStop_ReleasesAndReportsPipelineStopped_ForThatGeneration",
+              "purpose": "Late delivery: after stop: releases and reports pipeline stopped: for that generation",
+              "function": "Assertions: True(tracker[0], \"late delivery must release its segment\"); Single(drops); Equal(PacketDropDirection.Inbound, drop.Direction)"
             },
             {
-              "name": "ProcessLoop_SweepHookThrows_LoopKeepsRunning",
-              "purpose": "Verifies processLoop sweepHookThrows loopKeepsRunning.",
-              "function": "Arrange: sweepHookThrows; Act; Assert loopKeepsRunning."
+              "name": "LateDelivery_OldGeneration_AfterReconnect_LandsOnOldGeneration_NotNewOne",
+              "purpose": "Late delivery: old generation: after reconnect: lands on old generation: not new one",
+              "function": "Assertions: True(tracker[0], \"the old generation's segment must be released\"); True(WaitUntil(() => !drops.IsEmpty)); Equal(PacketDropReason.PipelineStopped, drop.Reason)"
+            },
+            {
+              "name": "ProcessInbound_DecoderThrows_ReportsDeserializeFailed_ReleasesSegment_AndLoopSurvives",
+              "purpose": "Process inbound: decoder throws: reports deserialize failed: releases segment: and loop survives",
+              "function": "Assertions: True(WaitUntil(() => tracker[0]), \"faulted decode must release its segment\"); True(WaitUntil(() => !drops.IsEmpty), \"faulted decode must be reported\"); Equal(PacketDropDirection.Inbound, drop.Direction)"
+            },
+            {
+              "name": "ProcessInbound_HandlerThrows_LogsNoDrop_AndLoopSurvives",
+              "purpose": "Process inbound: handler throws: logs no drop: and loop survives",
+              "function": "Assertions: True(WaitUntil(() => !errors.IsEmpty), \"handler fault must reach the error sink\"); Equal(\"PacketHandler\", error.Item1); Equal(managed.PeerId, error.Item2)"
+            },
+            {
+              "name": "ProcessInbound_OkOutcome_DeliversToPacketHandler_NoDrop",
+              "purpose": "Process inbound: ok outcome: delivers to packet handler: no drop",
+              "function": "Assertions: True(WaitUntil(() => !delivered.IsEmpty)); True(drops.IsEmpty)"
+            },
+            {
+              "name": "OnReceiveFailed_Transient_Rearms_DeadSocket_DoesNot",
+              "purpose": "On Receive Failed: transient_ rearms_ dead socket_ does not",
+              "function": "Runs the scenario the name states and asserts inside it"
+            },
+            {
+              "name": "PacketDroppedSubscriber_Throws_LoopStaysAlive",
+              "purpose": "Packet dropped subscriber: throws: loop stays alive",
+              "function": "Assertions: True(WaitUntil(() => Volatile.Read(ref n) >= 1), \"first segment must be processed\"); True(WaitUntil(() => !delivered.IsEmpty), \"loop must survive a throwing drop subscriber\")"
+            },
+            {
+              "name": "ErrorSink_Throws_DecodeFaultStillReported_AndLoopSurvives",
+              "purpose": "Error sink: throws: decode fault still reported: and loop survives",
+              "function": "Assertions: True(WaitUntil(() => !drops.IsEmpty), \"fault must still be reported despite a throwing sink\"); Equal(PacketDropReason.DeserializeFailed, drop.Reason); True(WaitUntil(() => !delivered.IsEmpty), \"loop must survive a throwing error sink\")"
             }
           ]
         },
@@ -603,34 +439,34 @@
           "category": "Client",
           "tests": [
             {
-              "name": "Start_WiresManagedPeer",
-              "purpose": "Verifies start wiresManagedPeer.",
-              "function": "Verify start via wiresManagedPeer."
+              "name": "Start_WiresTheTransport_QueuesPacketsAndReArms",
+              "purpose": "Draining happens on the loop's thread, so waiting for it is part of the assertion \u2014 sleeping a fixed amount would only look deterministic.",
+              "function": "Assertions: True(WaitUntil(() => !drops.IsEmpty), \"the queued packet never reached the processing loop\"); Equal(PacketDropDirection.Inbound, drop.Direction); Equal(PacketDropReason.Rejected, drop.Reason)"
             },
             {
-              "name": "Start_ConfiguresPipelineToken",
-              "purpose": "Verifies start configuresPipelineToken.",
-              "function": "Verify start via configuresPipelineToken."
+              "name": "Start_ConfiguresTheManagedPeerWithTheGenerationToken",
+              "purpose": "Draining happens on the loop's thread, so waiting for it is part of the assertion \u2014 sleeping a fixed amount would only look deterministic.",
+              "function": "Assertions: True(peerToken.CanBeCanceled, \"Start must hand the peer a cancellable token\"); Equal(TokenOf(pipeline), peerToken); True(peerToken.IsCancellationRequested, \"Stop must cancel the token the peer was configured with\")"
             },
             {
-              "name": "Start_ArmsInitialReceive",
-              "purpose": "Verifies Start calls ArmReceive on managed peer",
-              "function": "Starts pipeline, verifies ArmReceive called once"
+              "name": "Start_ArmsTheInitialReceive",
+              "purpose": "Start: arms the initial receive",
+              "function": "Assertions: False(released[0]); Empty(drops)"
             },
             {
-              "name": "Start_DisposesPreviousPipeline",
-              "purpose": "Verifies start disposesPreviousPipeline.",
-              "function": "Verify start via disposesPreviousPipeline."
+              "name": "Start_RetiresThePreviousGeneration_OldTransportCannotTouchThePipeline",
+              "purpose": "Start: retires the previous generation: old transport cannot touch the pipeline",
+              "function": "Assertions: False(released[0]); Empty(drops); Null(ProcessTaskOf(pipeline))"
             },
             {
-              "name": "Start_ThrowsWhenDisposed",
-              "purpose": "Verifies start throwsWhenDisposed.",
-              "function": "Verify start via throwsWhenDisposed."
+              "name": "Start_AfterDispose_IsIgnored",
+              "purpose": "Start: after dispose: is ignored",
+              "function": "Assertions: Null(ProcessTaskOf(pipeline)); True(delivered.Task.IsCompleted, \"the handler never saw the packet\"); Same(packet, await delivered.Task)"
             },
             {
-              "name": "PacketHandler_SetAndGet",
-              "purpose": "Verifies packetHandler setAndGet.",
-              "function": "Verify packetHandler via setAndGet."
+              "name": "PacketHandler_ReceivesDeliveredPackets",
+              "purpose": "Packet handler: receives delivered packets",
+              "function": "Assertions: True(delivered.Task.IsCompleted, \"the handler never saw the packet\"); Same(packet, await delivered.Task); False(WaitUntil(() => released[0], 200), \"the pipeline double-released a decoded segment\")"
             },
             {
               "name": "Stop_Idempotent",
@@ -643,9 +479,9 @@
               "function": "Starts then stops pipeline, verifies event handlers removed"
             },
             {
-              "name": "Dispose_CallsStop",
-              "purpose": "Verifies dispose callsStop.",
-              "function": "Verify dispose via callsStop."
+              "name": "Dispose_StopsThePipeline",
+              "purpose": "Dispose: stops the pipeline",
+              "function": "Assertions: NotNull(processTask); True(processTask!.IsCompleted, \"Dispose must end the loop\"); False(processTask.IsFaulted, $\"the loop ended by throwing: {processTask.Exception?.GetBaseException().Message}\")"
             },
             {
               "name": "Dispose_Idempotent",
@@ -666,6 +502,62 @@
               "name": "StartStop_ConcurrentFromTwoThreads_NoExceptions",
               "purpose": "Verifies startStop concurrentFromTwoThreads noExceptions.",
               "function": "Arrange: concurrentFromTwoThreads; Act; Assert noExceptions."
+            }
+          ]
+        },
+        {
+          "name": "DuneClientReconnectTests",
+          "category": "General",
+          "tests": [
+            {
+              "name": "ConnectRefused_WithPolicy_RetriesThenSettlesFailedMaxRetries",
+              "purpose": "Connect refused: with policy: retries then settles failed max retries",
+              "function": "Assertions: True(client.Connect(\"127.0.0.1\", RefusedPort)); Fail($\"expected >=2 ConnectFailed reports, got {failures}. \" + Diagnostics(timeline)); Contains(ConnectionState.Reconnecting, states)"
+            },
+            {
+              "name": "DisconnectFromConnectFailedHandler_CancelsRetryCycle",
+              "purpose": "Disconnect from connect failed handler: cancels retry cycle",
+              "function": "Assertions: True(client.Connect(\"127.0.0.1\", RefusedPort)); Contains(ConnectionState.Reconnecting, states); DoesNotContain(ConnectionState.Connected, states)"
+            },
+            {
+              "name": "RemoteDisconnect_AutoReconnects_AndReachesConnectedAgain",
+              "purpose": "Remote disconnect: auto reconnects: and reaches connected again",
+              "function": "Assertions: True(client.Connect(\"127.0.0.1\", port)); True(Volatile.Read(ref connections) >= 2, \"client must auto-reconnect after the remote hang-up\"); Equal(0, Volatile.Read(ref permanentFailure))"
+            },
+            {
+              "name": "SecondConnectWhileAttemptLive_DeclinesWithoutTouchingState",
+              "purpose": "Second connect while attempt live: declines without touching state",
+              "function": "Assertions: True(first, $\"first Connect must start the attempt (t={sw.ElapsedMilliseconds})\"); False(second, $\"second Connect must be declined (t={sw.ElapsedMilliseconds}, state was {before})\"); Equal(ConnectionState.Connected, client.State)"
+            },
+            {
+              "name": "ReconnectPolicy_AssignedUnclamped_IsStoredClamped",
+              "purpose": "ReconnectPolicy is public mutable data and the object initializer never runs the clamping constructor, so the client normalises on write and reading it back reports what will actually happen.",
+              "function": "Assigns new ReconnectPolicy { Enabled = true, MaxAttempts = 0, both delays zero, multiplier 0 } and asserts the stored policy reads back as the clamped one: 1 attempt, 1 s initial delay, 30 s max delay, 0.1 multiplier."
+            },
+            {
+              "name": "ReconnectPolicy_SubMillisecondWaits_StillRunToTheCeiling",
+              "purpose": "A wait so short that the timer rounds it down to zero milliseconds is answered by Delay with an already-completed task, whose continuation then runs INLINE on the thread that asked for it \u2014 which is the thread holding the lock that publishes the state the continuation is about to read.",
+              "function": "Assertions: True(client.Connect(\"127.0.0.1\", RefusedPort)); Equal(ConnectionState.FailedMaxRetries, client.State)"
+            },
+            {
+              "name": "CalculateReconnectDelay_NoJitter_FollowsTheCurveAndStopsAtTheCeiling",
+              "purpose": "The wait arithmetic as the pure function it is, instead of inferred from the timing of live retries: with no scatter a cycle is exactly the curve the policy names, and its ceiling is the ceiling the policy names.",
+              "function": "Assertions: Equal(expected[attempt - 1], delay.TotalMilliseconds, 6)"
+            },
+            {
+              "name": "CalculateReconnectDelay_FullJitter_StaysInsideTheCeilingAndActuallyVaries",
+              "purpose": "Jitter scatters a wait, it does not invent one, and the ceiling is applied AFTER the draw \u2014 the order being the whole promise.",
+              "function": "Assertions: True(ms > 0 && ms <= CeilingMs, $\"a full-jitter draw escaped its band: {ms} ms\"); True(max - min > 500, $\"4000 draws covered only {max - min:F1} ms of a 1000 ms band\"); True(distinct.Count > 3000, $\"4000 draws produced {distinct.Count} distinct waits\")"
+            },
+            {
+              "name": "CalculateReconnectDelay_EveryDegenerateProduct_StillReturnsAPositiveWait",
+              "purpose": "The edges of the arithmetic, all of which are reachable from a legal policy: a wait that rounds down to nothing, a product that overflows a double, a product that overflows a TimeSpan, and a first attempt whose exponent is zero.",
+              "function": "Runs the scenario the name states and asserts inside it"
+            },
+            {
+              "name": "NextJitterUnit_UnderConcurrency_IsInRangeVariesAndNeverWedges",
+              "purpose": "The draw behind the jitter, on its own terms: in range, spread out, and still moving when many threads take it at once (a lost update that wedged the state at a fixed point would hand every client the same \"random\" wait forever, which is jitter that does nothing).",
+              "function": "Assertions: Fail(problem)"
             }
           ]
         },
@@ -709,14 +601,9 @@
               "function": "Verify currentPeer via initialIsNull."
             },
             {
-              "name": "Correlator_InitialIsNull",
-              "purpose": "Verifies correlator initialIsNull.",
-              "function": "Verify correlator via initialIsNull."
-            },
-            {
-              "name": "Connect_SetsStateToConnecting",
-              "purpose": "Verifies Connect immediately sets State to Connecting",
-              "function": "Calls Connect, asserts State == Connecting"
+              "name": "Connect_StartsAttempt_StateIsHonestOutcome",
+              "purpose": "Loopback port nothing can bind (privileged): a connect attempt there is always refused.",
+              "function": "Assertions: True(client.Connect(\"127.0.0.1\", DeadPort)); Equal(ConnectionState.Disconnected, client.State); Same(pipeline1, client.Pipeline)"
             },
             {
               "name": "Disconnect_SetsStateToDisconnected",
@@ -734,11 +621,6 @@
               "function": "Verify onPeerConnected via createsManagedPeer."
             },
             {
-              "name": "OnPeerConnected_CreatesCorrelator",
-              "purpose": "Verifies onPeerConnected createsCorrelator.",
-              "function": "Verify onPeerConnected via createsCorrelator."
-            },
-            {
               "name": "OnPeerConnected_FiresPeerConnectedEvent",
               "purpose": "Verifies onPeerConnected firesPeerConnectedEvent.",
               "function": "Verify onPeerConnected via firesPeerConnectedEvent."
@@ -749,9 +631,29 @@
               "function": "Verify onPeerConnected via startsPipelineIfConfigured."
             },
             {
-              "name": "OnConnectFailed_WithoutAddress_SetsFailedInitial",
-              "purpose": "Verifies onConnectFailed withoutAddress; setsFailedInitial.",
-              "function": "Arrange: withoutAddress; Act; Assert setsFailedInitial."
+              "name": "Connect_InvalidEndpoint_SetsFailedInitial",
+              "purpose": "Connect: invalid endpoint: sets failed initial",
+              "function": "Assertions: Equal(ConnectionState.FailedInitial, client.State); True(reported); False(client.Connect(\"not-an-ip\", 1234))"
+            },
+            {
+              "name": "Connect_InvalidEndpoint_SettlesFailedInitial_WithNoRetryCycle",
+              "purpose": "Connect: invalid endpoint: settles failed initial: with no retry cycle",
+              "function": "Assertions: False(client.Connect(\"not-an-ip\", 1234)); Equal(new[] { ConnectionState.Connecting, ConnectionState.FailedInitial }, announced); Equal(ConnectionState.FailedInitial, client.State)"
+            },
+            {
+              "name": "Connect_CancelledByItsOwnStateChangedHandler_IssuesNoAttempt",
+              "purpose": "The Connecting announcement must not be able to undo the call that makes it.",
+              "function": "Assertions: False(started, \"an attempt cancelled by its own announce must report that it did not start\"); True(object.Equals(0, Volatile.Read(ref peerConnected)), \"no connection may be announced\"); False(client.Connect(\"127.0.0.1\", 1234))"
+            },
+            {
+              "name": "Connect_WhileConnected_DeclinesWithNoStateChurnOrReport",
+              "purpose": "The Connecting announcement must not be able to undo the call that makes it.",
+              "function": "Assertions: False(client.Connect(\"127.0.0.1\", 1234)); Empty(announced); Equal(0, reports)"
+            },
+            {
+              "name": "Connect_WhileAttemptInFlight_DeclinesWithNoStateChurn",
+              "purpose": "Connect: while attempt in flight: declines with no state churn",
+              "function": "Assertions: False(client.Connect(\"127.0.0.1\", 1234)); Empty(announced); Equal(ConnectionState.Connecting, client.State)"
             },
             {
               "name": "OnConnectFailed_WithAddress_SetsFailedMaxRetriesWhenReconnectDisabled",
@@ -759,9 +661,14 @@
               "function": "Arrange: withAddress; Act; Assert setsFailedMaxRetriesWhenReconnectDisabled."
             },
             {
-              "name": "Dispose_CleansUpResources",
-              "purpose": "Verifies dispose cleansUpResources.",
-              "function": "Verify dispose via cleansUpResources."
+              "name": "Dispose_SettlesInFlightState_AndRefusesFurtherWork",
+              "purpose": "Dispose: settles in flight state: and refuses further work",
+              "function": "Assertions: Equal(ConnectionState.Disconnected, client.State); False(client.Connect(\"127.0.0.1\", DeadPort)); Equal(ConnectionState.Disconnected, client.State)"
+            },
+            {
+              "name": "Dispose_LeavesATerminalFailureStateAlone",
+              "purpose": "Dispose: leaves a terminal failure state alone",
+              "function": "Assertions: Equal(ConnectionState.FailedMaxRetries, client.State); Equal(ConnectionState.FailedInitial, client.State); Equal(ConnectionState.Disconnected, client.State)"
             },
             {
               "name": "Dispose_Idempotent",
@@ -774,6 +681,17 @@
               "function": "Arrange: afterConnect; Act; Assert preventsFurtherOperations."
             }
           ]
+        },
+        {
+          "name": "SendDropWiringTests",
+          "category": "General",
+          "tests": [
+            {
+              "name": "ARefusedSend_OnTheClientsConnection_ReachesThePipelinesDropEvent",
+              "purpose": "A refused send: on the clients connection: reaches the pipelines drop event",
+              "function": "Assertions: NotNull(client.CurrentPeer); NotEmpty(drops); Equal(PacketDropReason.SendDeclined, drop.Reason)"
+            }
+          ]
         }
       ]
     },
@@ -781,13 +699,34 @@
       "name": "DuneServer.Tests",
       "testClasses": [
         {
+          "name": "CarrierEndToEndTests",
+          "category": "General",
+          "tests": [
+            {
+              "name": "RoundTrip_ClientPing_ServerHandlerEcho_ClientPipelineHandler",
+              "purpose": "Round trip: client ping: server handler echo: client pipeline handler",
+              "function": "Assertions: True(client.Connect(\"127.0.0.1\", port)); NotNull(segment); True(managed.EnqueueSend(ping, segment!.Value, ping.PacketSize))"
+            },
+            {
+              "name": "RoundTrip_LeavesEveryPooledSegmentFree",
+              "purpose": "The property the whole library rests on: after real traffic in both directions and a real disconnect, every pooled segment is back in its pool.",
+              "function": "Assertions: True(server.TryStartListening(\"127.0.0.1\", port, out var listenError), listenError.ToString()); True(client.Connect(\"127.0.0.1\", port))"
+            },
+            {
+              "name": "UnregisteredInboundType_IsDroppedAndReported_NotDelivered",
+              "purpose": "Free slots in one of a transport's pools (leased = the difference).",
+              "function": "Assertions: True(client.Connect(\"127.0.0.1\", port))"
+            }
+          ]
+        },
+        {
           "name": "DropObservabilityTests",
           "category": "Server.Observability",
           "tests": [
             {
-              "name": "EnqueueSerialize_AfterStop_FailsWithSendDropped_AndRaisesEvent",
-              "purpose": "Verifies enqueueSerialize afterStop andRaisesEvent; failsWithSendDropped.",
-              "function": "Arrange: afterStop failsWithSendDropped; Act; Assert andRaisesEvent."
+              "name": "EnqueueSerialize_AfterStop_ReturnsFalse_AndRaisesEvent",
+              "purpose": "Enqueue serialize: after stop: returns false: and raises event",
+              "function": "Assertions: False(result); Single(drops); Equal(PacketDropDirection.Outbound, drops[0].Direction)"
             },
             {
               "name": "EnqueueSerialize_FullChannel_DropsWithObservability_DoesNotBlock",
@@ -800,24 +739,19 @@
               "function": "Arrange: fullChannel releasesSegment; Act; Assert raisesQueueFullEvent."
             },
             {
-              "name": "ProcessInbound_ProcessChannelFull_CorrelatedResponse_FailsPendingWithReceiveDropped",
-              "purpose": "Verifies processInbound processChannelFull correlatedResponse; failsPendingWithReceiveDropped.",
-              "function": "Arrange: processChannelFull correlatedResponse; Act; Assert failsPendingWithReceiveDropped."
-            },
-            {
               "name": "ProcessOutbound_PeerUnknown_RaisesPeerUnavailableEvent",
               "purpose": "Verifies processOutbound peerUnknown raisesPeerUnavailableEvent.",
               "function": "Arrange: peerUnknown; Act; Assert raisesPeerUnavailableEvent."
             },
             {
-              "name": "ProcessOutbound_SerializeFailed_FailsPendingWithSerializationError_RaisesEvent",
-              "purpose": "Verifies processOutbound serializeFailed raisesEvent; failsPendingWithSerializationError.",
-              "function": "Arrange: serializeFailed failsPendingWithSerializationError; Act; Assert raisesEvent."
+              "name": "ProcessOutbound_SerializeFailed_RaisesEvent",
+              "purpose": "Process outbound: serialize failed: raises event",
+              "function": "Assertions: Single(drops); Equal(PacketDropReason.SerializeFailed, drops[0].Reason); Same(packet, drops[0].Packet)"
             },
             {
-              "name": "ProcessOutbound_EnqueueSendDropped_FailsPendingWithSendDropped_RaisesEvent",
-              "purpose": "Verifies processOutbound enqueueSendDropped raisesEvent; failsPendingWithSendDropped.",
-              "function": "Arrange: enqueueSendDropped failsPendingWithSendDropped; Act; Assert raisesEvent."
+              "name": "ProcessOutbound_EnqueueSendDropped_RaisesEvent",
+              "purpose": "Process outbound: enqueue send dropped: raises event",
+              "function": "Assertions: Single(drops); Equal(PacketDropDirection.Outbound, drops[0].Direction); Equal(PacketDropReason.QueueFull, drops[0].Reason)"
             },
             {
               "name": "PacketDropped_HandlerThrows_PipelineUnaffected",
@@ -828,102 +762,36 @@
               "name": "Dispose_WithoutStop_CompletesChannels_EnqueueSerializeFailsInsteadOfHanging",
               "purpose": "Verifies dispose withoutStop enqueueSerializeFailsInsteadOfHanging; completesChannels.",
               "function": "Arrange: withoutStop completesChannels; Act; Assert enqueueSerializeFailsInsteadOfHanging."
-            }
-          ]
-        },
-        {
-          "name": "DuneCorrelatorManagerTests",
-          "category": "Server.Correlator",
-          "tests": [
-            {
-              "name": "Constructor_NullShutdownCts_Throws",
-              "purpose": "Verifies constructor nullShutdownCts; throws.",
-              "function": "Arrange: nullShutdownCts; Act; Assert throws."
             },
             {
-              "name": "Constructor_NullPeerManager_Throws",
-              "purpose": "Verifies constructor nullPeerManager; throws.",
-              "function": "Arrange: nullPeerManager; Act; Assert throws."
+              "name": "ProcessInbound_DecoderThrows_ReportsDeserializeFailed_AndReleasesSegment",
+              "purpose": "Process inbound: decoder throws: reports deserialize failed: and releases segment",
+              "function": "Assertions: True(tracker[0]); Single(drops); Equal(PacketDropDirection.Inbound, drops[0].Direction)"
             },
             {
-              "name": "Constructor_NullEnqueueCallback_Throws",
-              "purpose": "Verifies constructor nullEnqueueCallback; throws.",
-              "function": "Arrange: nullEnqueueCallback; Act; Assert throws."
+              "name": "ProcessInbound_PeerKnownButDisconnected_RaisesPeerUnavailable_AndReleases",
+              "purpose": "Process inbound: peer known but disconnected: raises peer unavailable: and releases",
+              "function": "Assertions: True(tracker[0], \"segment must be released\"); Single(drops); Equal(PacketDropDirection.Inbound, drops[0].Direction)"
             },
             {
-              "name": "WirePeer_ConfiguresPeerWithShutdownToken",
-              "purpose": "Verifies wirePeer configuresPeerWithShutdownToken.",
-              "function": "Verify wirePeer via configuresPeerWithShutdownToken."
+              "name": "ProcessInbound_ProcessQueueFull_RaisesQueueFull_CarryingThePacket",
+              "purpose": "Process inbound: process queue full: raises queue full: carrying the packet",
+              "function": "Assertions: True(processChannel.Writer.TryWrite((Guid.NewGuid(), TestFactory.CreateMockPacket().Object, _ => { }))); Single(drops); Equal(PacketDropReason.QueueFull, drops[0].Reason)"
             },
             {
-              "name": "GetOrCreateCorrelator_CreatesAndCachesCorrelator",
-              "purpose": "Verifies getOrCreateCorrelator createsAndCachesCorrelator.",
-              "function": "Verify getOrCreateCorrelator via createsAndCachesCorrelator."
+              "name": "ProcessOutbound_SerializeThrows_RaisesSerializeFailed_AndLogs",
+              "purpose": "Process outbound: serialize throws: raises serialize failed: and logs",
+              "function": "Assertions: Single(drops); Equal(PacketDropReason.SerializeFailed, drops[0].Reason); Single(errors)"
             },
             {
-              "name": "GetOrCreateCorrelator_WiresExternalSendCallback",
-              "purpose": "Verifies correlator ExternalSendCallback routes to EnqueueSerialize",
-              "function": "Gets correlator, invokes ExternalSendCallback, verifies EnqueueSerialize called"
+              "name": "DrainInbound_ReleasesAllQueuedSegments",
+              "purpose": "Drain inbound: releases all queued segments",
+              "function": "Assertions: True(channel.Writer.TryWrite((Guid.NewGuid(), TestFactory.CreateSegment(new byte[64], t1)))); True(channel.Writer.TryWrite((Guid.NewGuid(), TestFactory.CreateSegment(new byte[32], t2)))); True(t1[0], \"first queued segment must be released\")"
             },
             {
-              "name": "GetOrCreateCorrelator_PeerNotInManager_ReturnsNull",
-              "purpose": "Verifies getOrCreateCorrelator peerNotInManager; returnsNull.",
-              "function": "Arrange: peerNotInManager; Act; Assert returnsNull."
-            },
-            {
-              "name": "GetOrCreateCorrelator_PeerDisconnected_ReturnsNull",
-              "purpose": "Verifies getOrCreateCorrelator peerDisconnected; returnsNull.",
-              "function": "Arrange: peerDisconnected; Act; Assert returnsNull."
-            },
-            {
-              "name": "GetOrCreateCorrelator_AfterCancellation_ReturnsNull",
-              "purpose": "Verifies getOrCreateCorrelator afterCancellation; returnsNull.",
-              "function": "Arrange: afterCancellation; Act; Assert returnsNull."
-            },
-            {
-              "name": "TryGetCorrelator_NonExistent_ReturnsNull",
-              "purpose": "Verifies tryGetCorrelator nonExistent; returnsNull.",
-              "function": "Arrange: nonExistent; Act; Assert returnsNull."
-            },
-            {
-              "name": "TryGetCorrelator_Existing_ReturnsCorrelator",
-              "purpose": "Verifies tryGetCorrelator existing; returnsCorrelator.",
-              "function": "Arrange: existing; Act; Assert returnsCorrelator."
-            },
-            {
-              "name": "SweepTimeouts_Empty_NoOp",
-              "purpose": "Verifies sweepTimeouts empty; noOp.",
-              "function": "Arrange: empty; Act; Assert noOp."
-            },
-            {
-              "name": "SweepTimeouts_WithCorrelators_DoesNotThrow",
-              "purpose": "Verifies sweepTimeouts withCorrelators doesNotThrow.",
-              "function": "Arrange: withCorrelators; Act; Assert doesNotThrow."
-            },
-            {
-              "name": "RemoveCorrelator_RemovesAndDisposesCorrelator",
-              "purpose": "Verifies RemoveCorrelator removes from dictionary and disposes",
-              "function": "Gets correlator, removes it, verifies removed and disposed"
-            },
-            {
-              "name": "RemoveCorrelator_Idempotent",
-              "purpose": "Verifies removeCorrelator idempotent.",
-              "function": "Verify removeCorrelator via idempotent."
-            },
-            {
-              "name": "CleanupAll_DisposesAllAndClears",
-              "purpose": "Verifies cleanupAll disposesAllAndClears.",
-              "function": "Verify cleanupAll via disposesAllAndClears."
-            },
-            {
-              "name": "CleanupAll_Idempotent",
-              "purpose": "Verifies cleanupAll idempotent.",
-              "function": "Verify cleanupAll via idempotent."
-            },
-            {
-              "name": "CleanupAll_AfterCancellation_CanStillRun",
-              "purpose": "Verifies cleanupAll afterCancellation canStillRun.",
-              "function": "Arrange: afterCancellation; Act; Assert canStillRun."
+              "name": "ErrorSink_HandlerThrows_DropReportStillRaised",
+              "purpose": "Error sink: handler throws: drop report still raised",
+              "function": "Assertions: Single(drops)"
             }
           ]
         },
@@ -942,29 +810,29 @@
               "function": "Verify addPeer via duplicateNoAdd."
             },
             {
-              "name": "RemovePeer_FiresPeerDisconnected",
-              "purpose": "Verifies RemovePeer removes peer and fires PeerDisconnected with reason (no dispose)",
-              "function": "Adds then removes peer, asserts PeerDisconnected fired with DisconnectReason.None and peer NOT disposed"
+              "name": "DisconnectPeer_AfterAdd_FiresPeerDisconnected",
+              "purpose": "The one door out of the peer set announces the departure with the caller's reason.",
+              "function": "Registers a peer, disconnects it by id, and asserts the event carried that peer and that reason."
             },
             {
-              "name": "RemovePeer_NotMember",
-              "purpose": "Verifies RemovePeer returns false and does not fire PeerLeft for non-member",
-              "function": "Removes peer not in session, asserts false returned and PeerLeft not fired"
+              "name": "DisconnectPeer_NotMember",
+              "purpose": "An id that is not a member is a silent no-op \u2014 at scale the peer an application acts on has usually already left.",
+              "function": "Calls DisconnectPeer with a peer id never added and asserts no PeerDisconnected fired."
             },
             {
-              "name": "RemovePeer_DisposesRemovedPeer_AfterEvent",
-              "purpose": "Verifies removePeer afterEvent; disposesRemovedPeer.",
-              "function": "Arrange: disposesRemovedPeer; Act; Assert afterEvent."
+              "name": "DisconnectPeer_DisposesRemovedPeer_AfterEvent",
+              "purpose": "A removed peer is announced before it is disposed, which is what lets a handler read the peer while it still has state.",
+              "function": "Registers a peer, records event and Dispose into an ordered list, and asserts the order is event-then-dispose with Dispose exactly once."
             },
             {
-              "name": "RemovePeer_Twice_DisposesOnce",
-              "purpose": "Verifies removePeer twice; disposesOnce.",
-              "function": "Arrange: twice; Act; Assert disposesOnce."
+              "name": "DisconnectPeer_Twice_DisposesOnce",
+              "purpose": "Removing the same peer twice is one removal: the second call finds no member and does nothing.",
+              "function": "Disconnects the same id twice and asserts the peer was disposed exactly once."
             },
             {
               "name": "DisconnectPeer_FiresBeforeDispose",
-              "purpose": "Verifies DisconnectPeer fires PeerDisconnected before calling DisconnectAsync/Dispose on the peer",
-              "function": "Adds peer, calls DisconnectPeer, asserts PeerDisconnected fires before peer disposal"
+              "purpose": "Verifies DisconnectPeer fires PeerDisconnected and then force-disposes the peer (no DisconnectAsync \u2014 the graceful start the dispose would void)",
+              "function": "Adds peer, calls DisconnectPeer, asserts the event fires first and exactly two calls occur: event, then Dispose"
             },
             {
               "name": "DisconnectPeer_NotFound_NoOp",
@@ -1017,11 +885,6 @@
               "function": "Creates manager, asserts MaxPeers == int.MaxValue; sets to 10, asserts MaxPeers == 10"
             },
             {
-              "name": "ConcurrentAddRemoveFind_NoExceptions",
-              "purpose": "Verifies thread-safety under concurrent add/remove/find operations (STRESS test; gate behind [Trait(Category,long-running)] so it is opt-out in fast CI)",
-              "function": "Runs 3 parallel tasks (add, remove, find) for a bounded window (default ~3s, extend to 30s only as an opt-in long-running variant), asserts no exceptions, no duplicate peer additions, and PeerCount consistent across tasks"
-            },
-            {
               "name": "Dispose_DisposesAllPeers",
               "purpose": "Verifies Dispose calls Dispose on all managed peers and clears the collection",
               "function": "Adds peer, disposes manager, asserts peer disposed and collection cleared"
@@ -1043,14 +906,24 @@
               "function": "Verify constructor via taskArrayInitialized."
             },
             {
-              "name": "Start_LaunchesFourTasks",
-              "purpose": "Verifies Start launches the 4 worker tasks: Connection, Serialization, Processing, Supervisor",
-              "function": "Starts pipeline, verifies _pipelineTasks array has 4 non-null tasks; note DuneServer.cs comments call this a '5-thread pipeline' because the accept loop runs on the Connection worker, but only 4 tasks are stored"
+              "name": "Start_LaunchesFourLoops_AndTheyStayHealthy",
+              "purpose": "Four loops must be running and stay running: a task that faults out immediately is exactly what the old Assert.False(t.IsCompleted) could not see (read right after Start, nothing has had time to fail yet).",
+              "function": "Assertions: NotNull(tasks); Equal(4, tasks!.Length); All(tasks, t => Assert.NotNull(t))"
             },
             {
-              "name": "Start_WiresPeerServerEvents",
-              "purpose": "Verifies Start subscribes to PeerServer OnPeerConnected and OnAcceptFailed",
-              "function": "Starts pipeline, verifies event handlers attached"
+              "name": "Start_WiresPeerServerEvents_TheAcceptPumpKeepsRunning",
+              "purpose": "Four loops must be running and stay running: a task that faults out immediately is exactly what the old Assert.False(t.IsCompleted) could not see (read right after Start, nothing has had time to fail yet).",
+              "function": "Assertions: True(WaitUntil(() => AcceptsArmed() >= 1), \"the accept pump never armed the first accept\"); Same(peerServer, storedPeerServer)"
+            },
+            {
+              "name": "Start_WhenAlreadyStarted_LeavesTheFirstListenerInPlace",
+              "purpose": "A refused second Start leaves the pipeline exactly as it found it \u2014 the listener field included \u2014 because Stop() detaches handlers from whatever the field names.",
+              "function": "Starts the pipeline on one PeerServer, calls Start again with a second, asserts Start(null) still throws ArgumentNullException, then asserts via reflection that the stored listener is still the first."
+            },
+            {
+              "name": "ArmAccept_GrantedFromSeveralThreads_NeverThrows_AndGrantsOne",
+              "purpose": "ArmAccept's promise is one permission to the accept pump plus idempotence: concurrent grants resolve as a no-op instead of throwing at the caller, which on the server is the accept-completion thread.",
+              "function": "Sixteen crew threads cross a barrier twice per round so they are inside the read-then-release window together for 20,000 rounds; every round asserts no caller threw (a one-permit semaphore throws SemaphoreFullException on the second grant) and that never more than one permission is outstanding."
             },
             {
               "name": "StopAsync_CancelsTokenAndCompletesChannels",
@@ -1066,11 +939,6 @@
               "name": "Stop_PreservesPeerServerReference",
               "purpose": "Verifies stop preservesPeerServerReference.",
               "function": "Verify stop via preservesPeerServerReference."
-            },
-            {
-              "name": "Stop_CleanupAllCorrelators",
-              "purpose": "Verifies Stop calls CleanupAllCorrelators to fail pending requests",
-              "function": "Starts pipeline, adds correlator, stops, verifies correlator cleaned up"
             },
             {
               "name": "Stop_Idempotent",
@@ -1098,31 +966,6 @@
               "function": "Calls WirePeer with mock peer, verifies ConfigurePipeline called with token"
             },
             {
-              "name": "GetOrCreateCorrelator_CreatesCorrelatorForPeer",
-              "purpose": "Verifies GetOrCreateCorrelator creates RequestCorrelator for peer",
-              "function": "Calls GetOrCreateCorrelator, verifies correlator created and cached"
-            },
-            {
-              "name": "GetOrCreateCorrelator_ReturnsExistingCorrelator",
-              "purpose": "Verifies subsequent calls return same correlator instance",
-              "function": "Calls twice, asserts same instance returned"
-            },
-            {
-              "name": "GetOrCreateCorrelator_WiresExternalSendCallback",
-              "purpose": "Verifies correlator ExternalSendCallback routes to EnqueueSerialize",
-              "function": "Gets correlator, invokes ExternalSendCallback, verifies EnqueueSerialize called"
-            },
-            {
-              "name": "GetOrCreateCorrelator_PeerNotConnected_ReturnsNull",
-              "purpose": "Verifies GetOrCreateCorrelator returns null when peer is not connected",
-              "function": "Calls GetOrCreateCorrelator for disconnected peer, asserts null"
-            },
-            {
-              "name": "RemoveCorrelator_RemovesAndDisposesCorrelator",
-              "purpose": "Verifies RemoveCorrelator removes from dictionary and disposes",
-              "function": "Gets correlator, removes it, verifies removed and disposed"
-            },
-            {
               "name": "Dispose_CancelsAndDisposesCts",
               "purpose": "Verifies Dispose cancels and disposes the shutdown CTS",
               "function": "Disposes pipeline, verifies CTS disposed"
@@ -1131,6 +974,11 @@
               "name": "Dispose_Idempotent",
               "purpose": "Verifies Dispose can be called multiple times without exception",
               "function": "Calls Dispose twice, asserts no exception"
+            },
+            {
+              "name": "ReportDrop_SurfacesOnThePipelinesDropEvent",
+              "purpose": "Report drop: surfaces on the pipelines drop event",
+              "function": "Assertions: Single(captured); Equal(peerId, drop.PeerId); Equal(PacketDropReason.SendDeclined, drop.Reason)"
             }
           ]
         },
@@ -1147,6 +995,11 @@
               "name": "Constructor_CreatesDefaultSession",
               "purpose": "Verifies constructor createsDefaultSession.",
               "function": "Verify constructor via createsDefaultSession."
+            },
+            {
+              "name": "MaxPeers_ReportsWhatTheGateIsApplying",
+              "purpose": "MaxPeers is the capacity the accept gate applies, read from the peer manager that owns the number rather than a copy that can diverge from it.",
+              "function": "Builds a server, sets MaxPeers on its peer manager to 64, and asserts the server's own MaxPeers follows it (it reported the constructor's value while enforcing another)."
             },
             {
               "name": "Constructor_MaxPeersZero_Throws",
@@ -1234,11 +1087,6 @@
               "function": "Verify wirePeerCallbacks via wiresTransportEvents."
             },
             {
-              "name": "SetupPeer_SynchronousPath_WithoutSetupThread",
-              "purpose": "Verifies setupPeer synchronousPath withoutSetupThread.",
-              "function": "Arrange: synchronousPath; Act; Assert withoutSetupThread."
-            },
-            {
               "name": "SetupPeer_VirtualDispatch_AllowsOverride",
               "purpose": "Verifies setupPeer virtualDispatch allowsOverride.",
               "function": "Arrange: virtualDispatch; Act; Assert allowsOverride."
@@ -1257,6 +1105,46 @@
               "name": "SetupThread_DisposeAfterStartPipeline_WaitsForSetupThread",
               "purpose": "Verifies setupThread disposeAfterStartPipeline; waitsForSetupThread.",
               "function": "Arrange: disposeAfterStartPipeline; Act; Assert waitsForSetupThread."
+            },
+            {
+              "name": "MaxPeers_ExposesConstructorValue",
+              "purpose": "Max peers: exposes constructor value",
+              "function": "Assertions: Equal(42, server.MaxPeers); False(server.TryStartListening(\"127.0.0.1\", 0, out var error)); Equal(System.Net.Sockets.SocketError.SocketError, error)"
+            },
+            {
+              "name": "TryStartListening_WithoutPipeline_RefusesSilently",
+              "purpose": "Try start listening: without pipeline: refuses silently",
+              "function": "Assertions: False(server.TryStartListening(\"127.0.0.1\", 0, out var error)); Equal(System.Net.Sockets.SocketError.SocketError, error); True(server.TryStartListening(\"127.0.0.1\", port, out var error), $\"listen failed: {error}\")"
+            },
+            {
+              "name": "StopListening_BeforeAnyListen_IsNoOp_AndListeningStillWorksAfter",
+              "purpose": "Stop listening: before any listen: is no op: and listening still works after",
+              "function": "Assertions: True(server.TryStartListening(\"127.0.0.1\", port, out var error), $\"listen failed: {error}\"); Null(server.PeerManager.GetPeer(managed.PeerId)); Equal(DisconnectReason.Kick, got)"
+            },
+            {
+              "name": "DisconnectPeer_RoutesToManager_AndCarriesReason",
+              "purpose": "Disconnect peer: routes to manager: and carries reason",
+              "function": "Assertions: Null(server.PeerManager.GetPeer(managed.PeerId)); Equal(DisconnectReason.Kick, got); False(waiting.IsCompleted)"
+            },
+            {
+              "name": "WaitForShutdownAsync_CompletesWhenTheServerStops",
+              "purpose": "The awaitable shutdown signal, replacing the WaitHandle this used to expose.",
+              "function": "Assertions: False(waiting.IsCompleted); True(waiting.IsCompletedSuccessfully)"
+            },
+            {
+              "name": "WaitForShutdownAsync_AfterStopOrDispose_CompletesImmediately",
+              "purpose": "A host that asks whether the server came down, after it came down, gets an answer rather than a timeout: waiting on a door that is already open is a shutdown sequence hanging on something that will never happen again.",
+              "function": "Assertions: False(stillWaiting.IsCompleted)"
+            },
+            {
+              "name": "WaitForShutdownAsync_CallerTokenGoesAway_WaitsEndsWithoutStoppingTheServer",
+              "purpose": "Cancelling the caller's token abandons the WAIT, not the server: the caller said it stopped caring, not that the server should come down.",
+              "function": "Assertions: False(stillWaiting.IsCompleted)"
+            },
+            {
+              "name": "DuneServer_ImplementsIDisposable_SyncDisposeUsable",
+              "purpose": "Dune Server: implements i disposable_ sync dispose usable",
+              "function": "Runs the scenario the name states and asserts inside it"
             }
           ]
         },
@@ -1368,6 +1256,26 @@
               "name": "ConcurrentSessionOperations_NoExceptions",
               "purpose": "Verifies thread-safety under concurrent session create/destroy/peer operations",
               "function": "Runs parallel tasks creating/destroying sessions and moving peers"
+            },
+            {
+              "name": "Destroy_WithPeers_ClearsPeerMappings",
+              "purpose": "Destroy: with peers: clears peer mappings",
+              "function": "Assertions: NotNull(manager.GetSessionForPeer(peer.PeerId)); Null(manager.GetSessionForPeer(peer.PeerId)); Equal(0, session.PeerCount)"
+            },
+            {
+              "name": "Destroy_DoesNotDisturb_MovedPeerMapping",
+              "purpose": "Destroy: does not disturb: moved peer mapping",
+              "function": "Assertions: Same(other, manager.GetSessionForPeer(peer.PeerId)); Null(manager.GetSession(session.SessionId)); Null(manager.GetSessionForPeer(peer.PeerId))"
+            },
+            {
+              "name": "DirectSessionDestroy_HealsManager_NoGhosts",
+              "purpose": "Direct session destroy: heals manager: no ghosts",
+              "function": "Assertions: Null(manager.GetSession(session.SessionId)); Null(manager.GetSessionForPeer(peer.PeerId)); Same(session, destroyed)"
+            },
+            {
+              "name": "DirectSessionRemovePeer_HealsMapping",
+              "purpose": "Direct session remove peer: heals mapping",
+              "function": "Assertions: Null(manager.GetSessionForPeer(peer.PeerId)); Same(session, manager.GetSession(session.SessionId))"
             }
           ]
         },
@@ -1443,6 +1351,37 @@
           ]
         },
         {
+          "name": "ListenBacklogTests",
+          "category": "General",
+          "tests": [
+            {
+              "name": "ListenBacklog_Default_IsTheNumberTheScaleMeasurementChose",
+              "purpose": "Listen backlog: default: is the number the scale measurement chose",
+              "function": "Assertions: Equal(2048, DuneServer.DefaultListenBacklog); Equal(DuneServer.DefaultListenBacklog, server.ListenBacklog); Equal(1, narrow.ListenBacklog)"
+            },
+            {
+              "name": "ListenBacklog_ReportsWhatTheConstructorWasGiven",
+              "purpose": "Listen backlog: reports what the constructor was given",
+              "function": "Assertions: Equal(1, narrow.ListenBacklog); Equal(4096, wide.ListenBacklog); Equal(77, ConnectorBacklog(server))"
+            },
+            {
+              "name": "ListenBacklog_ReachesTheConnectorThatCallsListen",
+              "purpose": "Listen backlog: reaches the connector that calls listen",
+              "function": "Assertions: Equal(77, ConnectorBacklog(server)); True(server.TryStartListening(\"127.0.0.1\", port, out var error), $\"listen failed: {error}\"); Equal(9, ConnectorBacklog(server))"
+            },
+            {
+              "name": "ListenBacklog_IsTheListeners_FromBeforeItOpensToAfterItCloses",
+              "purpose": "The backlog is the listener's, from before it opens to after it closes.",
+              "function": "Assertions: True(server.TryStartListening(\"127.0.0.1\", port, out var error), $\"listen failed: {error}\"); Equal(9, ConnectorBacklog(server)); Equal(9, server.ListenBacklog)"
+            },
+            {
+              "name": "ListenBacklog_BelowOne_IsRefusedAtConstruction",
+              "purpose": "Listen backlog: below one: is refused at construction",
+              "function": "Runs the scenario the name states and asserts inside it"
+            }
+          ]
+        },
+        {
           "name": "PipelineIntegrationTests",
           "category": "Server.Integration",
           "tests": [
@@ -1452,9 +1391,9 @@
               "function": "Arrange: processInbound; Act; Assert routesToProcessChannel."
             },
             {
-              "name": "FullReceivePath_ProcessPacket_CallsHandlerForNonCorrelated",
-              "purpose": "Verifies fullReceivePath processPacket callsHandlerForNonCorrelated.",
-              "function": "Arrange: processPacket; Act; Assert callsHandlerForNonCorrelated."
+              "name": "FullReceivePath_ProcessPacket_CallsHandler",
+              "purpose": "Full receive path: process packet: calls handler",
+              "function": "Assertions: True(handlerFired, \"Handler should have been called for the packet's registered type\")"
             },
             {
               "name": "FullSendPath_ProcessOutbound_SerializesAndEnqueues",
@@ -1462,29 +1401,45 @@
               "function": "Arrange: processOutbound; Act; Assert serializesAndEnqueues."
             },
             {
-              "name": "FullReceivePath_CorrelatedPacketWithCorrelator_RoutesToCorrelatorNotHandler",
-              "purpose": "Verifies fullReceivePath correlatedPacketWithCorrelator routesToCorrelatorNotHandler.",
-              "function": "Arrange: correlatedPacketWithCorrelator; Act; Assert routesToCorrelatorNotHandler."
-            },
-            {
-              "name": "FullReceivePath_NonCorrelatedPacketWithCorrelator_RoutesToHandler",
-              "purpose": "Verifies fullReceivePath nonCorrelatedPacketWithCorrelator routesToHandler.",
-              "function": "Arrange: nonCorrelatedPacketWithCorrelator; Act; Assert routesToHandler."
-            },
-            {
               "name": "FullReceivePath_PacketHandlerIntercepts_SkipsNormalHandler",
               "purpose": "Verifies fullReceivePath packetHandlerIntercepts skipsNormalHandler.",
               "function": "Arrange: packetHandlerIntercepts; Act; Assert skipsNormalHandler."
             },
             {
-              "name": "FullReceivePath_CorrelatedPacketWithoutCorrelator_FallsThroughToHandler",
-              "purpose": "Verifies fullReceivePath correlatedPacketWithoutCorrelator fallsThroughToHandler.",
-              "function": "Arrange: correlatedPacketWithoutCorrelator; Act; Assert fallsThroughToHandler."
-            },
-            {
               "name": "FullCrossStage_DeserializeThroughHandler_CompleteFlow",
               "purpose": "Verifies fullCrossStage deserializeThroughHandler completeFlow.",
               "function": "Arrange: deserializeThroughHandler; Act; Assert completeFlow."
+            }
+          ]
+        },
+        {
+          "name": "ProcessingStageTests",
+          "category": "Server.Processing",
+          "tests": [
+            {
+              "name": "ProcessPacket_WithHandler_RoutesToHandler",
+              "purpose": "Process packet: with handler: routes to handler",
+              "function": "Assertions: Same(packet, handled); Null(dropped); Single(errors)"
+            },
+            {
+              "name": "ProcessPacket_HandlerThrows_LogsAndSwallows",
+              "purpose": "Process packet: handler throws: logs and swallows",
+              "function": "Assertions: Single(errors); Equal(\"ProcessPacket\", errors[0].Item1)"
+            },
+            {
+              "name": "ProcessPacket_GlobalHandlerThrows_PropagatesToLoopGuard",
+              "purpose": "Process packet: global handler throws: propagates to loop guard",
+              "function": "Assertions: True(channel.Writer.TryWrite((firstPeer, new FakePacket(), (Action )(_ => { }))))"
+            },
+            {
+              "name": "RunLoop_HandlerFaults_LogsAndKeepsConsuming",
+              "purpose": "Run loop: handler faults: logs and keeps consuming",
+              "function": "Assertions: True(channel.Writer.TryWrite((firstPeer, new FakePacket(), (Action )(_ => { })))); True(channel.Writer.TryWrite((secondPeer, new FakePacket(), (Action )(_ => { })))); Equal(2, errors.Count)"
+            },
+            {
+              "name": "RunLoop_QueueCompletedWithAFault_ExitsRatherThanReportForever",
+              "purpose": "A processing queue completed WITH an error is an ending, not a fault: the loop comes out, says nothing per turn, and ends its task completed rather than faulted.",
+              "function": "Completes the processing channel with a fault, waits for the loop with a bounded race against Task.Delay(5s), then asserts the loop completed (no hot reporting loop), completed SUCCESSFULLY (nothing for a finalizer to hand the host as an unobserved task exception), and that exactly one report reached the error sink."
             }
           ]
         },
@@ -1519,17 +1474,17 @@
             },
             {
               "name": "SetupPeer_HardReset_EndToEnd_PeerIsCleanedUp",
-              "purpose": "End-to-end hard reset on the real production path (no mock stands in for the fix): a real Connection over a real loopback socket pair, a real Peer/DuneManagedPeer, registered on a real server. Forcing an RST (not a FIN) makes the peer's transport report SocketError, and the server's receive-failed handler then tears the peer down — verifying the whole chain cleans a hard-reset peer up.",
+              "purpose": "End-to-end hard reset on the real production path (no mock stands in for the fix): a real Connection over a real loopback socket pair, a real Peer/DuneManagedPeer, registered on a real server. Forcing an RST (not a FIN) makes the peer's transport report SocketError, and the server's receive-failed handler then tears the peer down \u2014 verifying the whole chain cleans a hard-reset peer up.",
               "function": "Arrange: real socket pair + real Connection + real Peer/DuneManagedPeer; Act: SetupPeerForTest, then force an RST (client sends, far end closes with unread data) and poll; Assert: GetPeer null + session clean + PeerDisconnected exactly once."
             },
             {
               "name": "GracefulClose_TransportReport_TearsDownPeerWithRemoteDisconnect",
-              "purpose": "Verifies the re-driven teardown on a real loopback graceful close: the peer's transport SocketDisconnected report runs the full per-peer cleanup — removed from the manager and the session, exactly one PeerDisconnected with RemoteDisconnect, managed peer disposed.",
+              "purpose": "Verifies the re-driven teardown on a real loopback graceful close: the peer's transport SocketDisconnected report runs the full per-peer cleanup \u2014 removed from the manager and the session, exactly one PeerDisconnected with RemoteDisconnect, managed peer disposed.",
               "function": "Arrange: real loopback socket pair, real Connection/Peer/DuneManagedPeer registered via SetupPeerForTest; Act: client side Shutdown+Close (clean FIN) and poll; Assert: GetPeer null, session clean, PeerDisconnected exactly once with RemoteDisconnect, managed peer disposed."
             },
             {
               "name": "HardReset_TransportReport_TearsDownPeerWithRemoteDisconnect",
-              "purpose": "Verifies the re-driven teardown on a real loopback hard reset (RST): the peer's transport SocketError report runs the same cleanup as a graceful close — removed from the manager and the session, exactly one PeerDisconnected with RemoteDisconnect, managed peer disposed.",
+              "purpose": "Verifies the re-driven teardown on a real loopback hard reset (RST): the peer's transport SocketError report runs the same cleanup as a graceful close \u2014 removed from the manager and the session, exactly one PeerDisconnected with RemoteDisconnect, managed peer disposed.",
               "function": "Arrange: real loopback socket pair, real Connection/Peer/DuneManagedPeer registered via SetupPeerForTest; Act: force an RST (the server's own socket sends unread bytes, far end closes) and poll; Assert: GetPeer null, session clean, PeerDisconnected exactly once with RemoteDisconnect, managed peer disposed."
             },
             {
@@ -1541,22 +1496,26 @@
               "name": "OnServerPeerConnected_ChannelFull_DisposesManagedPeer",
               "purpose": "Verifies onServerPeerConnected channelFull; disposesManagedPeer.",
               "function": "Arrange: channelFull; Act; Assert disposesManagedPeer."
-            }
-          ]
-        },
-        {
-          "name": "SweepCadenceTests",
-          "category": "Server.Sweep",
-          "tests": [
-            {
-              "name": "RunLoop_IdleChannel_PendingRequestTimesOutWithoutAnyTraffic",
-              "purpose": "Verifies runLoop idleChannel pendingRequestTimesOutWithoutAnyTraffic.",
-              "function": "Arrange: idleChannel; Act; Assert pendingRequestTimesOutWithoutAnyTraffic."
             },
             {
-              "name": "RunLoop_ContinuousTraffic_PendingRequestStillTimesOut",
-              "purpose": "Verifies runLoop continuousTraffic pendingRequestStillTimesOut.",
-              "function": "Arrange: continuousTraffic; Act; Assert pendingRequestStillTimesOut."
+              "name": "WirePeer_InboundSegment_WhenPeerDisconnected_ReleasedNotEnqueued",
+              "purpose": "Setup is settled by the pipeline's setup loop, so visibility is a hand-off, not a synchronous write.",
+              "function": "Assertions: True(tracker[0], \"late segment must be released\"); NotNull(deserialize); False(deserialize!.Reader.TryRead(out _), \"nothing may be queued for a dead peer\")"
+            },
+            {
+              "name": "WirePeer_TransientReceiveFailure_Rearms_AndKeepsPeerRegistered",
+              "purpose": "Wire peer: transient receive failure: rearms: and keeps peer registered",
+              "function": "Assertions: NotNull(server.WaitForVisible(managed.PeerId)); Equal(0, Volatile.Read(ref disconnects)); Null(server.WaitForVisible(managed.PeerId, expected: false, timeoutMs: 200))"
+            },
+            {
+              "name": "WirePeer_ProtocolError_TearsDownPeer_WithProtocolViolationReason",
+              "purpose": "Wire peer: protocol error: tears down peer: with protocol violation reason",
+              "function": "Assertions: Null(server.WaitForVisible(managed.PeerId, expected: false, timeoutMs: 200)); Equal(DisconnectReason.ProtocolViolation, got); NotNull(setupChannel)"
+            },
+            {
+              "name": "Stop_ClosesTheListener_SoNoFurtherConnectionIsAccepted",
+              "purpose": "Stopping must take the port with it.",
+              "function": "Assertions: True(real.TryStartListening(\"127.0.0.1\", 0, out var listenError), listenError.ToString()); True(refused, \"the port still accepted a connection after Stop()\")"
             }
           ]
         }

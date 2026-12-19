@@ -2,7 +2,7 @@ using System;
 using System.Threading;
 using System.Threading.Channels;
 using System.Threading.Tasks;
-using DuneApplication.RequestResponse.Interfaces;
+using DuneApplication.Pipeline;
 using DunePresentation.Packet.Interfaces;
 
 namespace DuneServer
@@ -14,44 +14,47 @@ namespace DuneServer
             public static async Task RunLoop(DuneServerPipeline owner, CancellationToken token)
             {
                 var reader = owner._processChannel.Reader;
-                var sweepInterval = TimeSpan.FromMilliseconds(100);
-                var lastSweep = DateTime.UtcNow;
 
                 try
                 {
                     while (!token.IsCancellationRequested)
                     {
+                        // The wait is guarded apart from the work, which closes two holes at once.
+                        // The shape this replaced had a single catch-all around the wait that logged
+                        // and continued: a queue completed WITH an error throws on every wait from
+                        // then on, for the life of the process, so that loop reported hot forever.
+                        // So an ordinary close (which returns false) and a cancel leave quietly, and
+                        // anything else unwinds out of here to the funnel that started this loop
+                        // (see StartLoop): this loop's drain runs as it unwinds, the fault is
+                        // reported once, and no loop task ends faulted. Where the distinction is
+                        // worth having, reader.Completion still says whether the queue was closed
+                        // with a reason — an ending — or this was a genuine fault.
+                        bool more;
                         try
                         {
-                            var readTask = reader.WaitToReadAsync(token).AsTask();
-                            var delayTask = Task.Delay(sweepInterval, token);
-                            var winner = await Task.WhenAny(readTask, delayTask).ConfigureAwait(false);
-
-                            while (reader.TryRead(out var item))
-                            {
-                                var peerId = item.Item1;
-                                var packet = item.Item2;
-                                var handler = item.Item3;
-                                ProcessPacket(owner, peerId, packet, handler);
-                            }
-
-                            var now = DateTime.UtcNow;
-                            if (now - lastSweep >= sweepInterval)
-                            {
-                                lastSweep = now;
-                                owner._correlatorManager.SweepTimeouts(new DateTimeOffset(now));
-                            }
-
-                            if (winner == readTask && readTask.IsCompletedSuccessfully && !readTask.Result)
-                                break;
+                            more = await reader.WaitToReadAsync(token).ConfigureAwait(false);
                         }
                         catch (OperationCanceledException)
                         {
                             break;
                         }
-                        catch (Exception ex)
+                        catch (ChannelClosedException)
                         {
-                            owner.LogPipelineError("ProcessingLoop", Guid.Empty, ex);
+                            break;
+                        }
+
+                        if (!more) break;
+
+                        while (reader.TryRead(out var item))
+                        {
+                            try
+                            {
+                                ProcessPacket(owner, item.PeerId, item.Packet, item.Handler);
+                            }
+                            catch (Exception ex)
+                            {
+                                owner.LogPipelineError("ProcessingLoop", item.PeerId, ex);
+                            }
                         }
                     }
                 }
@@ -60,28 +63,26 @@ namespace DuneServer
                     // Runs on every exit path, including an unexpected fault. (Items are
                     // packets, not segments — nothing to release, but the drain keeps the
                     // channel empty for whatever reads it next.)
-                    while (reader.TryRead(out var item)) { }
+                    while (reader.TryRead(out _)) { }
                 }
             }
 
             internal static void ProcessPacket(DuneServerPipeline owner, Guid peerId, IPacket packet, Action<IPacket> handler)
             {
-                if (owner._packetHandler != null && owner._packetHandler(peerId, packet))
+                // Read the field once. A null-test on the field followed by a call through it
+                // re-reads it, and a caller that cleared it in between — an application taking
+                // its hook away while packets are in flight — is then a null reference on the
+                // processing loop, which is not the loop's fault to take.
+                var hook = owner._packetHandler;
+                if (hook != null && hook(peerId, packet))
                     return;
-
-                if (packet is ICorrelatedPacket correlatedPacket)
-                {
-                    var correlator = owner._correlatorManager.TryGetCorrelator(peerId);
-                    if (correlator != null)
-                    {
-                        correlator.OnResponse(correlatedPacket);
-                        return; 
-                    }
-                }
 
                 try
                 {
-                    handler?.Invoke(packet);
+                    // The handler comes from the packet registry, which never hands out a null
+                    // one: calling through it directly says so, where `?.` would have quietly
+                    // swallowed a registry bug as a packet nobody handled.
+                    handler(packet);
                 }
                 catch (Exception ex)
                 {

@@ -4,8 +4,6 @@ using System.Threading.Channels;
 using System.Threading.Tasks;
 using DuneApplication.Peer;
 using DuneApplication.Pipeline;
-using DuneApplication.RequestResponse;
-using DuneApplication.RequestResponse.Interfaces;
 using DunePresentation.Packet.Interfaces;
 using DuneTransport.BufferManager;
 
@@ -22,18 +20,40 @@ namespace DuneServer
                 {
                     while (true)
                     {
+                        // The wait and the work are guarded separately, on purpose. An ended wait
+                        // (cancelled, or the queue closed by Stop) is how this loop is meant to
+                        // finish, so it leaves without a report; any other fault while waiting is
+                        // reported once through the funnel that started this loop, after this loop's
+                        // drain has run. What must NOT end the loop is one packet's unexpected
+                        // fault: the peer behind it is reported, and every peer still in the queue
+                        // gets its turn. Treating the two alike either spins a closed queue hot or
+                        // silences a real fault.
+                        bool more;
                         try
                         {
-                            if (!await reader.WaitToReadAsync(token).ConfigureAwait(false))
-                                break;
-                            while (reader.TryRead(out var item))
-                            {
-                                ProcessInbound(owner, item.Item1, item.Item2);
-                            }
+                            more = await reader.WaitToReadAsync(token).ConfigureAwait(false);
                         }
                         catch (OperationCanceledException)
                         {
                             break;
+                        }
+                        catch (ChannelClosedException)
+                        {
+                            break;
+                        }
+
+                        if (!more) break;
+
+                        while (reader.TryRead(out var item))
+                        {
+                            try
+                            {
+                                ProcessInbound(owner, item.PeerId, item.Segment);
+                            }
+                            catch (Exception ex)
+                            {
+                                owner.LogPipelineError("InboundLoop", item.PeerId, ex);
+                            }
                         }
                     }
                 }
@@ -52,18 +72,36 @@ namespace DuneServer
                 {
                     while (true)
                     {
+                        // Same split as the inbound loop: an ended wait finishes the loop quietly,
+                        // any other fault while waiting finishes it and is reported once by the
+                        // funnel, and one packet's unexpected fault is reported with the queue
+                        // carrying on.
+                        bool more;
                         try
                         {
-                            if (!await reader.WaitToReadAsync(token).ConfigureAwait(false))
-                                break;
-                            while (reader.TryRead(out var item))
-                            {
-                                ProcessOutbound(owner, item.Item1, item.Item2);
-                            }
+                            more = await reader.WaitToReadAsync(token).ConfigureAwait(false);
                         }
                         catch (OperationCanceledException)
                         {
                             break;
+                        }
+                        catch (ChannelClosedException)
+                        {
+                            break;
+                        }
+
+                        if (!more) break;
+
+                        while (reader.TryRead(out var item))
+                        {
+                            try
+                            {
+                                ProcessOutbound(owner, item.PeerId, item.Packet);
+                            }
+                            catch (Exception ex)
+                            {
+                                owner.LogPipelineError("OutboundLoop", item.PeerId, ex);
+                            }
                         }
                     }
                 }
@@ -82,33 +120,39 @@ namespace DuneServer
                 if (peer == null || !peer.IsConnected)
                 {
                     segment.Release();
-                    owner.RaisePacketDropped(new PacketDropInfo(peerId, null, PacketDropDirection.Inbound, PacketDropReason.PeerUnavailable));
+                    owner.RaisePacketDropped(new PacketDropInfo(peerId, null, PacketDropDirection.Inbound,
+                        PacketDropReason.PeerUnavailable));
                     return;
                 }
 
                 try
                 {
-                    var (result, _) = peer.Peer.DecryptAndDeserialize(segment);
+                    var (result, error) = peer.Peer.DecryptAndDeserialize(segment);
                     if (result.HasValue)
                     {
                         var packet = result.Value.Packet;
-                        var handler = result.Value.Handler;
-                        if (owner._processChannel.Writer.TryWrite(new ValueTuple<Guid, IPacket, Action<IPacket>>(peerId, packet, handler)))
+                        if (!owner._processChannel.Writer.TryWrite((peerId, packet, result.Value.Handler)))
                         {
+                            owner.RaisePacketDropped(new PacketDropInfo(peerId, packet, PacketDropDirection.Inbound,
+                                PacketDropReason.QueueFull));
                         }
-                        else
-                        {
-                            if (packet is ICorrelatedPacket correlated)
-                                owner._correlatorManager.TryGetCorrelator(peerId)?.FailPending(correlated.CorrelationId, CorrelationFailureReason.ReceiveDropped);
-                            owner.RaisePacketDropped(new PacketDropInfo(peerId, packet, PacketDropDirection.Inbound, PacketDropReason.QueueFull));
-                        }
+                    }
+                    else
+                    {
+                        // Library rejected: too short to frame, undecryptable, an unregistered
+                        // type, a field reader that said no. The library released the segment
+                        // before handing back this outcome, so this branch reports only —
+                        // releasing again would hand the pool the same slot twice.
+                        owner.RaisePacketDropped(new PacketDropInfo(peerId, null, PacketDropDirection.Inbound,
+                            PacketDropReason.Rejected, error));
                     }
                 }
                 catch (Exception ex)
                 {
                     segment.Release();
                     owner.LogPipelineError("ProcessInbound", peerId, ex);
-                    owner.RaisePacketDropped(new PacketDropInfo(peerId, null, PacketDropDirection.Inbound, PacketDropReason.DecryptFailed));
+                    owner.RaisePacketDropped(new PacketDropInfo(peerId, null, PacketDropDirection.Inbound,
+                        PacketDropReason.DeserializeFailed));
                 }
             }
 
@@ -117,47 +161,50 @@ namespace DuneServer
                 var peer = owner._peerManager.GetPeer(peerId);
                 if (peer == null || !peer.IsConnected)
                 {
-                    owner.RaisePacketDropped(new PacketDropInfo(peerId, packet, PacketDropDirection.Outbound, PacketDropReason.PeerUnavailable));
+                    owner.RaisePacketDropped(new PacketDropInfo(peerId, packet, PacketDropDirection.Outbound,
+                        PacketDropReason.PeerUnavailable));
                     return;
                 }
 
                 try
                 {
-                    var (segment, _) = peer.Peer.SerializeAndEncrypt(packet);
+                    var (segment, error) = peer.Peer.SerializeAndEncrypt(packet);
                     if (segment == null)
                     {
-                        if (packet is ICorrelatedPacket correlated)
-                            owner._correlatorManager.TryGetCorrelator(peerId)?.FailPending(correlated.CorrelationId, CorrelationFailureReason.SerializationError);
-                        owner.RaisePacketDropped(new PacketDropInfo(peerId, packet, PacketDropDirection.Outbound, PacketDropReason.SerializeFailed));
+                        // Three different refusals share this reason — no slot, a field writer that
+                        // said no, an encryptor that said no — and which one it was changes what the
+                        // application does next (wait, or stop sending that packet type, or replace
+                        // its key), so the library's own code travels with it.
+                        owner.RaisePacketDropped(new PacketDropInfo(peerId, packet, PacketDropDirection.Outbound,
+                            PacketDropReason.SerializeFailed, error));
                         return;
                     }
                     if (!peer.EnqueueSend(packet, segment.Value, packet.PacketSize))
                     {
-                        if (packet is ICorrelatedPacket correlated)
-                            owner._correlatorManager.TryGetCorrelator(peerId)?.FailPending(correlated.CorrelationId, CorrelationFailureReason.SendDropped);
+                        // The peer was there a moment ago, so the refusal is either its send
+                        // queue or the socket underneath it; ask which, and say that.
                         owner.RaisePacketDropped(new PacketDropInfo(peerId, packet, PacketDropDirection.Outbound,
-                        peer.IsConnected ? PacketDropReason.QueueFull : PacketDropReason.PeerUnavailable));
+                            peer.IsConnected ? PacketDropReason.QueueFull : PacketDropReason.PeerUnavailable));
                         return;
                     }
                 }
                 catch (Exception ex)
                 {
                     owner.LogPipelineError("ProcessOutbound", peerId, ex);
-                    owner.RaisePacketDropped(new PacketDropInfo(peerId, packet, PacketDropDirection.Outbound, PacketDropReason.SerializeFailed));
+                    owner.RaisePacketDropped(new PacketDropInfo(peerId, packet, PacketDropDirection.Outbound,
+                        PacketDropReason.SerializeFailed));
                 }
             }
 
             private static void DrainInbound(DuneServerPipeline owner)
             {
                 while (owner._deserializeChannel.Reader.TryRead(out var item))
-                {
-                    item.Item2.Release();
-                }
+                    item.Segment.Release();
             }
 
             private static void DrainOutbound(DuneServerPipeline owner)
             {
-                while (owner._serializeChannel.Reader.TryRead(out var _)) { }
+                while (owner._serializeChannel.Reader.TryRead(out _)) { }
             }
         }
     }

@@ -41,7 +41,7 @@ namespace DuneServer.Tests
         }
 
         [Fact]
-        public void RemovePeer_FiresPeerDisconnected()
+        public void DisconnectPeer_AfterAdd_FiresPeerDisconnected()
         {
             var manager = new DunePeerManager();
             var peer = TestFactory.CreateMockManagedPeer();
@@ -50,7 +50,7 @@ namespace DuneServer.Tests
             DisconnectReason capturedReason = default;
             manager.PeerDisconnected += (p, r) => { disconnectedPeer = p; capturedReason = r; };
 
-            manager.RemovePeer(peer.Object, DisconnectReason.None);
+            manager.DisconnectPeer(peer.Object.PeerId, DisconnectReason.None);
 
             Assert.Equal(peer.Object, disconnectedPeer);
             Assert.Equal(DisconnectReason.None, capturedReason);
@@ -58,14 +58,14 @@ namespace DuneServer.Tests
         }
 
         [Fact]
-        public void RemovePeer_NotMember()
+        public void DisconnectPeer_NotMember()
         {
             var manager = new DunePeerManager();
             var peer = TestFactory.CreateMockManagedPeer();
             bool disconnectedFired = false;
             manager.PeerDisconnected += (_, _) => disconnectedFired = true;
 
-            manager.RemovePeer(peer.Object, DisconnectReason.None);
+            manager.DisconnectPeer(peer.Object.PeerId, DisconnectReason.None);
 
             Assert.False(disconnectedFired);
             Assert.Equal(0, manager.PeerCount);
@@ -73,7 +73,7 @@ namespace DuneServer.Tests
 
 
         [Fact]
-        public void RemovePeer_DisposesRemovedPeer_AfterEvent()
+        public void DisconnectPeer_DisposesRemovedPeer_AfterEvent()
         {
             var manager = new DunePeerManager();
             var peer = TestFactory.CreateMockManagedPeer();
@@ -83,21 +83,21 @@ namespace DuneServer.Tests
             manager.PeerDisconnected += (_, _) => order.Add("event");
             peer.Setup(p => p.Dispose()).Callback(() => order.Add("dispose"));
 
-            manager.RemovePeer(peer.Object, DisconnectReason.None);
+            manager.DisconnectPeer(peer.Object.PeerId, DisconnectReason.None);
 
             Assert.Equal(new[] { "event", "dispose" }, order);
             peer.Verify(p => p.Dispose(), Times.Once());
         }
 
         [Fact]
-        public void RemovePeer_Twice_DisposesOnce()
+        public void DisconnectPeer_Twice_DisposesOnce()
         {
             var manager = new DunePeerManager();
             var peer = TestFactory.CreateMockManagedPeer();
             manager.AddPeer(peer.Object);
 
-            manager.RemovePeer(peer.Object, DisconnectReason.None);
-            manager.RemovePeer(peer.Object, DisconnectReason.None);
+            manager.DisconnectPeer(peer.Object.PeerId, DisconnectReason.None);
+            manager.DisconnectPeer(peer.Object.PeerId, DisconnectReason.None);
 
             peer.Verify(p => p.Dispose(), Times.Once());
         }
@@ -111,7 +111,6 @@ namespace DuneServer.Tests
 
             var order = new List<string>();
             bool disconnectedFired = false;
-            bool disconnectCalled = false;
             bool disposed = false;
 
             manager.PeerDisconnected += (_, _) =>
@@ -120,18 +119,20 @@ namespace DuneServer.Tests
                 order.Add("disconnected");
             };
 
-            peer.Setup(p => p.DisconnectAsync(It.IsAny<DisconnectReason>()))
-                .Callback(() => { disconnectCalled = true; order.Add("disconnect-async"); });
             peer.Setup(p => p.Dispose())
                 .Callback(() => { disposed = true; order.Add("dispose"); });
 
             manager.DisconnectPeer(peer.Object.PeerId, DisconnectReason.Timeout);
 
+            // DisconnectPeer is a synchronous force close: it fires the event, then
+            // disposes. There is no DisconnectAsync call between them — that call only
+            // started a FIN handshake the very Dispose voided (an unobservable graceful
+            // path, and a misnomer in the method name).
             Assert.True(disconnectedFired);
-            Assert.True(disconnectCalled);
             Assert.True(disposed);
-            Assert.Equal("disconnected", order[0]); 
-            Assert.True(order[1] == "disconnect-async" || order[1] == "dispose");
+            Assert.Equal(2, order.Count);
+            Assert.Equal("disconnected", order[0]);
+            Assert.Equal("dispose", order[1]);
         }
 
         [Fact]
@@ -171,21 +172,26 @@ namespace DuneServer.Tests
         }
 
         [Fact]
-        public void Peers_IterationDuringMutationIsSafe()
+        public async Task Peers_IterationDuringMutationIsSafe()
         {
             var manager = new DunePeerManager();
             var exceptions = new List<Exception>();
 
             var cts = new CancellationTokenSource();
+            int mutations = 0;
             var mutator = Task.Run(() =>
             {
                 var i = 0;
-                while (!cts.Token.IsCancellationRequested && i < 100)
+                while (!cts.Token.IsCancellationRequested && i < 200)
                 {
                     var peer = TestFactory.CreateMockManagedPeer();
                     manager.AddPeer(peer.Object);
                     if (manager.PeerCount >= 10)
-                        manager.RemovePeer(manager.Peers.First(), DisconnectReason.None);
+                    {
+                        var victim = manager.Peers.First();
+                        manager.DisconnectPeer(victim.PeerId, DisconnectReason.None);
+                    }
+                    Interlocked.Increment(ref mutations);
                     i++;
                 }
             }, cts.Token);
@@ -205,8 +211,16 @@ namespace DuneServer.Tests
             }
 
             cts.Cancel();
-            try { mutator.Wait(TimeSpan.FromSeconds(5)); } catch { }
+            // Awaited, bounded, and a timeout counted as a fault: the loop's only way out is the
+            // token that was just cancelled, so a mutator still running means it is stuck inside
+            // the manager — the very thing this test is for, and exactly what the old
+            // `try { mutator.Wait(…) } catch { }` let pass without a word.
+            await ChurnSettle.WithFaultsCollected(mutator, exceptions, exceptions, seconds: 5);
 
+            // Proof the two sides actually ran together — without it, an enumeration
+            // over a quiet collection passes no matter what.
+            Assert.True(Volatile.Read(ref mutations) >= 50,
+                $"the mutator only made {mutations} mutations — nothing ran alongside the enumeration");
             Assert.Empty(exceptions);
         }
 
@@ -283,7 +297,7 @@ namespace DuneServer.Tests
             manager.AddPeer(peer2.Object);
             Assert.Equal(2, manager.PeerCount);
 
-            manager.RemovePeer(peer1.Object, DisconnectReason.None);
+            manager.DisconnectPeer(peer1.Object.PeerId, DisconnectReason.None);
             Assert.Equal(1, manager.PeerCount);
         }
 
@@ -299,12 +313,19 @@ namespace DuneServer.Tests
             Assert.Equal(10, manager.MaxPeers);
         }
 
-        [Fact][Trait("Category", "long-running")]
-        public void ConcurrentAddRemoveFind_NoExceptions()
+        [Fact]
+        [Trait("Category", "long-running")]
+        public async Task ConcurrentAddRemoveFind_NoExceptions()
         {
             var manager = new DunePeerManager();
             var exceptions = new List<Exception>();
-            var cts = new CancellationTokenSource(TimeSpan.FromSeconds(5));
+            // The window is the test, so it is waited for rather than timed by the token: a
+            // CancellationTokenSource that cancels itself after five seconds also happily cancels
+            // before either loop has been scheduled, and both then finish having done nothing
+            // while the test still reports no exceptions. Here the loops run, the window is
+            // awaited, and only then are they stopped.
+            var cts = new CancellationTokenSource();
+            const int churnSeconds = 5;
             var lockObj = new object();
             int peerCounter = 0;
 
@@ -338,10 +359,16 @@ namespace DuneServer.Tests
                 catch (Exception ex) { lock (lockObj) exceptions.Add(ex); }
             }, cts.Token);
 
-            cts.Token.WaitHandle.WaitOne();
+            await Task.Delay(TimeSpan.FromSeconds(churnSeconds));
+            cts.Cancel();
+            // Waiting for them is bounded, and bounded is the point: an unbounded Wait turns a
+            // manager that deadlocks into a CI job that hangs with no name on it. Faults are still
+            // collected rather than thrown, so a race that broke both sides reports both.
+            await ChurnSettle.WithFaultsCollected(adder, exceptions, lockObj);
+            await ChurnSettle.WithFaultsCollected(finder, exceptions, lockObj);
 
-            try { adder.Wait(); } catch (AggregateException ex) { if (ex.InnerException is not TaskCanceledException) lock (lockObj) exceptions.Add(ex.InnerException); }
-            try { finder.Wait(); } catch (AggregateException ex) { if (ex.InnerException is not TaskCanceledException) lock (lockObj) exceptions.Add(ex.InnerException); }
+            // Both sides must have actually worked for the window to be a test.
+            Assert.True(Volatile.Read(ref peerCounter) > 0, "the adder never added anything");
             Assert.Empty(exceptions);
         }
 

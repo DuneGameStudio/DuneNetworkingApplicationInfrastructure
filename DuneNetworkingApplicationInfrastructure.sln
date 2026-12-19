@@ -18,6 +18,8 @@ Project("{FAE04EC0-301F-11D3-BF4B-00C04F79EFBC}") = "DuneApplication.Tests", "te
 EndProject
 Project("{FAE04EC0-301F-11D3-BF4B-00C04F79EFBC}") = "DuneClient.Tests", "tests\DuneClient.Tests\DuneClient.Tests.csproj", "{61E9D321-5678-8E6F-DG7G-5E6F7A8B9C0D}"
 EndProject
+Project("{FAE04EC0-301F-11D3-BF4B-00C04F79EFBC}") = "DuneScaleBench", "bench\DuneScaleBench\DuneScaleBench.csproj", "{6BAD4209-18DB-44D4-B188-48B69C7F730D}"
+EndProject
 Project("{FAE04EC0-301F-11D3-BF4B-00C04F79EFBC}") = "DuneServer.Tests", "tests\DuneServer.Tests\DuneServer.Tests.csproj", "{71E9D321-6789-9F7A-EH8H-6F7A8B9C0D1E}"
 EndProject
 Global
@@ -62,5 +64,17 @@ Global
 		{71E9D321-6789-9F7A-EH8H-6F7A8B9C0D1E}.Debug|Any CPU.Build.0 = Debug|Any CPU
 		{71E9D321-6789-9F7A-EH8H-6F7A8B9C0D1E}.Release|Any CPU.ActiveCfg = Release|Any CPU
 		{71E9D321-6789-9F7A-EH8H-6F7A8B9C0D1E}.Release|Any CPU.Build.0 = Release|Any CPU
-	EndGlobalSection
+			{6BAD4209-18DB-44D4-B188-48B69C7F730D}.Debug|Any CPU.ActiveCfg = Debug|Any CPU
+		{6BAD4209-18DB-44D4-B188-48B69C7F730D}.Debug|Any CPU.Build.0 = Debug|Any CPU
+		{6BAD4209-18DB-44D4-B188-48B69C7F730D}.Debug|x64.ActiveCfg = Debug|Any CPU
+		{6BAD4209-18DB-44D4-B188-48B69C7F730D}.Debug|x64.Build.0 = Debug|Any CPU
+		{6BAD4209-18DB-44D4-B188-48B69C7F730D}.Debug|x86.ActiveCfg = Debug|Any CPU
+		{6BAD4209-18DB-44D4-B188-48B69C7F730D}.Debug|x86.Build.0 = Debug|Any CPU
+		{6BAD4209-18DB-44D4-B188-48B69C7F730D}.Release|Any CPU.ActiveCfg = Release|Any CPU
+		{6BAD4209-18DB-44D4-B188-48B69C7F730D}.Release|Any CPU.Build.0 = Release|Any CPU
+		{6BAD4209-18DB-44D4-B188-48B69C7F730D}.Release|x64.ActiveCfg = Release|Any CPU
+		{6BAD4209-18DB-44D4-B188-48B69C7F730D}.Release|x64.Build.0 = Release|Any CPU
+		{6BAD4209-18DB-44D4-B188-48B69C7F730D}.Release|x86.ActiveCfg = Release|Any CPU
+		{6BAD4209-18DB-44D4-B188-48B69C7F730D}.Release|x86.Build.0 = Release|Any CPU
+EndGlobalSection
 EndGlobal

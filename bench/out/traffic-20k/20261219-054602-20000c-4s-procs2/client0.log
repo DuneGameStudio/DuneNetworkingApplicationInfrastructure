@@ -1,0 +1,2 @@
+[bench] role=client connections=10000 servers=4 portBase=24000 host=127.0.0.1 batch=500 batchPauseMs=0 holdSeconds=3 runSeconds=600 traffic=True rounds=3 trafficBatch=2000 pipelines=True teardown=False maxRssMb=0 segments=256x4 listenBacklog=2048 label=client0
+[bench] done in 5.8s exit=0 confirmed=10000 server_live=0 rss_mb=179

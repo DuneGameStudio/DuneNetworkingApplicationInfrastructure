@@ -4,9 +4,11 @@ using System.Reflection;
 using System.Threading;
 using System.Threading.Tasks;
 using DuneApplication.Peer;
+using DuneApplication.Pipeline;
 using DuneApplication.Peer.Interfaces;
 using DuneClient;
 using DunePresentation.Packet.Interfaces;
+using DunePresentation.Peer.Interfaces;
 using DuneTransport.BufferManager;
 using DuneTransport.Transport;
 using DuneTransport.Transport.Interface;
@@ -18,128 +20,273 @@ namespace DuneClient.Tests
 {
     public class DuneClientPipelineTests
     {
+        // (Most of the tests in this file used to have no assertion at all: they
+        // called Start/Stop/Dispose and relied on "it did not throw". Their names
+        // claimed wiring, arming, detaching and token behaviour, none of which was
+        // observed. Each one now asserts the thing its name says, against the mock
+        // transport the managed peer wraps.)
+
+        private sealed class Rig : IDisposable
+        {
+            public readonly Mock<ITransport> Transport;
+            public readonly Mock<IPeer> Peer;
+            public readonly DuneManagedPeer Managed;
+
+            public Rig(bool connected = true)
+            {
+                Transport = TestFactory.CreateMockTransport(connected);
+                var connection = TestFactory.CreateMockConnection(Transport.Object);
+                Peer = new Mock<IPeer>();
+                Peer.Setup(p => p.IsConnected).Returns(connected);
+                Peer.Setup(p => p.Connection).Returns(connection.Object);
+                Managed = new DuneManagedPeer(Peer.Object);
+            }
+
+            public void Dispose() => Managed.Dispose();
+        }
+
+        private static object? GetField(object obj, string name)
+        {
+            var type = obj.GetType();
+            while (type != null)
+            {
+                var field = type.GetField(name, BindingFlags.NonPublic | BindingFlags.Instance);
+                if (field != null) return field.GetValue(obj);
+                type = type.BaseType;
+            }
+            return null;
+        }
+
+        /// <summary>Draining happens on the loop's thread, so waiting for it is part
+        /// of the assertion — sleeping a fixed amount would only look deterministic.</summary>
+        private static bool WaitUntil(Func<bool> condition, int timeoutMs = 2000)
+        {
+            var deadline = DateTime.UtcNow.AddMilliseconds(timeoutMs);
+            while (!condition())
+            {
+                if (DateTime.UtcNow >= deadline) return false;
+                Thread.Sleep(1);
+            }
+            return true;
+        }
+
+        private static Task? ProcessTaskOf(DuneClientPipeline pipeline) => GetField(pipeline, "_processTask") as Task;
+
+        private static CancellationToken TokenOf(DuneClientPipeline pipeline)
+        {
+            var generation = GetField(pipeline, "_generation");
+            var tokenProperty = generation!.GetType().GetProperty("Token");
+            return (CancellationToken)tokenProperty!.GetValue(generation)!;
+        }
 
         [Fact]
-        public void Start_WiresManagedPeer()
+        public void Start_WiresTheTransport_QueuesPacketsAndReArms()
         {
-            var managedPeer = TestFactory.CreateManagedPeer(connected: true);
+            using var rig = new Rig();
             var pipeline = new DuneClientPipeline();
 
-            pipeline.Start(managedPeer);
+            var drops = new System.Collections.Concurrent.ConcurrentQueue<PacketDropInfo>();
+            pipeline.PacketDropped += d => drops.Enqueue(d);
+
+            pipeline.Start(rig.Managed);
+            rig.Transport.Verify(t => t.ReceiveAsync(), Times.Once); // the initial arm
+
+            var segment = TestFactory.CreateSegment(new byte[8], new bool[1]);
+            rig.Transport.Raise(t => t.OnPacketReceived += null, rig.Transport.Object, segment);
+
+            // Delivery re-arms the receive so the next packet can arrive.
+            rig.Transport.Verify(t => t.ReceiveAsync(), Times.Exactly(2));
+
+            // And the segment travelled the rest of the way: it was queued, read by
+            // the processing loop and decoded — this mock peer decrypts nothing, so
+            // the honest outcome is an inbound Rejected report for THIS peer.
+            Assert.True(WaitUntil(() => !drops.IsEmpty), "the queued packet never reached the processing loop");
+            var drop = drops.ToArray()[0];
+            Assert.Equal(PacketDropDirection.Inbound, drop.Direction);
+            Assert.Equal(PacketDropReason.Rejected, drop.Reason);
+            Assert.Equal(rig.Managed.PeerId, drop.PeerId);
 
             pipeline.Stop();
             pipeline.Dispose();
-            managedPeer.Dispose();
         }
 
         [Fact]
-        public void Start_ConfiguresPipelineToken()
+        public void Start_ConfiguresTheManagedPeerWithTheGenerationToken()
         {
-            var mockPeer = TestFactory.CreateMockManagedPeer(connected: true);
+            using var rig = new Rig();
             var pipeline = new DuneClientPipeline();
 
-            var managedPeer = TestFactory.CreateManagedPeer(connected: true);
-            pipeline.Start(managedPeer);
+            pipeline.Start(rig.Managed);
+
+            var peerToken = (CancellationToken)GetField(rig.Managed, "_pipelineToken")!;
+            Assert.True(peerToken.CanBeCanceled, "Start must hand the peer a cancellable token");
+            Assert.Equal(TokenOf(pipeline), peerToken); // the same token the generation runs on
+
+            pipeline.Stop();
+
+            Assert.True(peerToken.IsCancellationRequested,
+                "Stop must cancel the token the peer was configured with");
+            pipeline.Dispose();
+        }
+
+        [Fact]
+        public void Start_ArmsTheInitialReceive()
+        {
+            using var rig = new Rig();
+            var pipeline = new DuneClientPipeline();
+
+            pipeline.Start(rig.Managed);
+
+            rig.Transport.Verify(t => t.ReceiveAsync(), Times.Once); // exactly one initial arm
 
             pipeline.Stop();
             pipeline.Dispose();
-            managedPeer.Dispose();
         }
 
         [Fact]
-        public void Start_ArmsInitialReceive()
+        public void Start_RetiresThePreviousGeneration_OldTransportCannotTouchThePipeline()
         {
-            var managedPeer = TestFactory.CreateManagedPeer(connected: true);
+            using var oldRig = new Rig();
+            using var newRig = new Rig();
             var pipeline = new DuneClientPipeline();
 
-            pipeline.Start(managedPeer);
+            var drops = new List<PacketDropInfo>();
+            pipeline.PacketDropped += info => { lock (drops) drops.Add(info); };
+
+            pipeline.Start(oldRig.Managed);
+            pipeline.Start(newRig.Managed); // reconnect
+
+            var released = new bool[1];
+            var staleSegment = TestFactory.CreateSegment(new byte[8], released);
+
+            // A callback from the retired connection: its delegates were detached, so
+            // it reaches neither the live pipeline nor its own queue.
+            oldRig.Transport.Raise(t => t.OnPacketReceived += null, oldRig.Transport.Object, staleSegment);
+
+            Assert.False(released[0]);          // nothing was consumed by the old generation
+            Assert.Empty(drops);                     // and nothing is reported against it either
+            newRig.Transport.Verify(t => t.ReceiveAsync(), Times.Once); // the live one is untouched
+            oldRig.Transport.Verify(t => t.ReceiveAsync(), Times.Once); // the retired one was not re-armed
 
             pipeline.Stop();
             pipeline.Dispose();
-            managedPeer.Dispose();
         }
 
         [Fact]
-        public void Start_DisposesPreviousPipeline()
+        public void Start_AfterDispose_IsIgnored()
         {
-            var managedPeer = TestFactory.CreateManagedPeer(connected: true);
+            // (Named "Start_ThrowsWhenDisposed" while calling Start with no
+            // Assert.Throws at all — the opposite of what it claimed. The contract is
+            // the other way round: a disposed pipeline ignores Start.)
+            using var rig = new Rig();
             var pipeline = new DuneClientPipeline();
-            pipeline.Start(managedPeer);
+            pipeline.Dispose();
 
-            pipeline.Start(managedPeer);
+            pipeline.Start(rig.Managed);
+
+            rig.Transport.Verify(t => t.ReceiveAsync(), Times.Never);
+            Assert.Null(ProcessTaskOf(pipeline)); // no loop was started
+        }
+
+        [Fact]
+        public async Task PacketHandler_ReceivesDeliveredPackets()
+        {
+            using var rig = new Rig();
+            var pipeline = new DuneClientPipeline();
+
+            var packet = TestFactory.CreateMockPacket(packetId: 7).Object;
+            rig.Peer.Setup(p => p.DecryptAndDeserialize(It.IsAny<Segment>()))
+                .Returns((((packet, (Action<IPacket>)(_ => { })), DunePresentation.Packet.PacketError.None)));
+
+            var delivered = new TaskCompletionSource<IPacket>(TaskCreationOptions.RunContinuationsAsynchronously);
+            pipeline.PacketHandler = p => delivered.TrySetResult(p);
+
+            pipeline.Start(rig.Managed);
+
+            var released = new bool[1];
+            var segment = TestFactory.CreateSegment(new byte[8], released);
+            rig.Transport.Raise(t => t.OnPacketReceived += null, rig.Transport.Object, segment);
+
+            // Awaited, with the deadline kept as the assertion. Reading the handler's argument
+            // with an await rather than .Result is not ceremony: .Result on a task that had not
+            // finished would block this thread, which is the thing the whole test shape avoids.
+            await Task.WhenAny(delivered.Task, Task.Delay(TimeSpan.FromSeconds(5)));
+            Assert.True(delivered.Task.IsCompleted, "the handler never saw the packet");
+            Assert.Same(packet, await delivered.Task);
+
+            // A decoded packet's segment was already returned inside the library's
+            // Deserialize — so the pipeline must NOT release it a second time (a
+            // double release puts a live slot back in the pool). This mock peer does
+            // not release anything itself, so the flag is the pipeline's doing only.
+            Assert.False(WaitUntil(() => released[0], 200), "the pipeline double-released a decoded segment");
 
             pipeline.Stop();
             pipeline.Dispose();
-            managedPeer.Dispose();
         }
 
         [Fact]
-        public void Start_ThrowsWhenDisposed()
+        public async Task Stop_Idempotent()
         {
-            var managedPeer = TestFactory.CreateManagedPeer(connected: true);
+            using var rig = new Rig();
             var pipeline = new DuneClientPipeline();
-            pipeline.Dispose();
+            pipeline.Start(rig.Managed);
 
-            pipeline.Start(managedPeer);
-
-            managedPeer.Dispose();
-        }
-
-
-        [Fact]
-        public void PacketHandler_SetAndGet()
-        {
-            var pipeline = new DuneClientPipeline();
-
-            bool handlerFired = false;
-            pipeline.PacketHandler = pkt => handlerFired = true;
-
-            Assert.NotNull(pipeline.PacketHandler);
-
-            pipeline.Dispose();
-        }
-
-
-        [Fact]
-        public void Stop_Idempotent()
-        {
-            var managedPeer = TestFactory.CreateManagedPeer(connected: true);
-            var pipeline = new DuneClientPipeline();
-            pipeline.Start(managedPeer);
+            var processTask = ProcessTaskOf(pipeline);
+            Assert.NotNull(processTask);
 
             pipeline.Stop();
-            pipeline.Stop(); 
+            pipeline.Stop(); // the second is a no-op, not a throw
 
+            await Task.WhenAny(processTask!, Task.Delay(TimeSpan.FromSeconds(5)));
+            Assert.True(processTask!.IsCompleted, "the loop did not exit after Stop");
+            Assert.False(processTask.IsFaulted, $"the loop ended by throwing: {processTask.Exception?.GetBaseException().Message}");
             pipeline.Dispose();
-            managedPeer.Dispose();
         }
 
         [Fact]
         public void Stop_UnwiresTransportEvents()
         {
-            var managedPeer = TestFactory.CreateManagedPeer(connected: true);
+            using var rig = new Rig();
             var pipeline = new DuneClientPipeline();
-            pipeline.Start(managedPeer);
+            pipeline.Start(rig.Managed);
 
             pipeline.Stop();
 
+            var released = new bool[1];
+            var segment = TestFactory.CreateSegment(new byte[8], released);
+            var handlerRan = false;
+            pipeline.PacketHandler = _ => handlerRan = true;
+
+            rig.Transport.Raise(t => t.OnPacketReceived += null, rig.Transport.Object, segment);
+
+            Assert.False(handlerRan, "a stopped pipeline still delivered");
+            // The detached callback owns its segment: the pipeline never took it.
+            Assert.False(released[0]);
+            // Only the initial arm was ever issued.
+            rig.Transport.Verify(t => t.ReceiveAsync(), Times.Once);
+
             pipeline.Dispose();
-            managedPeer.Dispose();
         }
 
 
         [Fact]
-        public void Dispose_CallsStop()
+        public async Task Dispose_StopsThePipeline()
         {
-            var managedPeer = TestFactory.CreateManagedPeer(connected: true);
+            using var rig = new Rig();
             var pipeline = new DuneClientPipeline();
-            pipeline.Start(managedPeer);
+            pipeline.Start(rig.Managed);
+
+            var processTask = ProcessTaskOf(pipeline);
+            var token = TokenOf(pipeline);
+            Assert.NotNull(processTask);
 
             pipeline.Dispose();
 
-            pipeline.Stop();
-
-            managedPeer.Dispose();
+            await Task.WhenAny(processTask!, Task.Delay(TimeSpan.FromSeconds(5)));
+            Assert.True(processTask!.IsCompleted, "Dispose must end the loop");
+            Assert.False(processTask.IsFaulted, $"the loop ended by throwing: {processTask.Exception?.GetBaseException().Message}");
+            Assert.True(token.IsCancellationRequested, "Dispose must cancel the generation token");
+            pipeline.Stop(); // still safe afterwards
         }
 
         [Fact]
@@ -157,9 +304,6 @@ namespace DuneClient.Tests
             pipeline.Dispose();
         }
 
-
-        private static object? GetField(object obj, string name) =>
-            obj.GetType().GetField(name, BindingFlags.NonPublic | BindingFlags.Instance)?.GetValue(obj);
 
         [Fact]
         public async Task Start_AfterStop_RestartsAndSecondStopStopsIt()

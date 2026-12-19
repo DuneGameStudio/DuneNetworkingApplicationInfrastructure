@@ -20,11 +20,23 @@ namespace DuneApplication.Tests.Peer
 {
     public class DuneManagedPeerTests
     {
-        private static void WaitFor(Func<bool> condition, int timeoutMs = 1000)
+        /// <summary>
+        /// Spins until <paramref name="condition"/> holds — and FAILS the test if it
+        /// never does. Returning quietly on timeout (as this helper used to) turned
+        /// every call site into a gate a broken product could walk straight
+        /// through: the assertions after it ran against a state that never arrived,
+        /// and anything also true at the start passed.
+        /// </summary>
+        private static void WaitFor(Func<bool> condition, string because = "", int timeoutMs = 1000)
         {
             var deadline = DateTime.UtcNow.AddMilliseconds(timeoutMs);
-            while (!condition() && DateTime.UtcNow < deadline)
+            while (!condition())
+            {
+                if (DateTime.UtcNow >= deadline)
+                    throw new TimeoutException("condition not met within " + timeoutMs + " ms"
+                        + (because.Length > 0 ? ": " + because : ""));
                 Thread.Sleep(1);
+            }
         }
 
         internal static int CurrentSegmentIndex(DuneManagedPeer managed)
@@ -105,8 +117,15 @@ namespace DuneApplication.Tests.Peer
         [Fact]
         public void Dispose_InFlightSegment_BelongsToTransport_OnlyQueueDrained()
         {
-            var managed = TestFactory.CreateManagedPeer();
+            var transport = TestFactory.CreateMockTransport();
+            var connection = TestFactory.CreateMockConnection(transport.Object);
+            var peer = TestFactory.CreateMockPeer(connected: true, connection: connection, transport: transport);
+            var managed = new DuneManagedPeer(peer.Object);
             managed.ConfigurePipeline(CancellationToken.None);
+
+            // A real transport arms a segment once it has taken it for sending; model
+            // that so the in-flight segment below belongs to the transport, not this peer.
+            transport.Setup(t => t.SendArmed).Returns(true);
 
             var tracker1 = new bool[1];
             var tracker2 = new bool[1];
@@ -125,39 +144,32 @@ namespace DuneApplication.Tests.Peer
             Assert.True(tracker2[0]);
         }
 
-        [Fact]
-        public void Dispose_RetryHeldSegment_Released()
+                [Fact]
+        public void Dispose_SendInFlight_NotArmed_ReleasesHeldSegment()
         {
-            var oldBackoff = DuneManagedPeer.TransientBackoff;
-            try
-            {
-                DuneManagedPeer.TransientBackoff = TimeSpan.FromSeconds(5); 
+            // InFlight with the transport NOT armed means this peer still owns the item
+            // (the attempt was declined and the settlement is still running, or never
+            // armed at all), so Dispose must release it rather than drop the lease.
+            var transport = TestFactory.CreateMockTransport();
+            var connection = TestFactory.CreateMockConnection(transport.Object);
+            var peer = TestFactory.CreateMockPeer(connected: true, connection: connection, transport: transport);
+            var managed = new DuneManagedPeer(peer.Object);
+            managed.ConfigurePipeline(CancellationToken.None);
 
-                var transport = TestFactory.CreateMockTransport();
-                var connection = TestFactory.CreateMockConnection(transport.Object);
-                var peer = TestFactory.CreateMockPeer(connected: true, connection: connection, transport: transport);
-                var managed = new DuneManagedPeer(peer.Object);
-                managed.ConfigurePipeline(CancellationToken.None);
+            var tracker = new bool[1];
+            var segment = TestFactory.CreateSegment(new byte[100], tracker);
+            var packet = TestFactory.CreateMockPacket();
 
-                var tracker = new bool[1];
-                var segment = TestFactory.CreateSegment(new byte[100], tracker);
-                var packet = TestFactory.CreateMockPacket();
+            var type = managed.GetType();
+            type.GetField("_sendState", BindingFlags.NonPublic | BindingFlags.Instance)!.SetValue(managed, 2);
+            var outboundType = type.GetNestedType("OutboundSendItem", BindingFlags.NonPublic);
+            type.GetField("_currentItem", BindingFlags.NonPublic | BindingFlags.Instance)!
+                .SetValue(managed, Activator.CreateInstance(outboundType!, packet.Object, segment, 100));
+            transport.Setup(t => t.SendArmed).Returns(false);
 
-                managed.EnqueueSend(packet.Object, segment, 100);
+            managed.Dispose();
 
-                transport.Raise(t => t.OnPacketSendFailed += null, transport.Object, segment, TransportError.PoolExhausted);
-
-                var sendStateField = managed.GetType().GetField("_sendState", BindingFlags.NonPublic | BindingFlags.Instance);
-                WaitFor(() => (int)sendStateField!.GetValue(managed)! == 2); 
-
-                managed.Dispose();
-
-                Assert.True(tracker[0]);
-            }
-            finally
-            {
-                DuneManagedPeer.TransientBackoff = oldBackoff;
-            }
+            Assert.True(tracker[0], "Dispose must release a segment this peer still owns");
         }
 
 
@@ -218,16 +230,25 @@ namespace DuneApplication.Tests.Peer
         }
 
         [Fact]
-        public void ArmReceive_AfterDispose_NoOp()
+        public void ArmReceive_AfterDispose_IssuesNothing()
         {
-            var managed = TestFactory.CreateManagedPeer();
+            // (This test used to assert the _disposed flag its own Dispose call had
+            // just set — it could not fail. The claim is about the transport: a
+            // disposed peer must never put a receive on the wire.)
+            var transport = TestFactory.CreateMockTransport();
+            var connection = TestFactory.CreateMockConnection(transport.Object);
+            var peer = TestFactory.CreateMockPeer(connected: true, connection: connection, transport: transport);
+
+            var receiveIssued = false;
+            transport.Setup(t => t.ReceiveAsync()).Callback(() => receiveIssued = true);
+
+            var managed = new DuneManagedPeer(peer.Object);
             managed.Dispose();
 
-            managed.ArmReceive(); 
+            managed.ArmReceive();
 
-            var disposedField = managed.GetType().GetField("_disposed", BindingFlags.NonPublic | BindingFlags.Instance);
-            Assert.NotNull(disposedField);
-            Assert.Equal(1, disposedField.GetValue(managed));
+            Assert.False(receiveIssued, "a disposed peer issued a receive");
+            transport.Verify(t => t.ReceiveAsync(), Times.Never);
         }
 
         [Fact]
@@ -249,36 +270,30 @@ namespace DuneApplication.Tests.Peer
         }
 
         [Fact]
-        public void ArmReceive_OffloadsReceiveAsync()
+        public void ArmReceive_IssuesReceiveAsyncInline()
         {
             var transport = TestFactory.CreateMockTransport();
             var connection = TestFactory.CreateMockConnection(transport.Object);
             var peer = TestFactory.CreateMockPeer(connected: true, connection: connection, transport: transport);
             var managed = new DuneManagedPeer(peer.Object);
 
-            var armReceiveThread = -1L;
-            var receiveThread = -1L;
             var receiveCalled = new bool[1];
+            var sameThread = new bool[1];
+            var armReceiveThread = Thread.CurrentThread.ManagedThreadId;
 
             transport.Setup(t => t.ReceiveAsync())
                 .Callback(() =>
                 {
                     receiveCalled[0] = true;
-                    receiveThread = Thread.CurrentThread.ManagedThreadId;
+                    sameThread[0] = Thread.CurrentThread.ManagedThreadId == armReceiveThread;
                 });
 
-            armReceiveThread = Thread.CurrentThread.ManagedThreadId;
             managed.ArmReceive();
 
-            var timeout = 1000;
-            for (int i = 0; i < timeout; i++)
-            {
-                if (receiveCalled[0]) break;
-                Thread.Sleep(1);
-            }
-
+            // ReceiveAsync is issued synchronously on the calling thread (no Task.Run
+            // hop), so the call is already done by the time ArmReceive returns.
             Assert.True(receiveCalled[0]);
-            Assert.NotEqual(armReceiveThread, receiveThread);
+            Assert.True(sameThread[0]);
         }
 
         [Fact]
@@ -295,14 +310,25 @@ namespace DuneApplication.Tests.Peer
                 .Callback<Segment, int>((s, sz) => Interlocked.Increment(ref sendCount[0]));
 
             var tracker1 = new bool[1];
-            var seg1 = TestFactory.CreateSegment(new byte[100], tracker1);
+            var tracker2 = new bool[1];
+            var seg1 = TestFactory.CreateSegment(new byte[100], tracker1, segmentIndex: 1);
+            var seg2 = TestFactory.CreateSegment(new byte[200], tracker2, segmentIndex: 2);
             var packet = TestFactory.CreateMockPacket();
 
             managed.EnqueueSend(packet.Object, seg1, 100);
+            WaitFor(() => Volatile.Read(ref sendCount[0]) >= 1, "first send should start");
 
-            WaitFor(() => sendCount[0] >= 1);
+            // A second item arrives while the first is still in flight (the mock
+            // transport never reports completion): single flight means it queues.
+            Assert.True(managed.EnqueueSend(packet.Object, seg2, 200), "the second item should be accepted");
+            Thread.Sleep(50); // a wrong implementation would already have sent it
 
-            Assert.True(sendCount[0] <= 1);
+            Assert.Equal(1, Volatile.Read(ref sendCount[0])); // not 2: one send in flight, one queued
+
+            // Complete the first: the queued one goes out now, and only then.
+            transport.Raise(t => t.OnPacketSent += null, transport.Object);
+            WaitFor(() => Volatile.Read(ref sendCount[0]) >= 2, "queued send should start after completion");
+            Assert.Equal(2, Volatile.Read(ref sendCount[0]));
         }
 
         [Fact]
@@ -368,8 +394,8 @@ namespace DuneApplication.Tests.Peer
             Assert.Equal(2, sentSegments[1].SegmentIndex);
         }
 
-        [Fact]
-        public void OnPacketSendFailed_RetriesTransient()
+                [Fact]
+        public void OnPacketSendFailed_Releases_AndNeverResends()
         {
             var transport = TestFactory.CreateMockTransport();
             var connection = TestFactory.CreateMockConnection(transport.Object);
@@ -378,31 +404,29 @@ namespace DuneApplication.Tests.Peer
             managed.ConfigurePipeline(CancellationToken.None);
 
             var sendCount = new int[1];
-            var sentSegments = new List<Segment>();
             peer.Setup(p => p.Send(It.IsAny<Segment>(), It.IsAny<int>()))
-                .Callback<Segment, int>((s, sz) =>
-                {
-                    Interlocked.Increment(ref sendCount[0]);
-                    sentSegments.Add(s);
-                });
+                .Callback<Segment, int>((s, sz) => Interlocked.Increment(ref sendCount[0]));
 
             var tracker = new bool[1];
             var segment = TestFactory.CreateSegment(new byte[100], tracker);
             var packet = TestFactory.CreateMockPacket();
 
             managed.EnqueueSend(packet.Object, segment, 100);
-            WaitFor(() => sendCount[0] >= 1); 
+            WaitFor(() => sendCount[0] >= 1);
 
-            transport.Raise(t => t.OnPacketSendFailed += null, transport.Object, segment, TransportError.PoolExhausted);
+            transport.Raise(t => t.OnPacketSendFailed += null, transport.Object, segment, TransportError.SocketError);
 
-            WaitFor(() => sendCount[0] >= 2);
+            WaitFor(() => tracker[0], "the failed send must return its segment");
+            var sent = Volatile.Read(ref sendCount[0]);
+            Thread.Sleep(150);
 
-            Assert.True(sendCount[0] >= 2);
-            Assert.False(tracker[0]);
-            Assert.True(sentSegments.Count >= 2, "Expected at least 2 sends");
-            Assert.Equal(sentSegments[0].SegmentIndex, sentSegments[1].SegmentIndex);
+            Assert.True(object.Equals(1, sent), "the packet was attempted exactly once before the failure");;
+            Assert.True(object.Equals(sent, Volatile.Read(ref sendCount[0])), "a failed send must not be resent");;
+            Assert.True(object.Equals(0, SendStateOf(managed)), "the machine returns to Idle after a failure");;
         }
 
+        private static int SendStateOf(DuneManagedPeer managed)
+            => (int)managed.GetType().GetField("_sendState", BindingFlags.NonPublic | BindingFlags.Instance)!.GetValue(managed)!;
         [Fact]
         public void OnPacketSendFailed_ReleasesTerminal()
         {
@@ -425,7 +449,14 @@ namespace DuneApplication.Tests.Peer
 
             transport.Raise(t => t.OnPacketSendFailed += null, transport.Object, segment, TransportError.SocketError);
 
+            WaitFor(() => tracker[0], "a terminal send failure must release the segment");
+            var sendStateField = managed.GetType().GetField("_sendState", BindingFlags.NonPublic | BindingFlags.Instance);
+            WaitFor(() => (int)sendStateField!.GetValue(managed)! == 0, "terminal failure returns to Idle");
+
             Assert.True(tracker[0]);
+            // Terminal means no retry: the same segment is not handed to the peer again.
+            Assert.Equal(1, Volatile.Read(ref sendCount[0]));
+            peer.Verify(p => p.Send(It.IsAny<Segment>(), It.IsAny<int>()), Times.Once);
         }
 
         [Fact]
@@ -457,17 +488,17 @@ namespace DuneApplication.Tests.Peer
 
             managed.EnqueueSend(packet.Object, segment, 100);
 
-            for (int i = 0; i < 1000; i++)
-            {
-                var state = (int)sendStateField!.GetValue(managed)!;
-                if (state == 1) break; 
-                Thread.Sleep(1);
-            }
+            // The completion only means something if it arrives while the send is
+            // actually in flight (state 2) — waiting for that first is what makes
+            // the "back to idle" assert below a verdict instead of a coincidence.
+            WaitFor(() => (int)sendStateField!.GetValue(managed)! == 2,
+                "the enqueued send should reach InFlight");
 
             transport.Raise(t => t.OnPacketSent += null, transport.Object);
 
-            var finalState = (int)sendStateField.GetValue(managed)!;
-            Assert.Equal(0, finalState); 
+            WaitFor(() => (int)sendStateField.GetValue(managed)! == 0,
+                "completion should return the send state machine to Idle");
+            Assert.Equal(0, sendStateField.GetValue(managed));
         }
 
         [Fact]
@@ -493,7 +524,7 @@ namespace DuneApplication.Tests.Peer
         }
 
         [Fact]
-        public void EnqueueSend_SendThrows_ReleasesSegmentAndResets()
+        public void EnqueueSend_SendDeclined_ReleasesSegmentAndResets()
         {
             var transport = TestFactory.CreateMockTransport();
             var connection = TestFactory.CreateMockConnection(transport.Object);
@@ -501,8 +532,10 @@ namespace DuneApplication.Tests.Peer
             var managed = new DuneManagedPeer(peer.Object);
             managed.ConfigurePipeline(CancellationToken.None);
 
+            // The transport declines in the call instead of throwing or firing an event,
+            // so this peer is the one that has to free the segment it still owns.
             peer.Setup(p => p.Send(It.IsAny<Segment>(), It.IsAny<int>()))
-                .Throws(new System.Net.Sockets.SocketException(10054, "Connection reset"));
+                .Returns(TransportError.SocketDisconnected);
 
             var tracker = new bool[1];
             var segment = TestFactory.CreateSegment(new byte[100], tracker);
@@ -517,8 +550,8 @@ namespace DuneApplication.Tests.Peer
             Assert.Equal(0, sendStateField!.GetValue(managed));
         }
 
-        [Fact]
-        public void OnPacketSendFailed_MaxTransientRetries_ReleasesSegment()
+                [Fact]
+        public void OnPacketSendFailed_ReleasesSegment_AndReturnsToIdle()
         {
             var transport = TestFactory.CreateMockTransport();
             var connection = TestFactory.CreateMockConnection(transport.Object);
@@ -534,23 +567,20 @@ namespace DuneApplication.Tests.Peer
 
             var type = managed.GetType();
             var sendStateField = type.GetField("_sendState", BindingFlags.NonPublic | BindingFlags.Instance);
-            var retryCountField = type.GetField("_retryCount", BindingFlags.NonPublic | BindingFlags.Instance);
             var currentItemField = type.GetField("_currentItem", BindingFlags.NonPublic | BindingFlags.Instance);
 
-            retryCountField!.SetValue(managed, 8);
-            sendStateField!.SetValue(managed, 0); 
-
+            // InFlight with this item committed — exactly what a real accepted send looks
+            // like from the moment the transport takes the segment until it reports back.
+            sendStateField!.SetValue(managed, 2);
             var outboundType = type.GetNestedType("OutboundSendItem", BindingFlags.NonPublic);
-            var currentItem = Activator.CreateInstance(outboundType!, packet.Object, segment, 100);
-            currentItemField!.SetValue(managed, currentItem);
+            currentItemField!.SetValue(managed, Activator.CreateInstance(outboundType!, packet.Object, segment, 100));
 
-            transport.Raise(t => t.OnPacketSendFailed += null, transport.Object, segment, TransportError.PoolExhausted);
+            transport.Raise(t => t.OnPacketSendFailed += null, transport.Object, segment, TransportError.SocketError);
 
-            Assert.True(tracker[0], "Segment should be released after MaxTransientRetries (8) failures");
-            Assert.Equal(0, retryCountField.GetValue(managed)); 
-            Assert.Equal(0, sendStateField.GetValue(managed)); 
+            Assert.True(tracker[0], "the report returns the segment to the pool, once");
+            Assert.True(object.Equals(0, sendStateField.GetValue(managed)), "the machine is Idle again for the next packet");;
+            Assert.True(object.Equals(0, CurrentSegmentIndex(managed)), "and it holds no item any more");;
         }
-
         [Fact]
         public void IsConnected_ReturnsPeerConnectionState()
         {
@@ -565,5 +595,137 @@ namespace DuneApplication.Tests.Peer
 
             Assert.False(managed.IsConnected);
         }
+
+        [Fact]
+        public void DisconnectAsync_SetsReason_ForwardsToCore()
+        {
+            var peer = TestFactory.CreateMockPeer();
+            var managed = new DuneManagedPeer(peer.Object);
+
+            managed.DisconnectAsync(DisconnectReason.Kick);
+
+            Assert.Equal(DisconnectReason.Kick, managed.DisconnectReason);
+            peer.Verify(p => p.DisconnectAsync(), Times.Once);
+            managed.Dispose();
+        }
+
+        [Fact]
+        public void EnqueueSend_QueueFull_ReleasesSegment_ReturnsFalse()
+        {
+            var peer = TestFactory.CreateMockPeer(connected: true);
+            var managed = new DuneManagedPeer(peer.Object);
+
+            // Outbound capacity is 64 and the first armed send never completes (the
+            // mock transport reports nothing), so enqueues must eventually be
+            // refused — and a refused enqueue returns the segment to the pool.
+            var refused = false;
+            var releasedOnRefusal = false;
+            for (var i = 0; i < 80 && !refused; i++)
+            {
+                var tracker = new bool[1];
+                var segment = TestFactory.CreateSegment(new byte[16], tracker);
+                if (!managed.EnqueueSend(TestFactory.CreateMockPacket().Object, segment, 16))
+                {
+                    refused = true;
+                    releasedOnRefusal = tracker[0];
+                }
+            }
+
+            Assert.True(refused, "queue must refuse once full");
+            Assert.True(releasedOnRefusal, "refused segment must be released");
+            managed.Dispose();
+        }
+
+
+        /// <summary>
+        /// Wiring a peer twice must not hook its send completions twice. The queue has ONE send
+        /// slot, so a second subscription turns one completion into two packets at the socket — and
+        /// the first pump still believes it owns the buffer it handed over, which is the kind of
+        /// corruption a soak finds once in fifty thousand rounds. The newest token is still taken on
+        /// every call: "called twice" means "pump on this token from now on", and a peer wired with
+        /// no cancellation token at all is wired, not unwired.
+        /// </summary>
+        [Fact]
+        public void ConfigurePipeline_Twice_CompletionsPumpTheQueueOnce()
+        {
+            var transport = TestFactory.CreateMockTransport();
+            var connection = TestFactory.CreateMockConnection(transport.Object);
+            var peer = TestFactory.CreateMockPeer(connected: true, connection: connection, transport: transport);
+            var managed = new DuneManagedPeer(peer.Object);
+
+            managed.ConfigurePipeline(CancellationToken.None);
+            managed.ConfigurePipeline(CancellationToken.None);
+
+            Assert.True(managed.IsPipelineWired,
+                "a peer wired with CancellationToken.None reported itself unwired");
+
+            var sendCount = new int[1];
+            peer.Setup(p => p.Send(It.IsAny<Segment>(), It.IsAny<int>()))
+                .Callback<Segment, int>((s, sz) => Interlocked.Increment(ref sendCount[0]));
+
+            var packet = TestFactory.CreateMockPacket();
+            var seg1 = TestFactory.CreateSegment(new byte[100], new bool[1], segmentIndex: 1);
+            var seg2 = TestFactory.CreateSegment(new byte[200], new bool[1], segmentIndex: 2);
+            var seg3 = TestFactory.CreateSegment(new byte[300], new bool[1], segmentIndex: 3);
+
+            managed.EnqueueSend(packet.Object, seg1, 100);
+            WaitFor(() => Volatile.Read(ref sendCount[0]) >= 1, "the first send should start");
+            Assert.True(managed.EnqueueSend(packet.Object, seg2, 200));
+            Assert.True(managed.EnqueueSend(packet.Object, seg3, 300));
+
+            // One completion takes exactly one more packet out. A doubly-hooked completion would
+            // already have put the third on the wire by now.
+            transport.Raise(t => t.OnPacketSent += null, transport.Object);
+            Thread.Sleep(100);
+            Assert.Equal(2, Volatile.Read(ref sendCount[0]));
+
+            // And the queue still drains normally: the second completion moves the third packet.
+            transport.Raise(t => t.OnPacketSent += null, transport.Object);
+            WaitFor(() => Volatile.Read(ref sendCount[0]) >= 3,
+                "the third packet never went out — the queue stopped draining");
+            Assert.Equal(3, Volatile.Read(ref sendCount[0]));
+
+            managed.Dispose();
+        }
+
+        /// <summary>
+        /// The wiring claim has to be true whenever anyone reads it. <see cref="DuneManagedPeer.Dispose"/>
+        /// detaches the send completions, so a peer that reports itself wired afterwards is claiming a
+        /// pump that cannot happen; and a <c>ConfigurePipeline</c> that arrives after disposal — a
+        /// setup racing a teardown, which at this scale is routine — would re-hook a transport that is
+        /// on its way out, leaving a subscription whose only remover has already run. A dead peer
+        /// takes no hooks and claims none.
+        /// </summary>
+        [Fact]
+        public void ConfigurePipeline_AfterDispose_TakesNoHooksAndClaimsNone()
+        {
+            var transport = TestFactory.CreateMockTransport();
+            var connection = TestFactory.CreateMockConnection(transport.Object);
+            var peer = TestFactory.CreateMockPeer(connected: true, connection: connection, transport: transport);
+            var managed = new DuneManagedPeer(peer.Object);
+
+            managed.ConfigurePipeline(CancellationToken.None);
+            Assert.True(managed.IsPipelineWired, "the peer was not wired by the first call");
+
+            var sendCount = new int[1];
+            peer.Setup(x => x.Send(It.IsAny<Segment>(), It.IsAny<int>()))
+                .Callback<Segment, int>((seg, size) => Interlocked.Increment(ref sendCount[0]));
+
+            managed.Dispose();
+
+            Assert.False(managed.IsPipelineWired,
+                "a disposed peer still reports itself wired, while Dispose detached the completions");
+
+            managed.ConfigurePipeline(CancellationToken.None);
+            Assert.False(managed.IsPipelineWired,
+                "a disposed peer accepted new send completions: the subscription outlives its remover");
+
+            // And a completion that still arrives (a send the socket was finishing) pumps nothing.
+            transport.Raise(t => t.OnPacketSent += null, transport.Object);
+            Thread.Sleep(50);
+            Assert.Equal(0, Volatile.Read(ref sendCount[0]));
+        }
+
+
     }
 }
