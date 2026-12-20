@@ -227,9 +227,6 @@ namespace DuneServer.Tests
             }
 
             cts.Cancel();
-            // Awaited, bounded, and a timeout counted as a fault: the loop's only way out is the
-            // token that was just cancelled, so a mutator still running means it is stuck inside
-            // the manager — and `try { mutator.Wait(…) } catch { }` passed that silently.
             await ChurnSettle.WithFaultsCollected(mutator, exceptions, exceptions, seconds: 5);
 
             Assert.Empty(exceptions);
@@ -322,9 +319,6 @@ namespace DuneServer.Tests
             var peerManager = new DunePeerManager();
             var manager = new DuneSessionManager(peerManager);
             var exceptions = new List<Exception>();
-            // The window is the test, so it is waited for rather than timed by the token: a token
-            // that cancels itself after five seconds can also cancel before either loop has been
-            // scheduled, leaving a run where nothing happened and no exception was thrown.
             var cts = new CancellationTokenSource();
             const int churnSeconds = 5;
             int creates = 0;
@@ -365,13 +359,9 @@ namespace DuneServer.Tests
 
             await Task.Delay(TimeSpan.FromSeconds(churnSeconds));
             cts.Cancel();
-            // Bounded waits, so a manager that deadlocks fails this test by name instead of
-            // hanging the run; faults still collected from both loops, all of them named.
             await ChurnSettle.WithFaultsCollected(creator, exceptions, lockObj);
             await ChurnSettle.WithFaultsCollected(destroyer, exceptions, lockObj);
 
-            // Proof the two sides actually ran together — without it, a run in which the creator
-            // never got scheduled passes for the same reason an empty one does.
             await ChurnSettle.WithFaultsCollected(creator, exceptions, lockObj);
             await ChurnSettle.WithFaultsCollected(destroyer, exceptions, lockObj);
             Assert.Empty(exceptions);
@@ -391,8 +381,6 @@ namespace DuneServer.Tests
 
             manager.Destroy(session.SessionId);
 
-            // The mapping must not survive the session: a peer pointing at a
-            // destroyed session is a ghost lookup waiting to happen.
             Assert.Null(manager.GetSessionForPeer(peer.PeerId));
             Assert.Equal(0, session.PeerCount);
         }
@@ -402,9 +390,6 @@ namespace DuneServer.Tests
         [Fact]
         public void Destroy_DoesNotDisturb_MovedPeerMapping()
         {
-            // A peer that moved out BEFORE the destroy must keep its new mapping:
-            // clearing by membership alone is safe only because mapping and
-            // membership stay in sync — pin the boundary explicitly.
             var peers = new DunePeerManager();
             var manager = new DuneSessionManager(peers);
             var home = manager.Create("home");
@@ -423,9 +408,6 @@ namespace DuneServer.Tests
         [Fact]
         public void DirectSessionDestroy_HealsManager_NoGhosts()
         {
-            // ISession.Destroy is public: bypassing the manager must not leave a
-            // ghost registry entry or stale peer mappings, and the manager still
-            // announces the destroy.
             var peers = new DunePeerManager();
             var manager = new DuneSessionManager(peers);
             var session = manager.Create("temp");
@@ -437,7 +419,7 @@ namespace DuneServer.Tests
             ISession? destroyed = null;
             manager.SessionDestroyed += s => destroyed = s;
 
-            session.Destroy(); // DIRECT — no manager call
+            session.Destroy();
 
             Assert.Null(manager.GetSession(session.SessionId));
             Assert.Null(manager.GetSessionForPeer(peer.PeerId));
@@ -455,10 +437,10 @@ namespace DuneServer.Tests
             peers.AddPeer(peer);
             manager.AddPeerToSession(peer.PeerId, session.SessionId);
 
-            session.RemovePeer(peer); // DIRECT — no manager call
+            session.RemovePeer(peer);
 
             Assert.Null(manager.GetSessionForPeer(peer.PeerId));
-            Assert.Same(session, manager.GetSession(session.SessionId)); // session itself lives on
+            Assert.Same(session, manager.GetSession(session.SessionId));
         }
 
     }

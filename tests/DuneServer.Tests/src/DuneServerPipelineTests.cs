@@ -102,9 +102,6 @@ namespace DuneServer.Tests
             for (int i = 0; i < tasks.Length; i++)
             {
                 var t = tasks[i];
-                // The same five seconds each loop had before, and losing that race is the failure:
-                // all four come out on their own once Stop closes the queues, so a loop still
-                // running is a loop that ignored the stop.
                 await Task.WhenAny(t, Task.Delay(TimeSpan.FromSeconds(5)));
                 Assert.True(t.IsCompleted, $"loop {i} did not exit on Stop");
                 Assert.False(t.IsFaulted, $"loop {i} ended by throwing: {t.Exception?.GetBaseException().Message}");
@@ -114,9 +111,6 @@ namespace DuneServer.Tests
         [Fact]
         public void Start_WiresPeerServerEvents_TheAcceptPumpKeepsRunning()
         {
-            // Storing the reference is the least of the claim: the wiring must make
-            // the connection event feed the accept pump, or the server accepts one
-            // client and then stops answering the phone.
             var connector = TestFactory.CreateMockServerConnector();
             connector.Setup(c => c.IsListening).Returns(true);
             var peerServer = TestFactory.CreatePeerServerWithMockConnector(connector: connector);
@@ -126,11 +120,10 @@ namespace DuneServer.Tests
                 .Count(i => i.Method.Name == "AcceptConnection");
 
             pipeline.Start(peerServer);
-            pipeline.ArmAccept(); // the listener opened
+            pipeline.ArmAccept();
 
             Assert.True(WaitUntil(() => AcceptsArmed() >= 1), "the accept pump never armed the first accept");
 
-            // A client arrives (through the connector, as in production).
             var transport = TestFactory.CreateMockTransport();
             var connection = TestFactory.CreateMockConnection(transport.Object);
             connector.Raise(c => c.OnClientConnected += null, connection.Object);
@@ -186,14 +179,6 @@ namespace DuneServer.Tests
             var pipeline = CreatePipeline();
             var semaphore = (SemaphoreSlim)GetPrivateField(pipeline, "_acceptSemaphore");
 
-            // No Start here on purpose: a running pump would take each permission as it arrived and
-            // the window this walks would never open. Unstarted, every grant is this test's to make.
-            //
-            // The callers are a standing crew crossing a barrier twice per round, which is the only
-            // way to get sixteen threads inside the window between reading the count and releasing:
-            // the window is tens of nanoseconds, and a thread that has to be started, woken or
-            // scheduled is microseconds away from it. The barrier also makes a double lap impossible,
-            // so the test always knows exactly whose grants it is counting.
             const int threads = 16;
             const int rounds = 20000;
             var syncWindow = TimeSpan.FromSeconds(5);
@@ -227,9 +212,6 @@ namespace DuneServer.Tests
                     Assert.True(barrier.SignalAndWait(TimeSpan.FromSeconds(30)), "the crew never started the round");
                     Assert.True(barrier.SignalAndWait(TimeSpan.FromSeconds(30)), "a caller never finished its grant");
 
-                    // Drained into the failure text, which also keeps the text from being built when
-                    // there is nothing to report: xUnit evaluates the message argument whether or not
-                    // the assertion fails.
                     while (failures.TryDequeue(out var leaked))
                         Assert.Fail($"round {round}: ArmAccept threw "
                             + $"{leaked.GetType().Name}: {leaked.Message}");
@@ -238,7 +220,6 @@ namespace DuneServer.Tests
                         $"round {round}: {semaphore.CurrentCount} permissions outstanding — the pump "
                         + "would run that many accepts off one opened listener");
 
-                    // Back to the empty semaphore the next round starts from.
                     while (semaphore.Wait(0)) { }
                 }
             }
@@ -284,9 +265,6 @@ namespace DuneServer.Tests
 #pragma warning disable CS8600, CS8604
                 var result = tryWriteMethod!.Invoke(writer, new object[] { dummyValue });
 #pragma warning restore CS8600, CS8604
-                // `is false` rather than an unbox: reflection hands back a boxed bool or null, and a
-                // null here means the reflection walked off the shape — worth saying in the message
-                // instead of failing with an InvalidCastException that mentions neither.
                 Assert.True(result is false,
                     $"Channel '{fieldName}' writer should be completed after Stop() (TryWrite returned {(result is null ? "null — reflection did not find a real TryWrite" : result.ToString())})");
             }
@@ -454,9 +432,6 @@ namespace DuneServer.Tests
         [Fact]
         public void ReportDrop_SurfacesOnThePipelinesDropEvent()
         {
-            // The pipeline's drop event is the application's only view of lost traffic, and the send
-            // engine reports into it from outside these loops. The forwarding entry point is what
-            // makes one view out of both places, so it has to actually raise.
             var pipeline = CreatePipeline();
             var captured = new List<PacketDropInfo>();
             pipeline.PacketDropped += info => captured.Add(info);

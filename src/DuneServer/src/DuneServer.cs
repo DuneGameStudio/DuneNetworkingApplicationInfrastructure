@@ -68,9 +68,6 @@ namespace DuneServer
 
         private readonly Channel<IManagedPeer> _setupChannel;
         private readonly CancellationTokenSource _setupCts = new CancellationTokenSource();
-        // Written on the caller thread in StartPipeline, read on the accept-completion
-        // thread in OnServerPeerConnected/TryStartListening: accessed only through
-        // Volatile.
         private Task? _setupTask;
 
         /// <summary>
@@ -186,11 +183,6 @@ namespace DuneServer
             _setupChannel = Channel.CreateBounded<IManagedPeer>(new BoundedChannelOptions(1024)
             { SingleReader = true, SingleWriter = false, FullMode = BoundedChannelFullMode.Wait });
 
-            // The connector is built here rather than left to PeerServer's own default, so that the
-            // backlog is this server's decision, made once, and readable afterwards through
-            // ListenBacklog. options is still handed over: a supplied connector owns its pool sizing,
-            // and this one is sized by exactly the argument the caller gave us — which is the same
-            // object the internally-created connector would have been given.
             ListenBacklog = listenBacklog;
             _peerServer = new PeerServer(packetRegistry, encryptorFactory, new ServerConnector(listenBacklog, options), options);
             _peerManager = new DunePeerManager { MaxPeers = maxPeers };
@@ -233,23 +225,10 @@ namespace DuneServer
             int queued = _setupChannel.Reader.Count;
             if (_peerManager.PeerCount + queued >= _peerManager.MaxPeers)
             {
-                // Dispose the wrapper, not just the connection: the gate rejects the
-                // whole peer, and the wrapper is what owns the connection.
                 peer.Dispose();
                 return;
             }
 
-            // The only setup path is the pipeline's setup loop: listening requires a
-            // started pipeline (TryStartListening refuses otherwise), so nothing wires a
-            // peer on the accept thread any more, and a peer that cannot be queued is
-            // ended here rather than left unowned.
-            //
-            // The drop observer names this pipeline outright instead of reading it through
-            // a field late: unlike the client's, a server's pipeline is built in the
-            // constructor and never replaced. Without an observer the send engine's
-            // discards are invisible — a packet too large for the connection, a peer that
-            // went away, a segment from another pool — because the disconnect announcement
-            // says the connection ended, not what happened to the packet.
             var managedPeer = new DuneManagedPeer(peer, _pipeline.ReportDrop);
             if (!_setupChannel.Writer.TryWrite(managedPeer))
                 managedPeer.Dispose();
@@ -260,13 +239,6 @@ namespace DuneServer
             var reader = _setupChannel.Reader;
             while (!token.IsCancellationRequested)
             {
-                // The wait finishes the loop; a peer's wiring never does. This loop is the only
-                // thing that wires anyone: an unexpected fault that took it down would leave the
-                // server accepting connections it never finished setting up, announcing nothing —
-                // so one peer that throws is reported and ended, and the next peer is still wired.
-                // A fault in the WAIT is the one case that does end it, and it ends here rather
-                // than unwinding so the drain below still runs for the peers already queued; the
-                // funnel in StartSetupLoop is what keeps any other escape off the task.
                 bool more;
                 try
                 {
@@ -296,10 +268,6 @@ namespace DuneServer
                 }
             }
 
-            // Exit drain: Stop completes the writer BEFORE cancelling this loop,
-            // so at this point no new item can arrive — anything still queued is
-            // an accepted peer that was wired by nobody. Nobody else owns those
-            // sockets: the wrapper (which owns the connection) is disposed here.
             while (_setupChannel.Reader.TryRead(out var pending))
                 pending.Dispose();
         }
@@ -340,13 +308,6 @@ namespace DuneServer
 
             managedPeer.ArmReceive();
 
-            // No liveness re-check here. The first read (armed above) completes on a pool
-            // thread, so a disconnect is only *discovered* after this point, and the
-            // transport's receive-failed report (wired in WirePeerCallbacks before
-            // ArmReceive) owns the teardown. A peer that connects and closes during the
-            // setup window is a normal PeerConnected -> PeerDisconnected lifecycle — we
-            // announce it and let that handler clean it up. The GetPeer guard below still
-            // prevents announcing a peer that the handler has already removed.
             if (_peerManager.GetPeer(managedPeer.PeerId) == managedPeer)
                 _peerManager.FirePeerConnected(managedPeer);
         }
@@ -418,9 +379,6 @@ namespace DuneServer
 
             _peerManager.DisconnectAll(reason);
 
-            // TryComplete: closing a queue that is already closed must not abort the rest of
-            // Stop — the token cancellations and the pipeline stop below are what actually
-            // come down the loops.
             _setupChannel.Writer.TryComplete();
 
             _setupCts.Cancel();
@@ -497,26 +455,15 @@ namespace DuneServer
         {
             var token = ShutdownSignal;
 
-            // Already stopped (or disposed, which stops): nothing to wait at.
             if (token.IsCancellationRequested)
                 return Task.CompletedTask;
 
-            // RunContinuationsAsynchronously is not a style choice here: the finally below disposes
-            // these registrations, and disposing a registration waits for its callback to finish, so a
-            // continuation that ran inline inside the callback would be waiting for itself.
             var signal = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
-            // No try/catch around the registration, and none is needed: the only way this source dies
-            // is through Dispose, which stops the server first, so a wait racing a teardown either
-            // sees the cancellation above or registers against an already-cancelled token — which
-            // invokes the callback synchronously inside Register and settles the wait right there.
             CancellationTokenRegistration shutdownRegistration = token.Register(
                 state => ((TaskCompletionSource<bool>)state!).TrySetResult(true),
                 signal,
                 useSynchronizationContext: false);
 
-            // The caller's own token gets its own registration on the same source, so cancelling it
-            // cancels THIS wait and nothing else: the shutdown signal stays unwired to anything the
-            // caller owns, and the server is not touched by a caller giving up on it.
             var callerRegistration = default(CancellationTokenRegistration);
             if (cancellationToken.CanBeCanceled)
             {
@@ -529,8 +476,6 @@ namespace DuneServer
                 }
                 catch (ObjectDisposedException)
                 {
-                    // The caller's token source is already gone, which means that token is cancelled:
-                    // the wait is over before it started.
                     shutdownRegistration.Dispose();
                     return Task.FromCanceled(cancellationToken);
                 }
@@ -549,9 +494,6 @@ namespace DuneServer
                 }
                 finally
                 {
-                    // Released when the WAIT ends, not when the server is disposed: a host that waits
-                    // and leaves would otherwise pin a callback in the source's list for the life of
-                    // the process. A default registration (no caller token) disposes as a no-op.
                     shutdownRegistration.Dispose();
                     callerRegistration.Dispose();
                 }
@@ -577,13 +519,6 @@ namespace DuneServer
             };
             transport.OnPacketReceived += onPacketReceived;
 
-            // The transport's receive-failed report is what tells us the peer is
-            // gone: the transient reasons (no buffer / read already in flight)
-            // restart the read, and the fatal ones — socket death or a remote
-            // protocol violation that destroyed the framing — tear the peer down.
-            // The declaration is separate from the assignment (and pre-initialized):
-            // the lambda unsubscribes itself, which the definite-assignment rules only
-            // allow once the variable has a value.
             Action<ITransport, TransportError> onReceiveFailed = null!;
             onReceiveFailed = (t, error) =>
             {
@@ -593,10 +528,6 @@ namespace DuneServer
                         managedPeer.ArmReceive();
                 }
 
-                // Everything else was already handled by the restart branch above; what is
-                // left means this connection can never deliver again (see IsFatalReceiveError),
-                // so the peer's end is the peer manager's to announce. For a disposed transport
-                // the teardown has already happened, and the DisconnectPeer below is a no-op.
                 if (!DuneManagedPeer.IsFatalReceiveError(error))
                     return;
 
@@ -629,10 +560,6 @@ namespace DuneServer
         /// </param>
         public bool TryStartListening(string address, int port, out SocketError error)
         {
-            // Listening requires a started pipeline: accepted peers go to the setup
-            // channel, and without the setup loop there is no one to read it. The
-            // catch-all SocketError is the same signal the connector uses for state
-            // rejections.
             if (Volatile.Read(ref _setupTask) == null)
             {
                 error = SocketError.SocketError;
@@ -641,9 +568,6 @@ namespace DuneServer
             if (!_peerServer.TryStartListening(address, port, out error))
                 return false;
 
-            // The listener exists now: give the accept pump its token. Ordering is the
-            // whole point — a token released before the listener opens can be spent on a
-            // silently refused accept and lost forever (see DuneServerPipeline.ArmAccept).
             _pipeline.ArmAccept();
             return true;
         }
@@ -665,25 +589,14 @@ namespace DuneServer
         /// </summary>
         public void StartPipeline()
         {
-            // Once-only, and CLAIMED rather than tested: deciding from _setupTask would let two
-            // threads both see null — that field is written last, after the decision — and both
-            // start a setup loop over a channel that declares a single reader. The claim is the
-            // decision; the volatile write below stays for the readers on the accept-completion
-            // thread, who are told to wait for that task. A restarted server is a new instance.
             if (Interlocked.Exchange(ref _pipelineStarted, 1) != 0) return;
             try
             {
                 _pipeline.Start(_peerServer);
-                // No token at the Run level: the sync Dispose waits on this task with
-                // _setupTask.Wait(), and a token cancelled before the task starts would make
-                // Wait throw TaskCanceledException mid-teardown. The loop observes its own
-                // token (cancelled by Stop) and always terminates.
                 Volatile.Write(ref _setupTask, StartSetupLoop());
             }
             catch
             {
-                // A start that threw never happened. Giving the claim back keeps a retry honest,
-                // instead of leaving a server that can never start and says so only by doing nothing.
                 Volatile.Write(ref _pipelineStarted, 0);
                 throw;
             }
@@ -724,12 +637,6 @@ namespace DuneServer
         /// unknown id does nothing, because at this scale the peer may already have left.</summary>
         public void DisconnectPeer(Guid peerId, DisconnectReason reason) => _peerManager.DisconnectPeer(peerId, reason);
 
-        // ---- Session facades ------------------------------------------------------------------
-        // Each one forwards to SessionManager, and they exist because the server is the one object an
-        // application holds from start to shutdown: making it reach for a second object to move a peer
-        // after a connect is a choice to make the common path longer than the rare one. Nothing here
-        // keeps a copy of anything, so there is no second source of truth to drift — read the
-        // ISessionManager documentation for the rules, which are the same rules these follow.
 
         public ISession Create(string name) => _sessionManager.Create(name);
 
@@ -823,13 +730,6 @@ namespace DuneServer
 
             Stop(reason);
 
-            // Teardown is best-effort and always continues: one stage refusing to shut
-            // down must not strand the rest of the server's resources. What it must not do
-            // is lose the reason. Cancellation is the expected ending of every loop here,
-            // so it is the one case that is genuinely silence; anything else means a stage
-            // threw while shutting down, and that goes to the error sink instead of into a
-            // void — otherwise the only evidence that a pipeline loop died is a server that
-            // quietly stopped answering.
             try
             {
                 await _pipeline.StopAsync().ConfigureAwait(false);

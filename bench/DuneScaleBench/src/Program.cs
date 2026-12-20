@@ -57,8 +57,6 @@ namespace DuneScaleBench
                 + ",\"x64\":" + (Environment.Is64BitProcess ? "true" : "false")
                 + "," + SelfMetrics.Fields(""));
 
-            // A cancellation token rather than an event: Task.Delay takes one, and Ctrl-C during a
-            // 600-second hold has to interrupt the wait rather than be noticed a second later.
             using var stop = new CancellationTokenSource();
             Console.CancelKeyPress += (_, e) => { e.Cancel = true; stop.Cancel(); };
 
@@ -143,7 +141,7 @@ namespace DuneScaleBench
                 }
                 catch (OperationCanceledException)
                 {
-                    break;   // Ctrl-C: stop sampling, start reporting
+                    break;
                 }
 
                 var extra = servers?.Counters() ?? "";

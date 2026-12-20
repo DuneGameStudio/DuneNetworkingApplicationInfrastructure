@@ -367,8 +367,6 @@ namespace DuneServer.Tests
         [Fact]
         public void SetupThread_Dispose_WaitsForCompletion()
         {
-            // "Waits for completion" needs the loop to exist and the wait to be
-            // observed: Dispose on a never-started server has nothing to prove.
             var server = new TestableDuneServer();
             server.StartPipeline();
 
@@ -382,7 +380,7 @@ namespace DuneServer.Tests
             Assert.False(setupTask.IsFaulted,
                 $"the setup loop ended by throwing: {setupTask.Exception?.GetBaseException().Message}");
 
-            server.Dispose(); // still idempotent afterwards
+            server.Dispose();
         }
 
         [Fact]
@@ -391,13 +389,8 @@ namespace DuneServer.Tests
             var server = new TestableDuneServer();
             server.StartPipeline();
 
-            // Race Dispose against the loop's startup: whichever order they land in,
-            // Dispose must return only once there is no loop left running.
             var dispose = Task.Run(() => server.Dispose());
 
-            // The deadline is kept, and losing the race against it is what fails the test. The
-            // point of the shape is that the deadline cannot be dropped by accident: a bare Wait
-            // whose answer nobody looked at lets a server that never finished tearing down pass.
             await Task.WhenAny(dispose, Task.Delay(TimeSpan.FromSeconds(10)));
             Assert.True(dispose.IsCompleted, "Dispose did not return within 10 s");
             Assert.False(dispose.IsFaulted, $"Dispose threw: {dispose.Exception?.GetBaseException().Message}");
@@ -425,9 +418,6 @@ namespace DuneServer.Tests
 
             public void RaisePeerConnected(IPeer peer)
             {
-                // Since B1, inbound connections are routed through the setup channel only
-                // (the synchronous pre-pipeline fallback is gone): start the pipeline so
-                // the setup loop can process the peer, then wait for it to settle.
                 StartPipeline();
                 OnServerPeerConnected(peer);
                 WaitUntilPeerSettled(peer);
@@ -462,8 +452,6 @@ namespace DuneServer.Tests
         public void TryStartListening_WithoutPipeline_RefusesSilently()
         {
             var server = new TestableDuneServer();
-            // No StartPipeline: nobody would read the setup channel, so listening
-            // must refuse with the connector's own catch-all state-rejection code.
             Assert.False(server.TryStartListening("127.0.0.1", 0, out var error));
             Assert.Equal(System.Net.Sockets.SocketError.SocketError, error);
             server.Dispose();
@@ -476,11 +464,11 @@ namespace DuneServer.Tests
             var probe = new System.Net.Sockets.TcpListener(System.Net.IPAddress.Loopback, 0);
             probe.Start();
             var port = ((System.Net.IPEndPoint)probe.LocalEndpoint).Port;
-            probe.Stop(); // release the port so the server can bind it
+            probe.Stop();
             try
             {
                 server.StartPipeline();
-                server.StopListening(); // never listening: safe no-op, connector not killed
+                server.StopListening();
                 Assert.True(server.TryStartListening("127.0.0.1", port, out var error), $"listen failed: {error}");
             }
             finally
@@ -569,8 +557,6 @@ namespace DuneServer.Tests
                 () => abandoned.WaitAsync(TimeSpan.FromSeconds(5)));
             Assert.False(stillWaiting.IsCompleted);
 
-            // A waiter that left early must not have taken the signal down with it: the waiter that
-            // is still there is released by the same single Stop.
             server.Stop();
             await stillWaiting.WaitAsync(TimeSpan.FromSeconds(5));
 
@@ -583,7 +569,7 @@ namespace DuneServer.Tests
             var server = new TestableDuneServer();
             server.StartPipeline();
             await server.DisposeAsync();
-            await server.DisposeAsync(); // second call must be a silent no-op
+            await server.DisposeAsync();
         }
 
 
@@ -591,8 +577,6 @@ namespace DuneServer.Tests
         [Fact]
         public void DuneServer_ImplementsIDisposable_SyncDisposeUsable()
         {
-            // The class exposes a synchronous Dispose and must advertise it:
-            // without IDisposable it cannot be used with using/DI containers.
             var server = new TestableDuneServer();
             Assert.IsAssignableFrom<IDisposable>(server);
             ((IDisposable)server).Dispose();

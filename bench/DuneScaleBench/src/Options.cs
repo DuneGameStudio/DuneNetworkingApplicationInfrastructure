@@ -15,15 +15,15 @@ namespace DuneScaleBench
     /// </remarks>
     internal sealed class Options
     {
-        public string Role = "both";            // both | server | client
+        public string Role = "both";
         public int Connections = 5_000;
-        public int Servers = 4;                 // listener ports; see the ephemeral-port note in Program
+        public int Servers = 4;
         public int PortBase = 24_000;
         public string Host = "127.0.0.1";
         public int Batch = 500;
         public int BatchPauseMs = 0;
         public int HoldSeconds = 10;
-        public int RunSeconds = 600;            // server role: how long to stay up
+        public int RunSeconds = 600;
         public int SampleMs = 1000;
         public int ConnectTimeoutSeconds = 60;
         public bool Traffic;
@@ -32,7 +32,7 @@ namespace DuneScaleBench
         public int TrafficTimeoutMs = 10_000;
         public bool ClientPipelines = true;
         public bool Teardown;
-        public int MaxRssMb;                    // 0 = no watchdog
+        public int MaxRssMb;
         public string Out = "";
         public string Label = "run";
 
@@ -60,7 +60,6 @@ namespace DuneScaleBench
                 if (!known.Contains(key))
                     throw new ArgumentException($"unknown option --{key} (try --help)");
 
-                // Flags that read as flags, so `--teardown --traffic` works without a value each.
                 if (key == "traffic" || key == "teardown")
                 {
                     if (i + 1 < args.Length && bool.TryParse(args[i + 1], out var flag)) { o.Set(key, flag.ToString()); i++; }

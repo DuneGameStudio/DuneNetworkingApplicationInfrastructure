@@ -59,9 +59,6 @@ namespace DuneScaleBench
             _servers = new EchoServer[options.Servers];
             for (var i = 0; i < _servers.Length; i++)
             {
-                // 0 means "ask the library": passing 0 through the constructor's optional parameter is
-                // how the run ends up reporting the server's real backlog rather than a number the
-                // harness made up.
                 var backlog = options.ListenBacklog == 0
                     ? global::DuneServer.DuneServer.DefaultListenBacklog
                     : options.ListenBacklog;
@@ -271,9 +268,6 @@ namespace DuneScaleBench
                         Interlocked.Increment(ref _answered);
                     }
                 };
-                // The pipeline's own drop report, counted rather than logged: a client at this scale
-                // that starts dropping packets is the measurement, and a per-connection log line for
-                // it would be the thing that slows the run down.
                 pipeline.PacketDropped += _ => Interlocked.Increment(ref _clientDrops);
 
                 _pipelines[index] = pipeline;
@@ -316,10 +310,6 @@ namespace DuneScaleBench
                 var sent = 0; var refused = 0;
                 var clock = Stopwatch.StartNew();
 
-                // Per-round counters, because the cumulative ones hide the thing that matters here:
-                // how many answers had NOT arrived when the round gave up. A round that reports
-                // "sent 100, answered 100" from a counter that also counts the NEXT round's answers
-                // is a report that cannot distinguish "all arrived" from "all arrived late".
                 var roundTrip = new LatencyHistogram(_clients.Length + 1);
                 var answeredBeforeRound = Volatile.Read(ref _answered);
                 Volatile.Write(ref _roundHistogram, roundTrip);
@@ -330,13 +320,6 @@ namespace DuneScaleBench
                     var to = Math.Min(from + _options.TrafficBatch, _clients.Length);
                     var expected = 0;
 
-                    // Snapshot the answer counter BEFORE the first send, not after. Measured here
-                    // because the wrong order is invisible in exactly the way that produces a
-                    // frightening result: a warm round trip is about a millisecond, so answers land
-                    // while the batch is still being sent, and a snapshot taken afterwards has already
-                    // counted them — the wait then asks for `expected` answers that can never come and
-                    // burns the whole timeout. That turned a 1 ms round trip into a reported 10 s one,
-                    // and it made a healthy fleet look like it was draining at 400 messages a second.
                     var answeredBefore = Volatile.Read(ref _answered);
 
                     for (var i = from; i < to; i++)
@@ -428,9 +411,6 @@ namespace DuneScaleBench
                 _peers[i] = null;
             }
 
-            // Two passes: the first collects what the closures dropped, the second collects what the
-            // first freed. Reporting after one pass would attribute the first pass's own garbage to
-            // the library.
             GC.Collect();
             GC.WaitForPendingFinalizers();
             GC.Collect();

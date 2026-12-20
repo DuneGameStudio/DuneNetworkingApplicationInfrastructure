@@ -47,10 +47,6 @@ namespace DuneServer.Tests
             return port;
         }
 
-        // The connector is the thing that calls Listen(), and it lives behind PeerServer's private
-        // field. Reaching for it by name is deliberate: the alternative is a test that reads the
-        // property the constructor just set, which would still pass after the value stopped being
-        // handed to anybody.
         private static int ConnectorBacklog(DuneServer server)
         {
             var peerServer = typeof(DuneServer).GetProperty("PeerServer", BindingFlags.Public | BindingFlags.Instance)!
@@ -108,8 +104,6 @@ namespace DuneServer.Tests
             using var server = new BacklogServer(9);
             var port = GetFreePort();
 
-            // The pipeline first, exactly as every other listener in this suite is started: the
-            // accept pump is what consumes the connector's one permission to arm.
             server.StartPipeline();
 
             Assert.True(server.TryStartListening("127.0.0.1", port, out var error), $"listen failed: {error}");
@@ -126,9 +120,6 @@ namespace DuneServer.Tests
         [Fact]
         public void ListenBacklog_BelowOne_IsRefusedAtConstruction()
         {
-            // ServerConnector refuses these too, but refusing them here is what names DuneServer as
-            // the thing that was given a nonsense capacity, rather than a NullReferenceException from
-            // three objects further down.
             Assert.Throws<ArgumentOutOfRangeException>(() => new BacklogServer(0));
             Assert.Throws<ArgumentOutOfRangeException>(() => new BacklogServer(-5));
         }

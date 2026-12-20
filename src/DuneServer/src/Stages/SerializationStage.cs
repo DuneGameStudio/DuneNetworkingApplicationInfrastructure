@@ -20,14 +20,6 @@ namespace DuneServer
                 {
                     while (true)
                     {
-                        // The wait and the work are guarded separately, on purpose. An ended wait
-                        // (cancelled, or the queue closed by Stop) is how this loop is meant to
-                        // finish, so it leaves without a report; any other fault while waiting is
-                        // reported once through the funnel that started this loop, after this loop's
-                        // drain has run. What must NOT end the loop is one packet's unexpected
-                        // fault: the peer behind it is reported, and every peer still in the queue
-                        // gets its turn. Treating the two alike either spins a closed queue hot or
-                        // silences a real fault.
                         bool more;
                         try
                         {
@@ -59,8 +51,6 @@ namespace DuneServer
                 }
                 finally
                 {
-                    // Runs on every exit path, including an unexpected fault: each queued
-                    // segment owns pooled memory released here.
                     DrainInbound(owner);
                 }
             }
@@ -72,10 +62,6 @@ namespace DuneServer
                 {
                     while (true)
                     {
-                        // Same split as the inbound loop: an ended wait finishes the loop quietly,
-                        // any other fault while waiting finishes it and is reported once by the
-                        // funnel, and one packet's unexpected fault is reported with the queue
-                        // carrying on.
                         bool more;
                         try
                         {
@@ -107,9 +93,6 @@ namespace DuneServer
                 }
                 finally
                 {
-                    // Runs on every exit path, including an unexpected fault. (Outbound
-                    // items are packets, not segments — nothing to release, but the
-                    // symmetry keeps the drain contract explicit.)
                     DrainOutbound(owner);
                 }
             }
@@ -139,10 +122,6 @@ namespace DuneServer
                     }
                     else
                     {
-                        // Library rejected: too short to frame, undecryptable, an unregistered
-                        // type, a field reader that said no. The library released the segment
-                        // before handing back this outcome, so this branch reports only —
-                        // releasing again would hand the pool the same slot twice.
                         owner.RaisePacketDropped(new PacketDropInfo(peerId, null, PacketDropDirection.Inbound,
                             PacketDropReason.Rejected, error));
                     }
@@ -171,18 +150,12 @@ namespace DuneServer
                     var (segment, error) = peer.Peer.SerializeAndEncrypt(packet);
                     if (segment == null)
                     {
-                        // Three different refusals share this reason — no slot, a field writer that
-                        // said no, an encryptor that said no — and which one it was changes what the
-                        // application does next (wait, or stop sending that packet type, or replace
-                        // its key), so the library's own code travels with it.
                         owner.RaisePacketDropped(new PacketDropInfo(peerId, packet, PacketDropDirection.Outbound,
                             PacketDropReason.SerializeFailed, error));
                         return;
                     }
                     if (!peer.EnqueueSend(packet, segment.Value, packet.PacketSize))
                     {
-                        // The peer was there a moment ago, so the refusal is either its send
-                        // queue or the socket underneath it; ask which, and say that.
                         owner.RaisePacketDropped(new PacketDropInfo(peerId, packet, PacketDropDirection.Outbound,
                             peer.IsConnected ? PacketDropReason.QueueFull : PacketDropReason.PeerUnavailable));
                         return;

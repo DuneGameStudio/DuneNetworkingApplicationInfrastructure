@@ -31,8 +31,6 @@ namespace DuneClient.Tests
     {
         private const int ChannelCapacity = 1024;
 
-        // The exact return type of IPeer.DecryptAndDeserialize, with the tuple
-        // element names erased (names are compile-time only).
         private static ValueTuple<(IPacket, Action<IPacket>)?, PacketError> RejectOutcome(PacketError error)
             => new ValueTuple<(IPacket, Action<IPacket>)?, PacketError>(null, error);
 
@@ -91,9 +89,6 @@ namespace DuneClient.Tests
         [Fact]
         public void Deliver_ChannelFull_ReleasesSegment_RaisesQueueFull()
         {
-            // Block the pipeline's loop inside the first DecryptAndDeserialize so
-            // the generation's channel can fill to capacity deterministically, then
-            // one more delivery must take the refusal path: release + QueueFull.
             var gate = new ManualResetEventSlim(false);
             var firstCall = 1;
             var parked = 0;
@@ -117,9 +112,6 @@ namespace DuneClient.Tests
             var tracker = new bool[1];
             var overflow = TestFactory.CreateSegment(new byte[64], tracker);
 
-            // Raise one past capacity: the loop is parked holding item #1 outside
-            // the channel (parked flag proves it), so the next capacity raises fill
-            // it exactly, and the overflow raise is refused.
             transport.Raise(t => t.OnPacketReceived += null, transport.Object, filler);
             Assert.True(WaitUntil(() => Volatile.Read(ref parked) == 1), "loop must park on item 1");
             for (var i = 0; i < ChannelCapacity; i++)
@@ -145,10 +137,6 @@ namespace DuneClient.Tests
         [Fact]
         public void LateDelivery_AfterStop_ReleasesAndReportsPipelineStopped_ForThatGeneration()
         {
-            // The Stop race: an invocation already in flight when Stop runs carries
-            // the stopped generation's delegate. It must release the segment and
-            // report PipelineStopped against the stopped generation's peer id —
-            // the shape the old field-reading code took as a null-reference crash.
             var (transport, managed, _) = CreateWiring(OkOutcome);
             var pipeline = new DuneClientPipeline();
             var drops = new ConcurrentQueue<PacketDropInfo>();
@@ -176,11 +164,6 @@ namespace DuneClient.Tests
         [Fact]
         public void LateDelivery_OldGeneration_AfterReconnect_LandsOnOldGeneration_NotNewOne()
         {
-            // The generation-mixing scenario: Start for connection 2 retires
-            // generation 1 (its channel is completed). A callback still in flight
-            // from connection 1 must land on generation 1's completed channel —
-            // released, reported PipelineStopped against peer 1 — and must never
-            // reach the new generation's queue or handler.
             var (transport1, managed1, _) = CreateWiring(OkOutcome);
             var pipeline = new DuneClientPipeline();
             pipeline.Start(managed1);
@@ -206,7 +189,6 @@ namespace DuneClient.Tests
             Assert.Equal(PacketDropReason.PipelineStopped, drop.Reason);
             Assert.Equal(managed1.PeerId, drop.PeerId);
 
-            // The new generation is intact and still serving its own deliveries.
             var dropsAfter = drops.Count;
             transport2.Raise(t => t.OnPacketReceived += null, transport2.Object,
                 TestFactory.CreateSegment(new byte[64]));
@@ -225,10 +207,6 @@ namespace DuneClient.Tests
         [InlineData(PacketError.DeserializeError)]
         public void ProcessInbound_LibraryRejects_ReportsRejected_WithoutTouchingSegment(PacketError error)
         {
-            // A library rejection carries the error code into the report, and the
-            // segment is the library's to release (released before the outcome is
-            // returned): the pipeline must report, not release — the tracker staying
-            // false proves there is no double release.
             var (transport, managed, _) = CreateWiring(() => RejectOutcome(error));
             var pipeline = new DuneClientPipeline();
             var drops = new ConcurrentQueue<PacketDropInfo>();
@@ -246,8 +224,8 @@ namespace DuneClient.Tests
             Assert.Equal(error, drop.LibraryError);
             Assert.Equal(managed.PeerId, drop.PeerId);
             Assert.Null(drop.Packet);
-            Thread.Sleep(100); // settle window: one report was dequeued above —
-            Assert.True(drops.IsEmpty, "exactly one report for one segment"); // no second may arrive
+            Thread.Sleep(100);
+            Assert.True(drops.IsEmpty, "exactly one report for one segment");
 
             pipeline.Stop();
             pipeline.Dispose();
@@ -257,10 +235,6 @@ namespace DuneClient.Tests
         [Fact]
         public void ProcessInbound_DecoderThrows_ReportsDeserializeFailed_ReleasesSegment_AndLoopSurvives()
         {
-            // User codec code broke the library's never-throw contract mid-decode.
-            // The pipeline returns the segment itself (release is idempotent, so it
-            // is correct either side of the library's own release point), logs the
-            // exception, reports DeserializeFailed — and keeps receiving.
             var throwNext = 1;
             Func<ValueTuple<(IPacket, Action<IPacket>)?, PacketError>> outcome = () =>
             {
@@ -294,7 +268,6 @@ namespace DuneClient.Tests
             Assert.Equal("ProcessInbound", error.Item1);
             Assert.Equal(managed.PeerId, error.Item2);
 
-            // The loop is alive: a following good packet is delivered, and no new drop.
             var dropCount = drops.Count;
             transport.Raise(t => t.OnPacketReceived += null, transport.Object,
                 TestFactory.CreateSegment(new byte[64]));
@@ -309,9 +282,6 @@ namespace DuneClient.Tests
         [Fact]
         public void ProcessInbound_HandlerThrows_LogsNoDrop_AndLoopSurvives()
         {
-            // A user handler fault is an application error, not a packet drop: it is
-            // logged with no PacketDropped report (the packet WAS delivered), and the
-            // loop keeps processing the next packets.
             var (transport, managed, _) = CreateWiring(OkOutcome);
             var pipeline = new DuneClientPipeline();
             var drops = new ConcurrentQueue<PacketDropInfo>();
@@ -336,9 +306,6 @@ namespace DuneClient.Tests
             Assert.Equal(managed.PeerId, error.Item2);
             Assert.True(drops.IsEmpty);
 
-            // The delivered packet's segment lifecycle is the handler's business
-            // (the library already ran its own release path during Deserialize);
-            // what the pipeline guarantees is survival: a second packet arrives.
             transport.Raise(t => t.OnPacketReceived += null, transport.Object,
                 TestFactory.CreateSegment(new byte[64]));
             Assert.True(WaitUntil(() => delivered.Count >= 2), "loop must survive a handler fault");
@@ -352,7 +319,6 @@ namespace DuneClient.Tests
         [Fact]
         public void ProcessInbound_OkOutcome_DeliversToPacketHandler_NoDrop()
         {
-            // The healthy path with zero reports: no noise on the drop channel.
             var (transport, managed, _) = CreateWiring(OkOutcome);
             var pipeline = new DuneClientPipeline();
             var drops = new ConcurrentQueue<PacketDropInfo>();
@@ -375,16 +341,12 @@ namespace DuneClient.Tests
         [Fact]
         public void OnReceiveFailed_Transient_Rearms_DeadSocket_DoesNot()
         {
-            // The failure-report contract on the client wiring: recoverable reasons
-            // restart the read; a dead-socket reason must NOT re-arm here (teardown
-            // is the owner of that decision).
             var (transport, managed, _) = CreateWiring(OkOutcome);
             var pipeline = new DuneClientPipeline();
             pipeline.Start(managed);
 
             var failed = GetGenerationMember<Action<ITransport, TransportError>>(RequireGeneration(pipeline), "OnReceiveFailed");
 
-            // Start() itself armed the first receive: the baseline is one call.
             transport.Verify(t => t.ReceiveAsync(), Times.Once);
 
             failed(transport.Object, TransportError.SocketDisconnected);
@@ -401,9 +363,6 @@ namespace DuneClient.Tests
         [Fact]
         public void PacketDroppedSubscriber_Throws_LoopStaysAlive()
         {
-            // The drop-event subscriber is user code: its throw is caught inside
-            // RaisePacketDropped, and the processing loop must keep serving the
-            // NEXT segment (proved by a delivery after the throwing report).
             int n = 0;
             Func<ValueTuple<(IPacket, Action<IPacket>)?, PacketError>> outcome = () =>
                 Interlocked.Increment(ref n) == 1
@@ -463,10 +422,6 @@ namespace DuneClient.Tests
         [Fact]
         public async System.Threading.Tasks.Task ProcessLoop_CancelledWithQueuedSegments_DrainsAndReleases()
         {
-            // The ProcessLoop finally-drain is the ownership backstop for every exit
-            // path: a loop that exits with segments still queued (unexpected fault,
-            // cancellation mid-batch) must return them all to the pool. Invoked
-            // directly on a pre-built generation so the exit condition is exact.
             var (transport, managed, _) = CreateWiring(() => OkOutcome());
             var pipeline = new DuneClientPipeline();
 

@@ -24,11 +24,6 @@ namespace DuneClient.Tests
     /// </summary>
     public class DuneClientReconnectTests
     {
-        // Loopback port 1 (privileged): nothing ever listens there, and no
-        // parallel test can accidentally re-bind it the way an ephemeral port
-        // released by a probe listener can be stolen mid-test. Connect settles
-        // in a refusal (RST) in microseconds, driving the connector's failure
-        // event deterministically.
         private const int RefusedPort = 1;
 
         private static async Task WaitWhile(Func<bool> keepWaiting, int timeoutMs = 30000)
@@ -65,10 +60,6 @@ namespace DuneClient.Tests
             var deadline = Stopwatch.StartNew();
             while (client.State != ConnectionState.FailedMaxRetries && deadline.ElapsedMilliseconds < 30000)
                 await Task.Delay(20);
-            // The diagnostic is built only on the way out. A green run has no business probing the
-            // thread pool and formatting a timeline nobody will read — and xUnit evaluates an
-            // assertion's message argument whether or not the assertion failed, so the only way to
-            // make a diagnostic cheap on success is to build it inside the failure branch.
             if (client.State != ConnectionState.FailedMaxRetries)
                 Assert.Fail($"retry cycle must settle FailedMaxRetries, got {client.State} after "
                     + $"{deadline.ElapsedMilliseconds} ms. {Diagnostics(timeline)}");
@@ -89,11 +80,6 @@ namespace DuneClient.Tests
         [Fact]
         public async Task DisconnectFromConnectFailedHandler_CancelsRetryCycle()
         {
-            // The invariant: when ConnectFailed fires, the retry cycle already
-            // exists — a handler that calls Disconnect() cancels it. Under the old
-            // announce-before-settle ordering the handler ran before Reconnecting
-            // and the retry machinery existed, so the client re-entered the retry
-            // cycle after an explicit user disconnect.
             using var client = new DuneClient(new PacketRegistry());
             client.ReconnectPolicy = new ReconnectPolicy(
                 enabled: true, maxAttempts: 10, initialDelay: TimeSpan.FromMilliseconds(30));
@@ -104,9 +90,6 @@ namespace DuneClient.Tests
 
             Assert.True(client.Connect("127.0.0.1", RefusedPort));
 
-            // Wait event-driven for the settle-then-announce the handler produced
-            // (bounded: a refusal under test load can be late, never absent), then
-            // give the OLD race a wide window to show a post-Disconnect transition.
             var sw = Stopwatch.StartNew();
             while (!states.Contains(ConnectionState.Reconnecting) && sw.ElapsedMilliseconds < 3000)
                 await Task.Delay(20);
@@ -115,7 +98,7 @@ namespace DuneClient.Tests
             var snapshot = string.Join(",", states);
             Assert.True(client.State == ConnectionState.Disconnected,
                 $"final state must be Disconnected, got {client.State} after [states: {snapshot}]");
-            Assert.Contains(ConnectionState.Reconnecting, states); // settled before the event
+            Assert.Contains(ConnectionState.Reconnecting, states);
             Assert.True(states.ToArray()[^1] == ConnectionState.Disconnected,
                 $"no transition may follow the Disconnect, states were [{snapshot}]");
             Assert.DoesNotContain(ConnectionState.Connected, states);
@@ -128,8 +111,6 @@ namespace DuneClient.Tests
             listener.Start();
             var port = ((IPEndPoint)listener.LocalEndpoint).Port;
 
-            // The server hangs up immediately on every accepted connection: the
-            // client's first generation ends, and the policy must open a second.
             var stopAccept = false;
             var acceptLoop = Task.Run(async () =>
             {
@@ -143,7 +124,7 @@ namespace DuneClient.Tests
             });
 
             using var client = new DuneClient(new PacketRegistry());
-            client.Pipeline = new DuneClientPipeline(); // the receive pump: FIN detection needs it
+            client.Pipeline = new DuneClientPipeline();
             var connections = 0;
             client.PeerConnected += _ => Interlocked.Increment(ref connections);
             client.ReconnectPolicy = new ReconnectPolicy(
@@ -162,9 +143,6 @@ namespace DuneClient.Tests
                 await WaitWhile(() => Volatile.Read(ref connections) < 2);
                 Assert.True(Volatile.Read(ref connections) >= 2,
                     "client must auto-reconnect after the remote hang-up");
-                // The peer hangs up on every accepted connection, so the client is
-                // legitimately cycling through Connecting/Reconnecting here; the
-                // contract is only that the retry cycle never settles as failed.
                 Assert.Equal(0, Volatile.Read(ref permanentFailure));
             }
             finally
@@ -179,10 +157,6 @@ namespace DuneClient.Tests
         [Fact]
         public async Task SecondConnectWhileAttemptLive_DeclinesWithoutTouchingState()
         {
-            // A live listener that is never drained: the handshake completes and the
-            // attempt settles; either way the second Connect is a state rejection
-            // (already connected or attempt in flight) — silent, and it must leave
-            // the settled state of the first attempt intact.
             var listener = new TcpListener(IPAddress.Loopback, 0);
             listener.Start();
             var port = ((IPEndPoint)listener.LocalEndpoint).Port;
@@ -203,7 +177,6 @@ namespace DuneClient.Tests
                 var second = client.Connect("127.0.0.1", port);
                 Assert.False(second, $"second Connect must be declined (t={sw.ElapsedMilliseconds}, state was {before})");
 
-                // The decline must not strand the attempt: it still settles Connected.
                 try
                 {
                     await connected.Task.WaitAsync(TimeSpan.FromSeconds(15));
@@ -242,7 +215,7 @@ namespace DuneClient.Tests
                 InitialDelay = TimeSpan.Zero,
                 MaxDelay = TimeSpan.Zero,
                 BackoffMultiplier = 0,
-                Jitter = 9,   // the sixth field: a Usable() that forgot it would drop the fleet's scatter
+                Jitter = 9,
             };
 
             var stored = client.ReconnectPolicy;
@@ -278,9 +251,9 @@ namespace DuneClient.Tests
             client.ReconnectPolicy = new ReconnectPolicy(
                 enabled: true,
                 maxAttempts: maxAttempts,
-                initialDelay: TimeSpan.FromTicks(1),   // positive, legal, and 0.0001 ms wide
+                initialDelay: TimeSpan.FromTicks(1),
                 maxDelay: TimeSpan.FromMilliseconds(2),
-                backoffMultiplier: 1.0);               // flat: every wait in the cycle stays tiny
+                backoffMultiplier: 1.0);
 
             var failures = 0;
             client.ConnectFailed += _ => Interlocked.Increment(ref failures);
@@ -335,15 +308,13 @@ namespace DuneClient.Tests
         {
             const double CeilingMs = 1000;
 
-            // Part one: raw wait 500 ms, band [0, 1000] — every draw lands inside the ceiling on its
-            // own merits, so the ceiling cannot be what is flattening the spread.
             var liveBand = new ReconnectPolicy(
                 enabled: true,
                 maxAttempts: 10,
                 initialDelay: TimeSpan.FromMilliseconds(500),
                 maxDelay: TimeSpan.FromMilliseconds(CeilingMs),
                 backoffMultiplier: 1.0,
-                jitter: 1.0);   // the widest legal band: the computed wait plus or minus a whole wait
+                jitter: 1.0);
 
             var distinct = new HashSet<double>();
             double min = double.MaxValue, max = double.MinValue;
@@ -357,13 +328,9 @@ namespace DuneClient.Tests
                 if (ms > max) max = ms;
             }
 
-            // 4000 draws of a band 1000 ms wide: the odds of a working generator failing to clear
-            // these are not a flake to be tuned away, they are the defect being asserted against.
             Assert.True(max - min > 500, $"4000 draws covered only {max - min:F1} ms of a 1000 ms band");
             Assert.True(distinct.Count > 3000, $"4000 draws produced {distinct.Count} distinct waits");
 
-            // Part two: attempt 3 of a doubling policy is 4000 ms against a 1000 ms ceiling, so the
-            // band runs to 8000 ms and only the order of operations keeps it honest.
             var overCeiling = new ReconnectPolicy(
                 enabled: true,
                 maxAttempts: 10,
@@ -439,13 +406,8 @@ namespace DuneClient.Tests
                 }
             });
 
-            // Dequeue-then-fail rather than Assert.True(isEmpty, first()): an assertion's message is
-            // built whether or not the check passed, and First() on an empty queue is an
-            // InvalidOperationException standing where a green run should have stood.
             while (failures.TryDequeue(out var problem))
                 Assert.Fail(problem);
-            // 160000 draws: a generator stuck on one value, or one whose low bits never move, shows
-            // up here as a count far below the draws taken.
             Assert.True(seen.Count > 150000,
                 $"{threads * perThread} concurrent draws produced only {seen.Count} distinct values");
         }

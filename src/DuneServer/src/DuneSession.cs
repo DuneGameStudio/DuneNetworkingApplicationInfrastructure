@@ -50,10 +50,6 @@ namespace DuneServer
         /// <inheritdoc/>
         public int PeerCount => _peers.Count;
 
-        // Declared nullable because that is what an event is before anyone subscribes, and every
-        // raise in this class is `?.Invoke`. Left non-nullable, the compiler told the reader these
-        // could never be null and stayed silent about the one thing a caller has to know: raising
-        // with nobody listening is normal here, not a bug.
         /// <inheritdoc/>
         public event Action<IManagedPeer>? PeerJoined;
 
@@ -100,14 +96,6 @@ namespace DuneServer
         public void Destroy()
         {
             if (Interlocked.Exchange(ref _disposed, 1) != 0) return;
-            // Notify while the membership is still observable: the manager's handler works
-            // through this session's peers to clear their mappings, so clearing first would
-            // leave it with nothing to clear. No per-peer PeerLeft fires on a bulk destroy —
-            // the whole session is gone, and the destroy announcement covers all of them.
-            //
-            // Destroy is terminal for the announcement, not a wall: a peer added afterwards
-            // joins a session that has already been reported gone, because refusing it here
-            // would be a rule this class never had.
             SessionDestroyed?.Invoke(this);
             _peers.Clear();
         }

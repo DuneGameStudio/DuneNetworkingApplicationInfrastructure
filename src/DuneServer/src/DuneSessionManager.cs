@@ -46,9 +46,6 @@ namespace DuneServer
 
         private readonly ConcurrentDictionary<Guid, Guid> _peerToSession = new ConcurrentDictionary<Guid, Guid>();
 
-        // Per-session PeerLeft handlers, kept so they can be unsubscribed on destroy.
-        // Subscribing is what keeps the mapping table honest even when the app
-        // mutates a session DIRECTLY (ISession.RemovePeer bypasses the manager).
         private readonly ConcurrentDictionary<Guid, Action<IManagedPeer>> _peerLeftHandlers = new ConcurrentDictionary<Guid, Action<IManagedPeer>>();
 
         /// <inheritdoc/>
@@ -96,10 +93,6 @@ namespace DuneServer
                 $"Cannot create session \"{name}\": session ID collision (GUID: {session.SessionId})");
         }
 
-        // A peer left this session: clear the mapping, but only if it still points
-        // HERE — a peer that already moved elsewhere keeps its new mapping. Safe to
-        // call reentrantly from inside manager operations (the lock is reentrant and
-        // the condition is the guard).
         private void UnmapPeerIfMapped(Guid sessionId, Guid peerId)
         {
             lock (_lock)
@@ -148,16 +141,6 @@ namespace DuneServer
         /// <inheritdoc/>
         public void MovePeer(Guid peerId, Guid newSessionId) => MovePeerTo(peerId, newSessionId);
 
-        // Placing a peer has always meant taking it out of whichever session held it, which is why
-        // adding and moving are this one method: two copies of the same six steps would drift the
-        // moment a rule is added to one of them, and a peer left in two sessions is a peer that
-        // gets its packets twice.
-        //
-        // The move is announced outside the lock, because an application handler on PeerMoved may
-        // call back into the manager, and only after checking that the peer is actually in the
-        // target now: a session destroyed between the two looks has already taken the peer out of
-        // itself, and announcing an arrival that did not happen would send the handler chasing a
-        // peer that is in neither session.
         private void MovePeerTo(Guid peerId, Guid sessionId)
         {
             DuneSession? target;
@@ -193,11 +176,6 @@ namespace DuneServer
                 var session = GetSessionForPeer(peerId) as DuneSession;
                 if (session != null)
                 {
-                    // The member instance is what RemovePeer takes, so the collection has to be
-                    // searched. Searched by hand rather than with FirstOrDefault+lambda on purpose:
-                    // the lambda captures peerId, so every call built a closure, a LINQ iterator and
-                    // the enumerator the dictionary hands out anyway, to scan a list that is usually
-                    // empty and always short. Same element, same order, nothing allocated.
                     foreach (var member in session.Peers)
                     {
                         if (member.PeerId == peerId)
@@ -232,11 +210,6 @@ namespace DuneServer
             return null;
         }
 
-        // A session destroyed DIRECTLY (session.Destroy()/Dispose() bypassing the
-        // manager): heal the manager's records so no ghost entry or stale mapping
-        // survives, and surface the destroy through the manager event like the
-        // manager path does. Runs while membership is still observable (DuneSession
-        // notifies before clearing).
         private void OnSessionDestroyed(ISession session)
         {
             DetachHandlers((DuneSession)session);
@@ -255,8 +228,6 @@ namespace DuneServer
         {
             foreach (var session in _sessions.Values)
             {
-                // Detach first: manager disposal is teardown, not a per-session
-                // destroy announcement.
                 DetachHandlers(session);
                 session.Dispose();
             }

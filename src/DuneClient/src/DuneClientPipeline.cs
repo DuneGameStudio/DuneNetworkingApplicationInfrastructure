@@ -39,15 +39,6 @@ namespace DuneClient
         private int _stopped;
         private int _disposed;
 
-        // Serializes Start against Stop and against a reconnect Start: both swap the
-        // generation and the CTS, and they may run on different pool threads (connect
-        // vs disconnect). The receive-side code paths — the transport event handlers
-        // and the processing loop — read NO fields of this class: they run entirely
-        // against the ReceiveGeneration snapshot handed to them at attach time. That
-        // is the structural fix for the torn-read races the mutable fields used to
-        // allow (Stop nulling the current peer between a handler's null-check and its
-        // use, throwing a null-reference exception onto the socket-completion thread
-        // and into the loop's drain).
         private readonly object _lifecycleLock = new object();
 
         /// <summary>
@@ -82,26 +73,10 @@ namespace DuneClient
         /// </summary>
         public void ReportDrop(PacketDropInfo info) => RaisePacketDropped(info);
 
-        // Reporting is the server pipeline's shape too — both live in PipelineReports so a
-        // dropped packet means the same thing whichever half of the application it came from.
         private void RaisePacketDropped(PacketDropInfo info) => PipelineReports.Raise(PacketDropped, info);
 
         private void LogPipelineError(string stage, Guid peerId, Exception ex) => PipelineReports.Log(ErrorSink, stage, peerId, ex);
 
-        // The immutable per-generation snapshot every receive-path decision runs on.
-        // Created in Start with its own event delegates (which capture the generation
-        // itself, never a field of the pipeline) and never mutated afterwards, except
-        // the Completed flag — written once, under the lifecycle lock, before the
-        // channel closes.
-        //
-        // This is what makes the two structural guarantees hold by construction:
-        //   1. A late callback from an old connection invokes the OLD generation's
-        //      delegate, so it lands on the old generation's completed channel: the
-        //      segment is released and reported as PipelineStopped against the correct
-        //      peer id. A stale generation can never deliver into a newer connection's
-        //      queue.
-        //   2. No receive-path code can observe null or half-swapped state during a
-        //      Stop or a reconnect Start: everything it touches was fixed at attach.
         private sealed class ReceiveGeneration
         {
             public ReceiveGeneration(DuneClientPipeline owner, DuneManagedPeer managed, ITransport transport,
@@ -124,10 +99,6 @@ namespace DuneClient
             public Action<ITransport, Segment> OnPacketReceived { get; }
             public Action<ITransport, TransportError> OnReceiveFailed { get; }
 
-            // Start/Stop only (under the lifecycle lock): a channel's Complete() is
-            // not idempotent, so the retire path tracks whether it already ran.
-            // Written (1) BEFORE Complete() so any refusal caused by completion is
-            // already labelled; read volatile by Deliver to pick the honest reason.
             internal int Completed;
         }
 
@@ -148,18 +119,8 @@ namespace DuneClient
 
             lock (_lifecycleLock)
             {
-                // Start/Stop is a re-entrant pair: clear the one-shot stop flag so a restarted
-                // pipeline (reconnect) can be stopped again. Without this, the second Stop was
-                // a no-op and the restarted loop could never be stopped.
                 _stopped = 0;
 
-                // Retire the previous generation, if any (a reconnect Start, or a Start
-                // whose Stop already detached — unsubscribing a detached delegate is a
-                // no-op): unsubscribe its own delegates from its own transport and close
-                // its channel so its loop drains and exits. Detaching from the stored
-                // transport reference cannot throw — the old code re-resolved the
-                // transport through the current peer inside a try/catch and could still
-                // miss a generation whose transport had been swapped.
                 var previous = _generation;
                 if (previous != null)
                 {
@@ -167,11 +128,6 @@ namespace DuneClient
                     CompleteChannel(previous);
                 }
 
-                // Cancel, never Dispose, the previous CTS: its loop (and the previous
-                // managed peer's ArmReceive/ArmSend tasks) may still be observing the
-                // token. A disposed CTS under a live consumer risks ObjectDisposedException
-                // on registration; a cancelled one never does. The retired CTS is plain
-                // garbage — no WaitHandle is ever created, so it costs nothing to GC.
                 _cts.Cancel();
                 _cts = new CancellationTokenSource();
 
@@ -189,13 +145,6 @@ namespace DuneClient
 
                 managedPeer.ArmReceive();
 
-                // The loop is bound to this generation by value (the snapshot is the
-                // parameter): a slow-starting old loop can never wake up and read the new
-                // generation's channel, and two readers on a SingleReader channel is a
-                // contract violation. No token at the Run level: if the CTS is cancelled
-                // before the task even starts, Task.Run(..., token) returns an already-
-                // Canceled task that never runs — and the drain in ProcessLoop must
-                // always run, because every queued segment owns pooled memory.
                 _processTask = StartProcessLoop(generation);
             }
         }
@@ -207,11 +156,6 @@ namespace DuneClient
 
             if (!generation.Channel.Writer.TryWrite(segment))
             {
-                // The segment could not be queued: return it to the pool and report the
-                // drop with the reason the queue itself shows — an open but full channel
-                // is QueueFull, a completed (stopped or retired) channel or a stopped or
-                // disposed pipeline is PipelineStopped. The generation carries its peer
-                // id, so a late callback racing a Stop still reports honestly.
                 segment.Release();
 
                 var stopping = Volatile.Read(ref generation.Completed) != 0
@@ -248,7 +192,6 @@ namespace DuneClient
                 }
                 catch (OperationCanceledException)
                 {
-                    // This generation was retired: an ending, not a fault.
                 }
                 catch (Exception ex)
                 {
@@ -266,13 +209,6 @@ namespace DuneClient
             {
                 while (!token.IsCancellationRequested)
                 {
-                    // The wait and the work are guarded separately, as in the server's stages: an
-                    // ended wait (this generation cancelled, its queue closed on a Stop or a
-                    // reconnect) finishes the loop quietly, anything else unwinds through this
-                    // loop's drain to the funnel in StartProcessLoop and is reported once there,
-                    // and one packet's unexpected fault is reported with the rest of the queue
-                    // still getting read. A client that stops decoding one packet must not become
-                    // a connection that receives nothing.
                     bool more;
                     try
                     {
@@ -306,8 +242,6 @@ namespace DuneClient
             catch (ChannelClosedException) { }
             finally
             {
-                // The drain runs on every exit path — completion, cancellation, or an
-                // unexpected fault: each queued segment owns pooled memory released here.
                 while (reader.TryRead(out var segment))
                 {
                     segment.Release();
@@ -315,9 +249,6 @@ namespace DuneClient
             }
         }
 
-        // The inbound counterpart of the server pipeline's ProcessInbound: one method
-        // owns every outcome for one received segment, so each failure mode has both a
-        // named drop report and a defined segment ownership.
         private void ProcessInbound(ReceiveGeneration generation, Segment segment)
         {
             var peerId = generation.Managed.PeerId;
@@ -327,17 +258,11 @@ namespace DuneClient
                 var (result, error) = generation.Peer.DecryptAndDeserialize(segment);
                 if (!result.HasValue)
                 {
-                    // Library rejected: too short to frame, undecryptable, an
-                    // unregistered type, a field reader that said no. The library
-                    // released the segment to the pool before handing back this
-                    // outcome (its contract) — this branch must NOT release it
-                    // again, only report it.
                     RaisePacketDropped(new PacketDropInfo(peerId, null, PacketDropDirection.Inbound,
                         PacketDropReason.Rejected, error));
                     return;
                 }
 
-                // User handler: catch and log, matching the server's policy (don't swallow).
                 try
                 {
                     PacketHandler?.Invoke(result.Value.Packet);
@@ -349,12 +274,6 @@ namespace DuneClient
             }
             catch (Exception ex)
             {
-                // User codec code (encryptor, factory, field reader) threw mid-decode,
-                // breaking the library's never-throw contract. Hand the segment back to
-                // the pool — release is idempotent, so this is correct whether the throw
-                // happened before or after the library's own release — log the exception
-                // and report the drop. The loop stays alive: one peer's broken codec
-                // must not tear down the client's receiving.
                 segment.Release();
                 LogPipelineError("ProcessInbound", peerId, ex);
                 RaisePacketDropped(new PacketDropInfo(peerId, null, PacketDropDirection.Inbound,
@@ -387,8 +306,6 @@ namespace DuneClient
         /// </remarks>
         public void Stop()
         {
-            // Guard and action are one critical section (see _lifecycleLock); the CTS
-            // and generation touched here are the ones a racing Start may be swapping.
             lock (_lifecycleLock)
             {
                 if (_stopped == 1)
@@ -403,11 +320,6 @@ namespace DuneClient
                 }
 
                 _cts.Cancel();
-                // The generation snapshot is deliberately NOT cleared: an invocation
-                // already in flight carries this generation's delegate and must still
-                // report its segment honestly against this peer (as PipelineStopped).
-                // Nulling shared state under a live handler is exactly what the old
-                // mutable-field design raced on.
             }
         }
 
@@ -418,9 +330,6 @@ namespace DuneClient
         public async Task StopAsync()
         {
             Stop();
-            // Read once, and read it as Start wrote it: the field belongs to the generation a
-            // racing Start may be replacing, and a stale null here would quietly skip the wait
-            // the caller asked for.
             var pending = Volatile.Read(ref _processTask);
             if (pending != null)
                 await pending.ConfigureAwait(false);

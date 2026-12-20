@@ -162,10 +162,6 @@ namespace DuneServer.Tests
         public async Task Peers_IterationSafeUnderConcurrentMutation()
         {
             var session = new DuneSession("test");
-            // Seed the session so the enumeration has something to walk: an
-            // enumeration over an empty collection cannot overlap anything, and the
-            // previous version of this test often finished before the mutator was
-            // ever scheduled — "no exception" from an empty walk proves nothing.
             for (int i = 0; i < 8; i++)
                 session.AddPeer(TestFactory.CreateMockManagedPeer().Object);
 
@@ -185,8 +181,6 @@ namespace DuneServer.Tests
 
             try
             {
-                // Keep enumerating while the other side churns, so the two really
-                // run at the same time — and prove afterwards that they did.
                 var deadline = DateTime.UtcNow.AddSeconds(5);
                 while (Volatile.Read(ref mutations) < 50 && DateTime.UtcNow < deadline)
                 {
@@ -202,10 +196,6 @@ namespace DuneServer.Tests
                 cts.Cancel();
             }
 
-            // Settled outside the finally so the wait can be awaited rather than blocked on — and
-            // so that a mutator which did not come back is counted as a fault. Waiting with a
-            // timeout and discarding its answer, which is what this did before, passes a test
-            // whose other thread never finished.
             await ChurnSettle.WithFaultsCollected(mutator, exceptions, exceptions, seconds: 5);
 
             Assert.True(Volatile.Read(ref mutations) >= 50,
@@ -225,9 +215,6 @@ namespace DuneServer.Tests
             var t1 = Task.Run(() => manager.Destroy(session.SessionId));
             var t2 = Task.Run(() => manager.Destroy(other.SessionId));
 
-            // Losing to the deadline is the deadlock this test hunts: neither Destroy returns,
-            // because each is waiting on a lock the other holds from inside an event. The
-            // teardown runs either way, so a failure does not leave the manager running.
             await Task.WhenAny(Task.WhenAll(t1, t2), Task.Delay(TimeSpan.FromSeconds(10)));
             Assert.True(t1.IsCompleted && t2.IsCompleted,
                 "Re-entering the manager from a session event deadlocked (R-8)");

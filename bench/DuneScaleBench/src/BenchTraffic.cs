@@ -145,10 +145,6 @@ namespace DuneScaleBench
                     SendTimestamp = ping.SendTimestamp,
                 };
 
-                // EnqueueResponse is the documented server send: serialize happens at the front of
-                // that peer's queue, not here, so a slow peer cannot make this handler hold the
-                // processing loop. A false-equivalent here is a drop report on the pipeline's own
-                // PacketDropped event, which is what the counters field of the run picks up.
                 EnqueueResponse(peerId, answer);
                 Interlocked.Increment(ref _echoed);
                 return true;

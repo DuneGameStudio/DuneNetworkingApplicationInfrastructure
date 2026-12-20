@@ -62,23 +62,10 @@ namespace DuneScaleBench
             var wsMb = Environment.WorkingSet / (1024.0 * 1024.0);
             var heap = GC.GetTotalMemory(forceFullCollection: false);
             var allocated = GC.GetTotalAllocatedBytes(precise: false);
-            // One Process object for the life of the run, refreshed: GetCurrentProcess() every
-            // second would allocate the very thing the sample is trying to count.
             var process = _process ??= Process.GetCurrentProcess();
             process.Refresh();
             var threads = process.Threads.Count;
 
-            // GetGCMemoryInfo rather than a guess per managed heap: it reports what the runtime has
-            // committed to the operating system, which is the number competing with the other
-            // 99 999 connections for a page, and it breaks the heap down by generation along with
-            // the fragmentation a collection could not reclaim.
-            // Five entries: gen0 through gen3 and the LOH. Before/after is what a collection left
-            // behind, which is the pair that answers "is this memory reclaimable or is it held".
-            //
-            // Read the name out loud every time these numbers are quoted: GCMemoryInfo describes the
-            // LAST collection, not this instant, so between collections it repeats the previous one
-            // and before the first collection it is all zeroes. RSS and the managed-heap total above
-            // are the live numbers; these are the "what did the GC see" numbers.
             var info = GC.GetGCMemoryInfo();
             var gen = info.GenerationInfo;
             var genSizes = new StringBuilder();

@@ -46,8 +46,6 @@ namespace DuneServer.Tests
             Assert.Null(dropped);
         }
 
-        // A minimal plain packet. The segment lifecycle hooks come from the
-        // interface's default implementations and are never called here.
         private sealed class FakePacket : IPacket
         {
             public DuneTransport.BufferManager.Segment Segment { get; set; }
@@ -81,8 +79,6 @@ namespace DuneServer.Tests
             var pipeline = new DuneServerPipeline(peers, sessionManager, session,
                 (id, p) => throw new InvalidOperationException("global boom"));
 
-            // The global handler is invoked OUTSIDE ProcessPacket's own try — its
-            // faults belong to the RunLoop catch (covered by the loop test below).
             Assert.Throws<InvalidOperationException>(() =>
                 DuneServerPipeline.ProcessingStage.ProcessPacket(pipeline, Guid.NewGuid(), new FakePacket(), _ => { }));
             pipeline.Dispose();
@@ -118,11 +114,6 @@ namespace DuneServer.Tests
                 Assert.Equal(2, errors.Count);
                 Assert.All(errors, e => Assert.Equal("ProcessingLoop", e.Item1));
 
-                // And the report names the peer whose packet the loop could not process. The guard
-                // used to sit around the wait as well, where no packet — and therefore no peer — was
-                // in scope, so it could only ever say Guid.Empty: the one detail that makes a
-                // "this peer's handler is throwing" report actionable was the part the shape could
-                // not carry.
                 Assert.Equal(new[] { firstPeer, secondPeer }.OrderBy(g => g),
                     errors.Select(e => e.Item2).OrderBy(g => g));
             }
@@ -136,12 +127,6 @@ namespace DuneServer.Tests
         [Fact]
         public async Task RunLoop_QueueCompletedWithAFault_ExitsRatherThanReportForever()
         {
-            // A queue completed WITH an error is an ending, not a fault: every wait on it throws
-            // from then on. While one catch-all guarded the wait along with the work, that throw was
-            // reported as a fault and the loop went round again — one report per turn, hot, for as
-            // long as the process lived, on a pipeline that had already been stopped. The wait has
-            // its own guards now, so this loop comes out and says nothing, which is what "stopped"
-            // is supposed to look like.
             var peers = new DunePeerManager();
             var sessionManager = new DuneSessionManager(peers);
             var session = sessionManager.Create("default");
@@ -157,7 +142,7 @@ namespace DuneServer.Tests
                 var channel = (System.Threading.Channels.Channel<ValueTuple<Guid, IPacket, Action<IPacket>>>)
                     typeof(DuneServerPipeline).GetField("_processChannel", flags)!.GetValue(pipeline)!;
                 var tasks = (Task[])typeof(DuneServerPipeline).GetField("_pipelineTasks", flags)!.GetValue(pipeline)!;
-                var processingLoop = tasks[3];   // ProcessingTaskIndex
+                var processingLoop = tasks[3];
 
                 Assert.True(channel.Writer.TryComplete(new InvalidOperationException("closed with a fault")),
                     "the queue was not open to be closed with a fault, so this tests nothing");
@@ -167,17 +152,10 @@ namespace DuneServer.Tests
                     "the processing loop never came out of a queue completed with a fault: it is "
                     + "reporting once per turn, forever");
 
-                // Ended COMPLETED, not faulted. A faulted loop task is worse than a quiet one:
-                // Dispose alone never waits for the loops, so the exception would reach the host
-                // from a finalizer as an unobserved task exception — which is what the close-chaos
-                // soak listens for, process-wide.
                 Assert.True(processingLoop.IsCompletedSuccessfully,
                     "the processing loop ended faulted instead of reporting and exiting: "
                     + (processingLoop.Exception?.InnerException?.Message ?? "(no exception)"));
 
-                // Exactly one report — not one per turn, and not silence either. The queue was
-                // closed WITH a reason, and the error sink is the only channel a failure that
-                // happens outside the caller's frame has.
                 Assert.Equal(1, Volatile.Read(ref reports));
             }
             finally

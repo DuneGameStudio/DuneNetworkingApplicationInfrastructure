@@ -3,11 +3,6 @@ using System.Threading;
 
 namespace DuneClient.Tests
 {
-    // Full-suite runs park pool threads on purpose (gated pipeline loops, spin waits)
-    // and three test hosts compete at once; with the default floor (CPU count) the
-    // pool then throttles socket-completion and continuation delivery by seconds.
-    // Raising the floor costs nothing idle and removes the machine-wide starvation
-    // that made every timing-sensitive test flaky.
     internal static class TestBootstrap
     {
         [ModuleInitializer]

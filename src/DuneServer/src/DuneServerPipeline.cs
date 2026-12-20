@@ -33,9 +33,6 @@ namespace DuneServer
     /// </remarks>
     public partial class DuneServerPipeline : IDisposable
     {
-        // The queues carry named fields rather than bare Item1/Item2/Item3: every stage that
-        // reads one is in a different file from the code that wrote it, and a queue whose payload
-        // reads as (peerId, segment) is a queue nobody has to memorise.
         private readonly Channel<(Guid PeerId, Segment Segment)> _deserializeChannel;
         private readonly Channel<(Guid PeerId, IPacket Packet, Action<IPacket> Handler)> _processChannel;
         private readonly Channel<(Guid PeerId, IPacket Packet)> _serializeChannel;
@@ -67,8 +64,6 @@ namespace DuneServer
         /// </summary>
         public void ReportDrop(PacketDropInfo info) => RaisePacketDropped(info);
 
-        // Reporting is the client pipeline's shape too — both live in PipelineReports so a
-        // dropped packet means the same thing whichever half of the application it came from.
         private void RaisePacketDropped(PacketDropInfo info) => PipelineReports.Raise(PacketDropped, info);
 
         private readonly SemaphoreSlim _acceptSemaphore = new SemaphoreSlim(0, 1);
@@ -181,17 +176,6 @@ namespace DuneServer
         {
             if (peerServer == null) throw new ArgumentNullException(nameof(peerServer));
 
-            // Once-only: the channels and the CTS are created in the constructor and are
-            // shared by everything this pipeline runs. Calling Start again would spawn a
-            // second set of four loops reading the same SingleReader channels — a contract
-            // violation. A restarted server is a new instance (same policy as
-            // DuneServer.StartPipeline).
-            //
-            // The claim comes before ANYTHING is written, the listener field included: a refused
-            // Start has to leave the pipeline exactly as it found it. Assigning _peerServer first
-            // meant a second Start with a different PeerServer re-pointed the field at a listener
-            // its loops were never attached to, so Stop() detached handlers from a listener that had
-            // never fed this pipeline while the one that had stayed hooked to it.
             if (Interlocked.Exchange(ref _started, 1) == 1) return;
 
             _peerServer = peerServer;
@@ -202,16 +186,7 @@ namespace DuneServer
             _peerServer.OnPeerConnected += _onPeerServerConnected;
             _peerServer.OnAcceptFailed += _onAcceptFailed;
 
-            // The accept token is deliberately NOT released here: an accept armed before
-            // a listener exists is silently refused by the connector (the Try* contract —
-            // synchronous state rejections carry no event), and a refused accept consumes
-            // the token with no completion left to return it — the pump would sleep
-            // forever. ArmAccept() hands out the token when DuneServer's listener opens.
 
-            // No token at the Run level: a token cancelled before a task starts yields an
-            // already-Canceled task that never runs, and the drain at the end of each loop
-            // must always run to release queued segments. Each loop observes its own
-            // token at its awaits.
             _pipelineTasks[ConnectionTaskIndex] =
                 StartLoop(() => ConnectionStage.RunLoop(this, _peerServer, token), "ConnectionLoop");
 
@@ -250,8 +225,6 @@ namespace DuneServer
                 }
                 catch (OperationCanceledException)
                 {
-                    // Cancelling the shared token is how Stop works, so a loop caught mid-await by
-                    // it ends this way. An ending, not a fault.
                 }
                 catch (Exception ex)
                 {
@@ -278,17 +251,10 @@ namespace DuneServer
 
             if (_peerServer != null)
             {
-                // No null guards needed: detaching a delegate that was never assigned is a no-op,
-                // and both fields are only ever written in Start.
                 _peerServer.OnPeerConnected -= _onPeerServerConnected;
                 _peerServer.OnAcceptFailed -= _onAcceptFailed;
             }
 
-            // TryComplete, not Complete: the no-argument Complete THROWS on a queue that is already
-            // closed, which would abandon the two queues after it — their loops would never see the
-            // close, and a caller waiting in StopAsync would wait forever on a pipeline that had
-            // asked them to stop. Trying each one makes the stop independent of how many of these
-            // queues were already finished, exactly as the client pipeline's CompleteChannel does.
             _serializeChannel.Writer.TryComplete();
             _processChannel.Writer.TryComplete();
             _deserializeChannel.Writer.TryComplete();
@@ -304,8 +270,6 @@ namespace DuneServer
 
             try
             {
-                // Only the loops that exist: a pipeline stopped before Start has none, and
-                // WhenAll takes an exception from a null entry rather than waiting for nothing.
                 var activeTasks = new List<Task>(4);
                 foreach (var t in _pipelineTasks)
                 {
@@ -346,14 +310,6 @@ namespace DuneServer
         {
             if (_acceptSemaphore.CurrentCount != 0) return;
 
-            // The line above skips the common case — a permission already out of the semaphore and
-            // in the pump's hands — without touching it. The grant below can still race: two
-            // listeners opened close enough together can both read an empty semaphore, and on a
-            // one-permit semaphore the second Release() throws SemaphoreFullException at its caller,
-            // which on the server's path is the accept-completion thread. A permission already
-            // granted needs no second grant, so the already-permitted race resolves as the no-op the
-            // contract promises, and the semaphore stays the one source of truth for who holds the
-            // token.
             try { _acceptSemaphore.Release(); }
             catch (SemaphoreFullException) { }
         }

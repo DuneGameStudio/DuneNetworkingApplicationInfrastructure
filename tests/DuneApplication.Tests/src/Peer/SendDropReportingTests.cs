@@ -85,8 +85,6 @@ namespace DuneApplication.Tests.Peer
             Assert.NotEqual(Guid.Empty, drop.PeerId);
             Assert.NotNull(drop.Packet);
 
-            // Reported and released: the report is the announcement, the release is the cleanup, and
-            // neither replaces the other.
             WaitFor(() => releases[0] == 1, "the refused packet's buffer must go back to its pool");
             WaitFor(() => SendState(managed) == 0, "the engine must return to Idle after a refusal");
             managed.Dispose();
@@ -105,8 +103,6 @@ namespace DuneApplication.Tests.Peer
             var segment = new Segment(1, new Memory<byte>(new byte[64]), _ => Interlocked.Increment(ref releases[0]));
             managed.EnqueueSend(TestFactory.CreateMockPacket().Object, segment, 64);
 
-            // The transport took the packet, so the engine cannot see what happened to it except
-            // through this report — which is also the only place the reason can be captured.
             transport.Raise(t => t.OnPacketSendFailed += null, transport.Object, segment,
                 TransportError.SocketDisconnected);
 
@@ -122,9 +118,6 @@ namespace DuneApplication.Tests.Peer
         [Fact]
         public void ARefusalThatNamesNoConnectionLoss_StillLeavesThePeerServing()
         {
-            // PacketTooLarge is the case where the disconnect path says nothing, because nothing is
-            // wrong with the connection. The engine has to survive the refusal and take the next
-            // packet — otherwise one oversized message ends a working connection's outbound.
             var transport = TestFactory.CreateMockTransport(connected: true);
             var peer = TestFactory.CreateMockPeer(connected: true, transport: transport);
             var drops = new ConcurrentQueue<PacketDropInfo>();
@@ -148,8 +141,6 @@ namespace DuneApplication.Tests.Peer
         [Fact]
         public void AThrowingDropSink_CannotBreakTheEngine()
         {
-            // The report goes out on the send pump, and an observer that throws must not cost the
-            // peer its outbound traffic — the report is about a packet already lost.
             var (managed, _, _, _, releases) = Build(TransportError.PacketTooLarge,
                 _ => throw new InvalidOperationException("observer blew up"));
 
@@ -161,8 +152,6 @@ namespace DuneApplication.Tests.Peer
         [Fact]
         public void APeerNobodyIsWatching_DropsInSilenceWithoutFailing()
         {
-            // The sink is optional. Null has to mean "nobody is listening", not a null reference on
-            // the first packet that goes wrong.
             var transport = TestFactory.CreateMockTransport(connected: true);
             var peer = TestFactory.CreateMockPeer(connected: true, transport: transport);
             peer.Setup(p => p.Send(It.IsAny<Segment>(), It.IsAny<int>())).Returns(TransportError.ObjectDisposed);

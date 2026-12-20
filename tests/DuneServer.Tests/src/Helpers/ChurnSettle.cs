@@ -32,8 +32,6 @@ namespace DuneTestingHelpers
             }
             catch
             {
-                // Timeout, fault, or the cancellation that ends a churn loop: all three are read
-                // back off the task below, which is the only place that can tell them apart.
             }
 
             if (!loop.IsCompleted)

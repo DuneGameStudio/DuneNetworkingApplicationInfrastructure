@@ -54,8 +54,6 @@ namespace DuneClient.Tests
                 await Task.Delay(50).ConfigureAwait(false);
         }
 
-        // Failure-time forensics (see DuneClientGenerationBindingTests.Timeline):
-        // every failure embeds the timestamped event/state timeline.
         private sealed class Timeline
         {
             public System.Diagnostics.Stopwatch Clock { get; } = System.Diagnostics.Stopwatch.StartNew();
@@ -86,9 +84,6 @@ namespace DuneClient.Tests
         private static object? GetField(object obj, string name) =>
             obj.GetType().GetField(name, BindingFlags.NonPublic | BindingFlags.Instance)?.GetValue(obj);
 
-        // The pipeline's bound peer lives on its immutable generation snapshot
-        // (_generation.Managed) since the receive path was restructured to read no
-        // mutable pipeline fields.
         private static object? GetGenerationManaged(object pipeline)
         {
             var generation = GetField(pipeline, "_generation");
@@ -100,18 +95,11 @@ namespace DuneClient.Tests
         [Fact]
         public void PeerConnected_WithNoAttemptOutstanding_IsClosedQuietly()
         {
-            // The hole this closes: a connect that completes after the application stopped
-            // wanting it. Announcing that peer hands the application a connection which the
-            // paths already run (a user disconnect swallowing transport reports, a
-            // generation that is no longer current) will never report as dead — a peer it is
-            // told about and never told is gone. Refusing it is what keeps the promise that
-            // every announced peer is also retracted.
             var client = new DuneClient(new PacketRegistry());
             int announced = 0;
             client.PeerConnected += _ => announced++;
             client.PeerDisconnected += _ => announced++;
 
-            // No Connect call: nothing is outstanding, so this completion is the late kind.
             typeof(DuneClient).GetMethod("OnPeerConnected", BindingFlags.NonPublic | BindingFlags.Instance)!
                 .Invoke(client, new object[] { TestFactory.CreateMockPeer(connected: true).Object });
 
@@ -124,12 +112,6 @@ namespace DuneClient.Tests
 
         private static void InvokeOnPeerConnected(DuneClient client, IPeer peer)
         {
-            // A completion is only a completion when an attempt is outstanding, and
-            // Connecting is the state that says so. Setting it is not decoration: a
-            // completion arriving with nothing outstanding is the case the client now
-            // refuses on purpose (a Disconnect that landed mid-attempt), and that case has
-            // its own test. Without this the helper would be simulating a race it means to
-            // be testing the normal path of.
             typeof(DuneClient).GetField("_state", BindingFlags.NonPublic | BindingFlags.Instance)!
                 .SetValue(client, ConnectionState.Connecting);
             typeof(DuneClient).GetMethod("OnPeerConnected", BindingFlags.NonPublic | BindingFlags.Instance)!
@@ -184,7 +166,6 @@ namespace DuneClient.Tests
             var pipeline = new DuneClientPipeline();
             client.Pipeline = pipeline;
 
-            // Keep the transport mock so its receive-failed report can be raised on demand.
             var transport1 = TestFactory.CreateMockTransport(true);
             var conn1 = TestFactory.CreateMockConnection(transport1.Object);
             var mock1 = new Moq.Mock<IPeer>();
@@ -202,9 +183,6 @@ namespace DuneClient.Tests
             Assert.NotSame(managed1, managed2);
             Assert.Equal(ConnectionState.Connected, client.State);
 
-            // The first connection's FIN lands after the second connection is
-            // established (e.g. a user Disconnect whose async completion arrives late).
-            // Its transport's report may clean up its own dead peer — nothing else.
             transport1.Raise(t => t.OnPacketReceiveFailed += null, transport1.Object, TransportError.SocketDisconnected);
 
             Assert.True(IsDisposed(managed1), "the stale peer must be cleaned up");
@@ -213,7 +191,6 @@ namespace DuneClient.Tests
             Assert.Equal(ConnectionState.Connected, client.State);
             Assert.Equal(0, disconnects);
 
-            // The pipeline is still running and bound to the new peer.
             Assert.Same(managed2, GetGenerationManaged(pipeline));
             Assert.Equal(0, (int)GetField(pipeline, "_stopped")!);
 
@@ -223,11 +200,6 @@ namespace DuneClient.Tests
         [Fact]
         public async Task FastFin_ConnectionClosedOnAccept_NeverEndsConnected()
         {
-            // The designed fast-FIN flow: the server accepts, then closes immediately
-            // (also the max-peers rejection path). The first client read completes on
-            // the buffered FIN — inline, or after, or during the connect tail. Every
-            // ordering must end Disconnected with no zombie: no Connected state on a
-            // dead peer, balanced events.
             const int rounds = 20;
             for (int round = 1; round <= rounds; round++)
             {
@@ -291,7 +263,7 @@ namespace DuneClient.Tests
             client.PeerDisconnected += r => seen = r;
 
             InvokeOnPeerConnected(client, mock.Object);
-            client.Disconnect(DisconnectReason.Kick); // local disconnect with a chosen reason
+            client.Disconnect(DisconnectReason.Kick);
 
             Assert.Equal(DisconnectReason.Kick, seen);
             client.Dispose();
@@ -314,8 +286,6 @@ namespace DuneClient.Tests
             client.PeerDisconnected += r => seen = r;
 
             InvokeOnPeerConnected(client, mock.Object);
-            // The peer left: its transport's receive-failed report (graceful close) drives
-            // the teardown, which must deliver RemoteDisconnect.
             transport.Raise(t => t.OnPacketReceiveFailed += null, transport.Object, TransportError.SocketDisconnected);
 
             Assert.Equal(DisconnectReason.RemoteDisconnect, seen);
@@ -325,10 +295,6 @@ namespace DuneClient.Tests
         [Fact]
         public async Task GracefulClose_TransportReport_TearsDownPeerWithRemoteDisconnect()
         {
-            // Real loopback: the server side closes gracefully (FIN). The client's transport
-            // reports SocketDisconnected on its in-flight read and the teardown runs from that
-            // report: exactly one PeerDisconnected with RemoteDisconnect, the peer removed
-            // and disposed, state Disconnected.
             var (client, managed, _, listener, accepted) = await CreateConnectedClientAsync();
 
             var tcs = new TaskCompletionSource<DisconnectReason>(TaskCreationOptions.RunContinuationsAsynchronously);
@@ -350,10 +316,6 @@ namespace DuneClient.Tests
         [Fact]
         public async Task HardReset_TransportReport_TearsDownPeerWithRemoteDisconnect()
         {
-            // Real loopback: the server side aborts with an RST (it closes while unread data
-            // is buffered). The client's transport reports SocketError on its in-flight read
-            // and the same teardown runs: exactly one PeerDisconnected with RemoteDisconnect,
-            // the peer removed and disposed, state Disconnected.
             var registry = new PacketRegistry();
             registry.RegisterHandler<ResetProbePacket>(0x009A, null!, _ => _ => { });
             var client = new DuneClient(registry);
@@ -370,24 +332,14 @@ namespace DuneClient.Tests
             var managed = Assert.IsType<DuneManagedPeer>(await tcs.Task.WaitAsync(TimeSpan.FromSeconds(5)));
             var accepted = await listener.AcceptTcpClientAsync().WaitAsync(TimeSpan.FromSeconds(5));
 
-            // Subscribe BEFORE triggering the disconnect: on loopback the RST can arrive
-            // and the whole teardown (including the single PeerDisconnected) can complete
-            // before this thread reaches the next statement — a late subscription would
-            // miss the event and time out.
             var reasonTcs = new TaskCompletionSource<DisconnectReason>(TaskCreationOptions.RunContinuationsAsynchronously);
             client.PeerDisconnected += r => reasonTcs.TrySetResult(r);
 
-            // Send a packet the server will never read, then abort: closing a socket with
-            // unread data in its receive buffer makes the TCP stack send RST (an abort)
-            // instead of a graceful FIN.
             var probe = new ResetProbePacket();
             var (segment, _) = managed.Peer.SerializeAndEncrypt(probe);
-            // Name the missing segment instead of letting .Value throw: with nothing serialized
-            // there is nothing in flight, and the abort below would then be aborting an idle
-            // connection while the test believes it is testing an abortive close.
             Assert.True(segment.HasValue, "the probe packet never serialized, so nothing was in flight to reset");
             managed.EnqueueSend(probe, segment.Value, probe.PacketSize);
-            await Task.Delay(200); // ensure the bytes are buffered at the server before it aborts
+            await Task.Delay(200);
             accepted.Close();
 
             var reason = await reasonTcs.Task.WaitAsync(TimeSpan.FromSeconds(5));
@@ -403,27 +355,18 @@ namespace DuneClient.Tests
         [Fact(Timeout = 30000)]
         public async Task Disconnect_RealListener_PeerObservesTermination()
         {
-            // Client-initiated close against a real socket: the peer must observe
-            // termination. The close kind is deliberately NOT asserted — whether
-            // Close() delivers a FIN or an RST depends on whether a read happens to be
-            // in flight, which is nondeterministic (dotnet/runtime#43385). Both
-            // outcomes are accepted: 0 bytes (orderly FIN -> EOF) or a socket error
-            // (abortive RST). The existing GracefulClose/HardReset pair demonstrates
-            // both modes are observable; this is the client-initiated complement.
             var (client, _, _, listener, accepted) = await CreateConnectedClientAsync();
 
-            // Arm the read BEFORE the disconnect so the observation covers both
-            // orderings of read-start vs close.
             var buffer = new byte[64];
             var read = Task.Run(async () =>
             {
                 try
                 {
-                    return await accepted.GetStream().ReadAsync(buffer.AsMemory()); // 0 == FIN -> EOF
+                    return await accepted.GetStream().ReadAsync(buffer.AsMemory());
                 }
                 catch (Exception)
                 {
-                    return -1; // abortive RST surfaces as a socket error
+                    return -1;
                 }
             });
 
@@ -446,9 +389,6 @@ namespace DuneClient.Tests
             listener.Stop();
         }
 
-        // Minimal fire-and-forget packet for the hard-reset test (DuneClient.Tests has no
-        // DemoPackets reference). Its only job is to put unread bytes in the server's
-        // receive buffer before the abort.
         private sealed class ResetProbePacket : IPacket
         {
             public Segment Segment { get; set; }
@@ -474,10 +414,6 @@ namespace DuneClient.Tests
         [Fact]
         public async Task RemoteProtocolViolation_TearsDown_AndReportsProtocolViolationReason()
         {
-            // Real end-to-end: the remote peer sends a frame header declaring a
-            // zero-length payload — a transport-level protocol violation. The
-            // transport reports it once and stops reading; the client must treat
-            // it as fatal (before the fix the connection went silently deaf).
             var listener = new TcpListener(IPAddress.Loopback, 0);
             listener.Start();
             var port = ((IPEndPoint)listener.LocalEndpoint).Port;
@@ -496,17 +432,9 @@ namespace DuneClient.Tests
                 Assert.True(client.Connect("127.0.0.1", port));
                 using var server = await accepted.WaitAsync(TimeSpan.FromSeconds(15));
 
-                // The violation has to land on a peer the application was given. Written
-                // straight after the accept, the two bytes are already sitting in the socket
-                // when the client arms its first read, so that read completes inline inside the
-                // handover — and the honest report for a connection that died before it was ever
-                // announced is ConnectFailed, not PeerDisconnected (that ordering is what
-                // FastFin_ConnectionClosedOnAccept_NeverEndsConnected tests, deliberately). So
-                // without this wait the test is a race between two correct answers, and it loses
-                // whenever the announce tail is slower than a loopback write.
                 await announced.Task.WaitAsync(TimeSpan.FromSeconds(15));
 
-                var badFrame = new byte[] { 0, 0 }; // LE header: payloadLength == 0
+                var badFrame = new byte[] { 0, 0 };
                 await server.GetStream().WriteAsync(badFrame, 0, 2);
                 await server.GetStream().FlushAsync();
 
@@ -545,9 +473,6 @@ namespace DuneClient.Tests
 
             Assert.Null(client.Pipeline);
 
-            // Stopped-or-not is the only thing a pipeline reveals about being retired, and it is the
-            // thing that matters: an engine that was not stopped still holds its cancellation source
-            // and whatever generation it was serving.
             var stopped = (int)typeof(DuneClientPipeline)
                 .GetField("_stopped", BindingFlags.NonPublic | BindingFlags.Instance)!
                 .GetValue(late)!;

@@ -124,10 +124,6 @@ namespace DuneServer.Tests
 
             manager.DisconnectPeer(peer.Object.PeerId, DisconnectReason.Timeout);
 
-            // DisconnectPeer is a synchronous force close: it fires the event, then
-            // disposes. There is no DisconnectAsync call between them — that call only
-            // started a FIN handshake the very Dispose voided (an unobservable graceful
-            // path, and a misnomer in the method name).
             Assert.True(disconnectedFired);
             Assert.True(disposed);
             Assert.Equal(2, order.Count);
@@ -211,14 +207,8 @@ namespace DuneServer.Tests
             }
 
             cts.Cancel();
-            // Awaited, bounded, and a timeout counted as a fault: the loop's only way out is the
-            // token that was just cancelled, so a mutator still running means it is stuck inside
-            // the manager — the very thing this test is for, and exactly what the old
-            // `try { mutator.Wait(…) } catch { }` let pass without a word.
             await ChurnSettle.WithFaultsCollected(mutator, exceptions, exceptions, seconds: 5);
 
-            // Proof the two sides actually ran together — without it, an enumeration
-            // over a quiet collection passes no matter what.
             Assert.True(Volatile.Read(ref mutations) >= 50,
                 $"the mutator only made {mutations} mutations — nothing ran alongside the enumeration");
             Assert.Empty(exceptions);
@@ -319,11 +309,6 @@ namespace DuneServer.Tests
         {
             var manager = new DunePeerManager();
             var exceptions = new List<Exception>();
-            // The window is the test, so it is waited for rather than timed by the token: a
-            // CancellationTokenSource that cancels itself after five seconds also happily cancels
-            // before either loop has been scheduled, and both then finish having done nothing
-            // while the test still reports no exceptions. Here the loops run, the window is
-            // awaited, and only then are they stopped.
             var cts = new CancellationTokenSource();
             const int churnSeconds = 5;
             var lockObj = new object();
@@ -361,13 +346,9 @@ namespace DuneServer.Tests
 
             await Task.Delay(TimeSpan.FromSeconds(churnSeconds));
             cts.Cancel();
-            // Waiting for them is bounded, and bounded is the point: an unbounded Wait turns a
-            // manager that deadlocks into a CI job that hangs with no name on it. Faults are still
-            // collected rather than thrown, so a race that broke both sides reports both.
             await ChurnSettle.WithFaultsCollected(adder, exceptions, lockObj);
             await ChurnSettle.WithFaultsCollected(finder, exceptions, lockObj);
 
-            // Both sides must have actually worked for the window to be a test.
             Assert.True(Volatile.Read(ref peerCounter) > 0, "the adder never added anything");
             Assert.Empty(exceptions);
         }

@@ -73,9 +73,6 @@ namespace DuneApplication.Peer.Interfaces
         /// <param name="reason">Recorded on the peer and passed to the disconnect handlers.</param>
         void DisconnectAsync(DisconnectReason reason);
 
-        // Plain interface members — deliberately NO default implementations: a
-        // silent no-op default here would mean a sender that forgets to implement
-        // EnqueueSend quietly DROPS EVERY PACKET instead of failing to compile.
         /// <summary>
         /// Queues an already-serialized (and already-encrypted) packet for sending.
         /// </summary>

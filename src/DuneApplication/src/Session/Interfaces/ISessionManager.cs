@@ -4,9 +4,6 @@ using DuneApplication.Peer.Interfaces;
 
 namespace DuneApplication.Session.Interfaces
 {
-    // The session interfaces live in DuneApplication next to IManagedPeer (the
-    // session's content type); DuneServer supplies the implementations
-    // (DuneSessionManager / DuneSession). DuneClient does not use sessions.
     /// <summary>
     /// The sessions that exist, and the only place peer membership may move between them.
     /// </summary>

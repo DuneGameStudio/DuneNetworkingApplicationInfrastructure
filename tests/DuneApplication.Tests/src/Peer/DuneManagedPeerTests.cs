@@ -123,8 +123,6 @@ namespace DuneApplication.Tests.Peer
             var managed = new DuneManagedPeer(peer.Object);
             managed.ConfigurePipeline(CancellationToken.None);
 
-            // A real transport arms a segment once it has taken it for sending; model
-            // that so the in-flight segment below belongs to the transport, not this peer.
             transport.Setup(t => t.SendArmed).Returns(true);
 
             var tracker1 = new bool[1];
@@ -147,9 +145,6 @@ namespace DuneApplication.Tests.Peer
                 [Fact]
         public void Dispose_SendInFlight_NotArmed_ReleasesHeldSegment()
         {
-            // InFlight with the transport NOT armed means this peer still owns the item
-            // (the attempt was declined and the settlement is still running, or never
-            // armed at all), so Dispose must release it rather than drop the lease.
             var transport = TestFactory.CreateMockTransport();
             var connection = TestFactory.CreateMockConnection(transport.Object);
             var peer = TestFactory.CreateMockPeer(connected: true, connection: connection, transport: transport);
@@ -232,9 +227,6 @@ namespace DuneApplication.Tests.Peer
         [Fact]
         public void ArmReceive_AfterDispose_IssuesNothing()
         {
-            // (This test used to assert the _disposed flag its own Dispose call had
-            // just set — it could not fail. The claim is about the transport: a
-            // disposed peer must never put a receive on the wire.)
             var transport = TestFactory.CreateMockTransport();
             var connection = TestFactory.CreateMockConnection(transport.Object);
             var peer = TestFactory.CreateMockPeer(connected: true, connection: connection, transport: transport);
@@ -290,8 +282,6 @@ namespace DuneApplication.Tests.Peer
 
             managed.ArmReceive();
 
-            // ReceiveAsync is issued synchronously on the calling thread (no Task.Run
-            // hop), so the call is already done by the time ArmReceive returns.
             Assert.True(receiveCalled[0]);
             Assert.True(sameThread[0]);
         }
@@ -318,14 +308,11 @@ namespace DuneApplication.Tests.Peer
             managed.EnqueueSend(packet.Object, seg1, 100);
             WaitFor(() => Volatile.Read(ref sendCount[0]) >= 1, "first send should start");
 
-            // A second item arrives while the first is still in flight (the mock
-            // transport never reports completion): single flight means it queues.
             Assert.True(managed.EnqueueSend(packet.Object, seg2, 200), "the second item should be accepted");
-            Thread.Sleep(50); // a wrong implementation would already have sent it
+            Thread.Sleep(50);
 
-            Assert.Equal(1, Volatile.Read(ref sendCount[0])); // not 2: one send in flight, one queued
+            Assert.Equal(1, Volatile.Read(ref sendCount[0]));
 
-            // Complete the first: the queued one goes out now, and only then.
             transport.Raise(t => t.OnPacketSent += null, transport.Object);
             WaitFor(() => Volatile.Read(ref sendCount[0]) >= 2, "queued send should start after completion");
             Assert.Equal(2, Volatile.Read(ref sendCount[0]));
@@ -454,7 +441,6 @@ namespace DuneApplication.Tests.Peer
             WaitFor(() => (int)sendStateField!.GetValue(managed)! == 0, "terminal failure returns to Idle");
 
             Assert.True(tracker[0]);
-            // Terminal means no retry: the same segment is not handed to the peer again.
             Assert.Equal(1, Volatile.Read(ref sendCount[0]));
             peer.Verify(p => p.Send(It.IsAny<Segment>(), It.IsAny<int>()), Times.Once);
         }
@@ -488,9 +474,6 @@ namespace DuneApplication.Tests.Peer
 
             managed.EnqueueSend(packet.Object, segment, 100);
 
-            // The completion only means something if it arrives while the send is
-            // actually in flight (state 2) — waiting for that first is what makes
-            // the "back to idle" assert below a verdict instead of a coincidence.
             WaitFor(() => (int)sendStateField!.GetValue(managed)! == 2,
                 "the enqueued send should reach InFlight");
 
@@ -532,8 +515,6 @@ namespace DuneApplication.Tests.Peer
             var managed = new DuneManagedPeer(peer.Object);
             managed.ConfigurePipeline(CancellationToken.None);
 
-            // The transport declines in the call instead of throwing or firing an event,
-            // so this peer is the one that has to free the segment it still owns.
             peer.Setup(p => p.Send(It.IsAny<Segment>(), It.IsAny<int>()))
                 .Returns(TransportError.SocketDisconnected);
 
@@ -569,8 +550,6 @@ namespace DuneApplication.Tests.Peer
             var sendStateField = type.GetField("_sendState", BindingFlags.NonPublic | BindingFlags.Instance);
             var currentItemField = type.GetField("_currentItem", BindingFlags.NonPublic | BindingFlags.Instance);
 
-            // InFlight with this item committed — exactly what a real accepted send looks
-            // like from the moment the transport takes the segment until it reports back.
             sendStateField!.SetValue(managed, 2);
             var outboundType = type.GetNestedType("OutboundSendItem", BindingFlags.NonPublic);
             currentItemField!.SetValue(managed, Activator.CreateInstance(outboundType!, packet.Object, segment, 100));
@@ -615,9 +594,6 @@ namespace DuneApplication.Tests.Peer
             var peer = TestFactory.CreateMockPeer(connected: true);
             var managed = new DuneManagedPeer(peer.Object);
 
-            // Outbound capacity is 64 and the first armed send never completes (the
-            // mock transport reports nothing), so enqueues must eventually be
-            // refused — and a refused enqueue returns the segment to the pool.
             var refused = false;
             var releasedOnRefusal = false;
             for (var i = 0; i < 80 && !refused; i++)
@@ -673,13 +649,10 @@ namespace DuneApplication.Tests.Peer
             Assert.True(managed.EnqueueSend(packet.Object, seg2, 200));
             Assert.True(managed.EnqueueSend(packet.Object, seg3, 300));
 
-            // One completion takes exactly one more packet out. A doubly-hooked completion would
-            // already have put the third on the wire by now.
             transport.Raise(t => t.OnPacketSent += null, transport.Object);
             Thread.Sleep(100);
             Assert.Equal(2, Volatile.Read(ref sendCount[0]));
 
-            // And the queue still drains normally: the second completion moves the third packet.
             transport.Raise(t => t.OnPacketSent += null, transport.Object);
             WaitFor(() => Volatile.Read(ref sendCount[0]) >= 3,
                 "the third packet never went out — the queue stopped draining");
@@ -720,7 +693,6 @@ namespace DuneApplication.Tests.Peer
             Assert.False(managed.IsPipelineWired,
                 "a disposed peer accepted new send completions: the subscription outlives its remover");
 
-            // And a completion that still arrives (a send the socket was finishing) pumps nothing.
             transport.Raise(t => t.OnPacketSent += null, transport.Object);
             Thread.Sleep(50);
             Assert.Equal(0, Volatile.Read(ref sendCount[0]));

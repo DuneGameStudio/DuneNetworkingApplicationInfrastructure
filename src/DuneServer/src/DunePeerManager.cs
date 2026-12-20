@@ -66,11 +66,6 @@ namespace DuneServer
         /// <inheritdoc/>
         public void DisconnectPeer(Guid peerId, DisconnectReason reason) => EndPeerLockedOut(peerId, reason);
 
-        // The whole of a removal. A peer leaves this manager by its ID — that is its identity as
-        // far as membership is concerned — so a caller holding the peer object passes its PeerId and
-        // everyone goes through the one door. There used to be a second door here,
-        // RemovePeer(IManagedPeer, …), which was this same call by a different name; two names for
-        // one operation is two things to keep in step, and one of them is always the one that drifts.
         private void EndPeerLockedOut(Guid peerId, DisconnectReason reason)
         {
             if (!_peers.TryRemove(peerId, out var peerToRemove))
@@ -78,14 +73,6 @@ namespace DuneServer
 
             PeerDisconnected?.Invoke(peerToRemove, reason);
 
-            // Synchronous force close: Dispose closes the socket. Per the BCL, closing a socket
-            // cancels its pending IO, and when that cancellation actually happens the close
-            // changes from a graceful FIN to an abortive RST — with nothing in flight it is a
-            // clean FIN (dotnet/runtime#43385). The DisconnectAsync call that used to precede this
-            // only STARTED a FIN handshake that this very Dispose unregisters and voids — a
-            // graceful path that was never observable, and the reason is carried by the event
-            // above. If an async graceful teardown becomes a first-class grade, it gets its own
-            // path.
             peerToRemove.Dispose();
         }
 
@@ -96,10 +83,6 @@ namespace DuneServer
             return peer;
         }
 
-        // Both searches walk the table rather than reading Values first: taking Values builds a
-        // fresh array of every peer, so asking for the first match on a server holding a large
-        // number of connections would cost a full copy of them. Enumeration of a concurrent table
-        // is weakly consistent either way, which is the only guarantee it offers.
         /// <inheritdoc/>
         public IManagedPeer? FindByPredicate(Predicate<IManagedPeer> predicate)
         {

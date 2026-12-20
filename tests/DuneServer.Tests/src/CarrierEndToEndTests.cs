@@ -17,9 +17,6 @@ using DuneClientPipelineApp = global::DuneClient.DuneClientPipeline;
 
 namespace DuneServer.Tests
 {
-    // Exercises the full carrier flow over real loopback sockets after the correlation
-    // removal: client sends a packet, the server's packet handler runs and answers via
-    // EnqueueSerialize, and the client's pipeline delivers the answer to its handler.
     public class CarrierEndToEndTests
     {
         private sealed class PingPacket : IPacket
@@ -141,8 +138,6 @@ namespace DuneServer.Tests
                 Assert.NotNull(segment);
                 Assert.True(managed.EnqueueSend(ping, segment!.Value, ping.PacketSize));
 
-                // One-shot probe: on stall, dump the client send-state-machine internals
-                // to identify where the first packet is swallowed.
                 try { await server.PingSeen.Task.WaitAsync(TimeSpan.FromSeconds(8)); }
                 catch (TimeoutException)
                 {
@@ -162,9 +157,6 @@ namespace DuneServer.Tests
                 var pong = await pongReceived.Task.WaitAsync(cts.Token);
                 Assert.Equal(new byte[] { 1, 2, 3, 4 }, pong.Payload);
 
-                // Stress: 30 sequential round-trips with a distinct payload each.
-                // A mid-stream loss reproduces the swallowed-first-packet signature
-                // and names the round where it happens.
                 for (int round = 1; round <= 30; round++)
                 {
                     var seq = (byte)round;
@@ -259,12 +251,6 @@ namespace DuneServer.Tests
                     Assert.True(Volatile.Read(ref pongCount) >= round + 1, $"round {round} never came back");
                 }
 
-                // Both directions, both ends, while the connection is live.
-                //
-                // The send pool must be completely free: every packet proved answered, so
-                // no send can still hold a slot. The receive pool legitimately holds ONE
-                // slot — the armed receive is reading into it — so the honest statement is
-                // "one leased, the rest home". Anything beyond that is a leak.
                 Assert.True(FreeSlots(clientTransport, "_sendBuffer") == PoolSize(clientTransport, "_sendBuffer"),
                     $"client send pool leaked: {PoolSize(clientTransport, "_sendBuffer") - FreeSlots(clientTransport, "_sendBuffer")} slot(s) still leased");
                 Assert.True(FreeSlots(serverTransport, "_sendBuffer") == PoolSize(serverTransport, "_sendBuffer"),
@@ -277,9 +263,6 @@ namespace DuneServer.Tests
                 client.Disconnect();
                 await client.DisposeAsync();
 
-                // Teardown is the second half of the property: disposal must hand back the
-                // slot the armed receive was holding. A segment that survives disposal is
-                // gone from the pool for good, and this is the only place that would show.
                 Assert.True(FreeSlots(clientTransport, "_receiveBuffer") == PoolSize(clientTransport, "_receiveBuffer"),
                     $"the armed receive's slot survived disposal: {PoolSize(clientTransport, "_receiveBuffer") - FreeSlots(clientTransport, "_receiveBuffer")} still leased");
                 Assert.True(FreeSlots(clientTransport, "_sendBuffer") == PoolSize(clientTransport, "_sendBuffer"),
@@ -313,9 +296,6 @@ namespace DuneServer.Tests
         [Fact]
         public async Task UnregisteredInboundType_IsDroppedAndReported_NotDelivered()
         {
-            // The carrier contract: unknown types never reach handlers. The server
-            // registers only Ping; the client sends Pong; the server must stay alive,
-            // drop it, and the client must not hang.
             var port = GetFreePort();
 
             var serverRegistry = new PacketRegistry();
@@ -327,9 +307,6 @@ namespace DuneServer.Tests
             Assert.True(server.TryStartListening("127.0.0.1", port, out var listenError),
                 $"listen failed: {listenError}");
 
-            // The "Reported" half of the contract: the unknown type must surface on
-            // the server's drop stream as a Rejected carrying the library's
-            // RegistryError — the pipeline-level report is observable end to end.
             var rejected = new TaskCompletionSource<PacketDropInfo>(TaskCreationOptions.RunContinuationsAsynchronously);
             server.Pipeline.PacketDropped += d =>
             {
@@ -356,7 +333,6 @@ namespace DuneServer.Tests
                 Assert.NotNull(segment);
                 Assert.True(managed.EnqueueSend(unregistered, segment!.Value, unregistered.PacketSize));
 
-                // The server is still serving: a registered Ping now round-trips.
                 var ping = new PingPacket { Payload = new byte[] { 9, 8, 7, 6 } };
                 var (seg2, _) = managed.Peer.SerializeAndEncrypt(ping);
                 Assert.NotNull(seg2);
@@ -365,8 +341,6 @@ namespace DuneServer.Tests
                 var serverSaw = await server.PingSeen.Task.WaitAsync(cts.Token);
                 Assert.Equal(new byte[] { 9, 8, 7, 6 }, serverSaw.Payload);
 
-                // The drop was reported with its library error (contract asserted
-                // above via the TCS filter; here the shape details).
                 var drop = await rejected.Task.WaitAsync(cts.Token);
                 Assert.Equal(PacketDropDirection.Inbound, drop.Direction);
                 Assert.Null(drop.Packet);

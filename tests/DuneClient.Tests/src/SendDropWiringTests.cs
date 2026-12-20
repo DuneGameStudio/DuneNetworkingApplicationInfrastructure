@@ -41,7 +41,6 @@ namespace DuneClient.Tests
             peer.Setup(p => p.Send(It.IsAny<Segment>(), It.IsAny<int>()))
                 .Returns(TransportError.PacketTooLarge);
 
-            // A completion with an attempt outstanding, which is the state that takes the peer.
             typeof(DuneClient).GetField("_state", BindingFlags.NonPublic | BindingFlags.Instance)!
                 .SetValue(client, ConnectionState.Connecting);
             typeof(DuneClient).GetMethod("OnPeerConnected", BindingFlags.NonPublic | BindingFlags.Instance)!

@@ -68,7 +68,6 @@ namespace DuneServer.Tests
 
             var channel = (Channel<ValueTuple<Guid, IPacket>>?)GetPrivateField(pipeline, "_serializeChannel")!;
 
-            // No consumer is started: if the write could block, this call would hang the test.
             var result = pipeline.EnqueueSerialize(peerId, p2);
 
             Assert.False(result);
@@ -78,7 +77,6 @@ namespace DuneServer.Tests
             Assert.Equal(peerId, drops[0].PeerId);
             Assert.Same(p2, drops[0].Packet);
 
-            // Only p1 remains queued; the dropped p2 was not delivered.
             Assert.True(channel.Reader.TryRead(out var first));
             Assert.Same(p1, first.Item2);
             Assert.False(channel.Reader.TryRead(out _));
@@ -143,8 +141,6 @@ namespace DuneServer.Tests
             var ipPeer = new Mock<IPeer>();
             ipPeer.Setup(p => p.IsConnected).Returns(true);
             managed.Setup(p => p.Peer).Returns(ipPeer.Object);
-            // The null segment is the failure sentinel; the returned reason is what the
-            // return-value contract carries (the old SegmentIndex == 0 sentinel is gone).
             ipPeer.Setup(p => p.SerializeAndEncrypt(It.IsAny<IPacket>()))
                 .Returns((null, DunePresentation.Packet.PacketError.SerializationError));
             peerManager.AddPeer(managed.Object);
@@ -222,8 +218,6 @@ namespace DuneServer.Tests
             Assert.Equal(PacketDropReason.PipelineStopped, drops[0].Reason);
         }
 
-        // The library's inbound result tuple type, with the tuple element names
-        // erased (names are compile-time only).
         private static ValueTuple<(IPacket, Action<IPacket>)?, DunePresentation.Packet.PacketError> RejectOutcome(
             DunePresentation.Packet.PacketError error)
             => new ValueTuple<(IPacket, Action<IPacket>)?, DunePresentation.Packet.PacketError>(null, error);
@@ -248,10 +242,6 @@ namespace DuneServer.Tests
         public void ProcessInbound_LibraryRejects_ReportsRejected_WithoutTouchingSegment(
             DunePresentation.Packet.PacketError error)
         {
-            // Every library rejection surfaces as a Rejected drop carrying the exact
-            // library error code, and the segment stays the library's to release (it
-            // does so before handing back the outcome): the tracker staying false
-            // proves the pipeline never double-releases.
             var peerManager = new DunePeerManager();
             var pipeline = CreatePipeline(peerManager);
             var drops = new List<PacketDropInfo>();
@@ -277,10 +267,6 @@ namespace DuneServer.Tests
         [Fact]
         public void ProcessInbound_DecoderThrows_ReportsDeserializeFailed_AndReleasesSegment()
         {
-            // User codec code broke the library's never-throw contract mid-decode:
-            // the exception is contained here, the segment returns to the pool
-            // (release is idempotent, so this is correct on either side of the
-            // library's own release point), and the drop names it DeserializeFailed.
             var peerManager = new DunePeerManager();
             var pipeline = CreatePipeline(peerManager);
             var drops = new List<PacketDropInfo>();
@@ -354,7 +340,6 @@ namespace DuneServer.Tests
                     DunePresentation.Packet.PacketError.None));
             peerManager.AddPeer(managed.Object);
 
-            // Fill the processing channel so the handoff is refused.
             var processChannel = (Channel<ValueTuple<Guid, IPacket, Action<IPacket>>>)GetPrivateField(pipeline, "_processChannel")!;
             Assert.True(processChannel.Writer.TryWrite((Guid.NewGuid(), TestFactory.CreateMockPacket().Object, _ => { })));
 
@@ -400,8 +385,6 @@ namespace DuneServer.Tests
         [Fact]
         public void DrainInbound_ReleasesAllQueuedSegments()
         {
-            // The exit-path drain is the ownership backstop: every segment still
-            // queued when the inbound loop leaves must go back to the pool.
             var pipeline = CreatePipeline();
             var channel = (Channel<ValueTuple<Guid, Segment>>)GetPrivateField(pipeline, "_deserializeChannel")!;
             var t1 = new bool[1];
@@ -435,8 +418,6 @@ namespace DuneServer.Tests
             var drops = new List<PacketDropInfo>();
             pipeline.PacketDropped += d => drops.Add(d);
 
-            // The sink throw happens inside LogPipelineError on the catch path; the
-            // drop report after it must still be raised and the call must not throw.
             DuneServerPipeline.SerializationStage.ProcessOutbound(pipeline, managed.Object.PeerId,
                 TestFactory.CreateMockPacket().Object);
 

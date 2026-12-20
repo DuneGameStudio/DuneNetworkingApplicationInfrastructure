@@ -94,12 +94,6 @@ namespace DuneClient.Tests
         [Fact]
         public void Connect_StartsAttempt_StateIsHonestOutcome()
         {
-            // Connect returns true exactly when the attempt was issued. A loopback
-            // rejection may settle SYNCHRONOUSLY (the connector can complete inline,
-            // re-entering the client before Connect returns) or asynchronously, so
-            // the state right after the call is one of the honest attempt outcomes
-            // — never a torn or stale one. (It used to assert plain Connecting,
-            // which only held on the async path.)
             var client = new DuneClient(new PacketRegistry());
             Assert.True(client.Connect("127.0.0.1", DeadPort));
             Assert.True(client.State is ConnectionState.Connecting
@@ -184,8 +178,6 @@ namespace DuneClient.Tests
 
             TriggerPeerConnected(client, mockPeer.Object);
 
-            // The pipeline really took over the new generation: it has a generation
-            // bound to this peer, its loop is running, and a receive is on the wire.
             var generation = typeof(DuneClientPipeline)
                 .GetField("_generation", System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Instance)!
                 .GetValue(pipeline);
@@ -199,7 +191,7 @@ namespace DuneClient.Tests
                 .GetField("_processTask", System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Instance)!
                 .GetValue(pipeline) as System.Threading.Tasks.Task;
             Assert.NotNull(processTask);
-            transport.Verify(t => t.ReceiveAsync(), Times.Once); // initial arm issued
+            transport.Verify(t => t.ReceiveAsync(), Times.Once);
 
             client.Dispose();
         }
@@ -212,8 +204,6 @@ namespace DuneClient.Tests
             bool reported = false;
             client.ConnectFailed += _ => reported = true;
 
-            // A bad endpoint is a permanent failure: the connector declines synchronously
-            // (no event from it), so DuneClient settles FailedInitial and reports itself.
             client.Connect("not-an-ip", 1234);
 
             Assert.Equal(ConnectionState.FailedInitial, client.State);
@@ -224,9 +214,6 @@ namespace DuneClient.Tests
         [Fact]
         public void Connect_InvalidEndpoint_SettlesFailedInitial_WithNoRetryCycle()
         {
-            // The attempt IS issued (the connector is what rejects the endpoint), so
-            // Connecting is truthful — but it is the only announcement: a caller
-            // error settles terminally instead of entering the retry cycle.
             var client = new DuneClient(new PacketRegistry());
             var announced = new System.Collections.Generic.List<ConnectionState>();
             client.StateChanged += s => announced.Add(s);
@@ -257,7 +244,7 @@ namespace DuneClient.Tests
             client.StateChanged += s =>
             {
                 states.Enqueue(s);
-                if (s == ConnectionState.Connecting) client.Disconnect(); // cancel from inside the announce
+                if (s == ConnectionState.Connecting) client.Disconnect();
             };
             client.ConnectFailed += _ => Interlocked.Increment(ref connectFailed);
             client.PeerConnected += _ => Interlocked.Increment(ref peerConnected);
@@ -273,8 +260,6 @@ namespace DuneClient.Tests
                 [Fact]
         public void Connect_WhileConnected_DeclinesWithNoStateChurnOrReport()
         {
-            // Already connected: nothing is issued, so nothing is written and
-            // nothing is announced — not even Connecting.
             var client = new DuneClient(new PacketRegistry());
             TriggerPeerConnected(client, TestFactory.CreateMockPeer(connected: true).Object);
 
@@ -295,10 +280,6 @@ namespace DuneClient.Tests
         [Fact]
         public void Connect_WhileAttemptInFlight_DeclinesWithNoStateChurn()
         {
-            // The in-flight guard, exercised on the state machine itself: with an
-            // attempt outstanding, a second Connect is declined without touching
-            // the state or announcing anything (a second Connecting would also
-            // rewrite the endpoint the retry chain would target mid-flight).
             var client = new DuneClient(new PacketRegistry());
             var stateField = typeof(DuneClient).GetField("_state",
                 System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Instance)!;
@@ -328,16 +309,13 @@ namespace DuneClient.Tests
         [Fact]
         public void Dispose_SettlesInFlightState_AndRefusesFurtherWork()
         {
-            // (This test used to end in Assert.NotNull on an enum — a value type is
-            // never null, so it could never fail. What is worth pinning is the state
-            // rule teardown follows.)
             var client = new DuneClient(new PacketRegistry());
-            SetState(client, ConnectionState.Connecting); // an attempt outstanding
+            SetState(client, ConnectionState.Connecting);
 
             client.Dispose();
 
             Assert.Equal(ConnectionState.Disconnected, client.State);
-            Assert.False(client.Connect("127.0.0.1", DeadPort)); // nothing starts after teardown
+            Assert.False(client.Connect("127.0.0.1", DeadPort));
             Assert.Equal(ConnectionState.Disconnected, client.State);
             Assert.Null(client.CurrentPeer);
         }
@@ -345,9 +323,6 @@ namespace DuneClient.Tests
         [Fact]
         public void Dispose_LeavesATerminalFailureStateAlone()
         {
-            // Teardown reports Disconnected only for a client that was still doing
-            // something. A reported failure is an outcome the application earned —
-            // overwriting it with Disconnected would erase the reason it failed.
             var client = new DuneClient(new PacketRegistry());
             SetState(client, ConnectionState.FailedMaxRetries);
 
@@ -388,12 +363,6 @@ namespace DuneClient.Tests
 
         private static void TriggerPeerConnected(DuneClient client, IPeer peer)
         {
-            // A completion is only a completion when an attempt is outstanding, and
-            // Connecting is the state that says so. Setting it is not decoration: a
-            // completion arriving with nothing outstanding is the case the client now
-            // refuses on purpose (a Disconnect that landed mid-attempt), and that case has
-            // its own test. Without this the helper would be simulating a race it means to
-            // be testing the normal path of.
             typeof(DuneClient).GetField("_state", System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Instance)!
                 .SetValue(client, ConnectionState.Connecting);
 

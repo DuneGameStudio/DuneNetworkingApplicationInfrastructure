@@ -3,9 +3,6 @@ using System.Net.Sockets;
 
 namespace DuneApplication.Peer.Interfaces
 {
-    // The client-side single-connection facade contract: DuneClient implements it.
-    // DuneServer intentionally does NOT — it is a subclassable multi-peer engine,
-    // not a single-connection manager, so it exposes its own surface instead.
     /// <summary>
     /// One outgoing connection that the application asks for and forgets about: connect,
     /// optionally reconnect with a policy, and hear about the outcome.

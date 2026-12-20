@@ -106,11 +106,6 @@ namespace DuneApplication.Peer
             MaxDelay = maxDelay ?? TimeSpan.FromSeconds(30);
             if (MaxDelay <= TimeSpan.Zero)
                 MaxDelay = TimeSpan.FromSeconds(30);
-            // Math.Clamp hands a NaN straight back, and a NaN is not a small wait: it outruns every
-            // comparison the delay math makes ("min" of NaN is NaN, a NaN is never <= 0) and shows up
-            // as a retry with no wait at all. A number that cannot mean anything is treated as a
-            // number that was not given. Infinities are not special-cased: Math.Clamp already lands
-            // them on the ends of the range, which is what "as much as it takes" means here.
             BackoffMultiplier = double.IsNaN(backoffMultiplier) ? 2.0 : Math.Clamp(backoffMultiplier, 1.0, 10.0);
             Jitter = double.IsNaN(jitter) ? 0.0 : Math.Clamp(jitter, 0.0, 1.0);
         }

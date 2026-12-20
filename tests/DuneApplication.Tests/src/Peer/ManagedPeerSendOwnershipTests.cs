@@ -80,12 +80,6 @@ namespace DuneApplication.Tests.Peer
                 [Fact]
         public void SendFailed_ThenDispose_ReleasesExactlyOnce()
         {
-            // A failed send hands its segment back once and the machine returns to Idle
-            // holding nothing, so Dispose has no item of its own to settle and must not
-            // release a second time. (This is the case the old "held across a retry
-            // backoff" state guarded; with no retry state the double release is
-            // impossible by construction rather than by bookkeeping — the assertion
-            // stays, because impossible-by-construction is exactly what should be pinned.)
             var (managed, transport, releases, segment) = BuildPeerInFlight();
 
             transport.Raise(t => t.OnPacketSendFailed += null, transport.Object, segment, TransportError.SocketError);
@@ -133,9 +127,6 @@ namespace DuneApplication.Tests.Peer
                 [Fact]
         public void Completion_RacingDispose_SendFailure_ReleasedOnce_AndStaysDead()
         {
-            // The transport completed after this peer let go: the report still has to
-            // return the segment (nobody else owns it), and it must not resurrect the
-            // machine — a late completion on a Dead state stays Dead.
             var (managed, transport, releases, segment) = BuildPeerInFlight();
             transport.Setup(t => t.SendArmed).Returns(true);
 
@@ -145,17 +136,13 @@ namespace DuneApplication.Tests.Peer
             InvokeRacingCompletion(managed, "OnPacketSendFailed", transport.Object, segment, TransportError.SocketError);
 
             Assert.Equal(1, releases[0]);
-            Assert.Equal(3, SendState(managed)); // Dead
+            Assert.Equal(3, SendState(managed));
         }
 
 
                 [Fact]
         public void SendDeclined_IsReleasedHere_EvenWhileTheTransportReportsArmed()
         {
-            // The answer comes from the call, not from a flag read afterwards. The armed
-            // state describes the attempt already in flight, so consulting it after a
-            // decline would leave this segment unreleased (and the old code did exactly
-            // that whenever the flags disagreed).
             var transport = TestFactory.CreateMockTransport(connected: true);
             var connection = TestFactory.CreateMockConnection(transport.Object);
             var peer = TestFactory.CreateMockPeer(connected: true, connection: connection, transport: transport);
@@ -182,11 +169,6 @@ namespace DuneApplication.Tests.Peer
                 [Fact]
         public void SendDeclined_ReleasesEachPacket_AndNeverRetries()
         {
-            // Two packets, both declined: each is released exactly once, the machine keeps
-            // working through the queue, and nothing is resent. A decline always names a
-            // socket that cannot take the packet, so a retry would only delay the
-            // disconnect the application is about to be told — and a resend of
-            // "already pending" would spin the loop.
             var transport = TestFactory.CreateMockTransport(connected: true);
             var connection = TestFactory.CreateMockConnection(transport.Object);
             var peer = TestFactory.CreateMockPeer(connected: true, connection: connection, transport: transport);
@@ -246,8 +228,6 @@ namespace DuneApplication.Tests.Peer
         {
             var (managed, transport, releases, segment) = BuildPeerInFlight();
 
-            // The in-flight segment belongs to the transport (it armed it), so Dispose
-            // must not release it — only the queue drains.
             transport.Setup(t => t.SendArmed).Returns(true);
 
             var releases2 = new int[1];

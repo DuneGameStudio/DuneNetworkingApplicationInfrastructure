@@ -43,11 +43,6 @@ namespace DuneApplication.Peer
         private readonly IPeer _peer;
         private readonly Guid _peerId;
 
-        // Where a packet this peer discards is announced. The drop channel belongs to the pipelines,
-        // which own the queues around this engine; the engine owns only the moments where a packet
-        // leaves and nothing above can see it. Null is allowed (a peer nobody is watching), and a
-        // throwing observer is contained: this runs on socket-completion and send-pump threads, where
-        // an exception from an observer would take down the engine that was reporting the packet.
         private readonly Action<PacketDropInfo>? _onDrop;
         private int _disposed;
 
@@ -87,21 +82,6 @@ namespace DuneApplication.Peer
                 FullMode = BoundedChannelFullMode.Wait
             });
 
-        // Claim-split states: Loading is the window between taking the claim and
-        // committing the item, so the item is only ever default while the state is
-        // Idle or Loading. Ownership of the item follows the state: Loading — the
-        // acquirer (not yet committed); InFlight — the send (the transport's once
-        // SendArmed, ours again when it reports back); Dead — settled by Dispose.
-        //
-        // There is no retrying state. Every send failure this peer can hear says the
-        // socket is gone — a decline says so synchronously (disposed, disconnected,
-        // unresolvable segment, or a socket error observed while issuing) and the single
-        // completion report says so asynchronously — so a retry would resend into a dead
-        // socket and only delay the disconnect the application is about to be told.
-        // Reconnection is the client's policy, not the send loop's.
-        // "Holds a segment" is detected via Segment.SegmentIndex != 0: DuneTransport's
-        // pool indices are 1-based, so 0 is the default of a segment not bound to the
-        // pool — a cross-library invariant, never a real pool slot.
         private const int SendStateIdle = 0;
         private const int SendStateLoading = 1;
         private const int SendStateInFlight = 2;
@@ -112,7 +92,7 @@ namespace DuneApplication.Peer
         private int _receiveRearmScheduled;
 
         private CancellationToken _pipelineToken = CancellationToken.None;
-        private int _pipelineWired;   // 0 = send completions not hooked, 1 = hooked (a claim)
+        private int _pipelineWired;
 
         /// <inheritdoc/>
         public Guid PeerId => _peerId;
@@ -163,22 +143,10 @@ namespace DuneApplication.Peer
         /// <inheritdoc/>
         public void ConfigurePipeline(CancellationToken pipelineToken)
         {
-            // The token is taken every call: a peer re-pointed at another pipeline has to drain on
-            // the NEW shutdown signal, not on the one it first saw. (Two threads wiring at the same
-            // instant leave the newer token or the older one by race, which is the same answer either
-            // way — both callers asked for their own, and neither is promised ordering.)
             _pipelineToken = pipelineToken;
 
-            // A peer that is gone takes no new hooks. Its Dispose has already detached the
-            // completions, and re-hooking a dead transport is how an event keeps a disposed peer
-            // alive: the subscription outlives the only thing that would ever have removed it.
             if (Volatile.Read(ref _disposed) != 0) return;
 
-            // The completions are hooked at most once, and the claim is what says so. Subscribing
-            // twice means one send completion pumps this peer's queue twice, and the queue has a
-            // single send slot: the second pump takes the NEXT packet and hands it to a socket the
-            // first pump still believes it owns. The interface says this is called once; a claim is
-            // what makes calling it twice harmless rather than a bug in whoever called it.
             if (Interlocked.Exchange(ref _pipelineWired, 1) == 1) return;
 
             _peer.Connection.Transport.OnPacketSent += OnPacketSent;
@@ -321,12 +289,6 @@ namespace DuneApplication.Peer
 
         private void ArmSend()
         {
-            // Drains the queue by looping rather than by calling itself for the next item.
-            // The self-call is only reached when a send was declined, and a decline does not
-            // stop: with a thread still enqueueing and a socket that answers every attempt
-            // with the same refusal, this returns to the caller only when the queue runs dry,
-            // one stack frame per packet. That is the shape that walked the receive side down
-            // far enough to abort the process; a loop costs the same and cannot grow.
             while (ArmSendOnce())
             {
             }
@@ -338,10 +300,6 @@ namespace DuneApplication.Peer
         /// </summary>
         private bool ArmSendOnce()
         {
-            // Claim in Loading, not InFlight: the item is committed only after the
-            // queue read, so Loading is the one state where a non-Idle machine may
-            // still hold no item. The claim also serializes the queue read (the
-            // channel is SingleReader).
             if (Interlocked.CompareExchange(ref _sendState, SendStateLoading, SendStateIdle) != SendStateIdle)
                 return false;
 
@@ -350,55 +308,28 @@ namespace DuneApplication.Peer
                 _outboundQueue.Writer.TryComplete();
                 while (_outboundQueue.Reader.TryRead(out var queued))
                     queued.Segment.Release();
-                // Nothing to release beyond the queue: the Idle -> Loading claim means
-                // this machine holds no item (InFlight is the only state that does).
-                // CAS, not Exchange: a racing Dispose (Dead) must not be overwritten
-                // back to Idle — which is also why this branch has one exit rather than
-                // two: whether the claim was still ours or Dispose had already taken the
-                // machine down, the pump is finished either way.
                 Interlocked.CompareExchange(ref _sendState, SendStateIdle, SendStateLoading);
                 return false;
             }
 
             if (!_outboundQueue.Reader.TryRead(out OutboundSendItem item))
             {
-                // Nothing queued: hand the claim back (again never clobbering a Dead
-                // state set by a racing Dispose) and stop.
                 Interlocked.CompareExchange(ref _sendState, SendStateIdle, SendStateLoading);
                 return false;
             }
 
-            // Commit the item while holding the Loading claim, then hand the state to
-            // InFlight: a thread that later observes InFlight (via a failed CAS or the
-            // Dispose settlement) is guaranteed to see the committed item.
             _currentItem = item;
 
             if (Interlocked.CompareExchange(ref _sendState, SendStateInFlight, SendStateLoading) != SendStateLoading)
             {
-                // Lost the race (Dispose won, state is Dead): we own the item.
                 _currentItem = default;
                 item.Segment.Release();
                 return false;
             }
 
-            // The attempt answers in this frame. TransportError.None means the transport
-            // took the segment and OnPacketSent/OnPacketSendFailed will settle it; any
-            // other value is a decline that never left this call, so this peer still owns
-            // the segment and decides here. That is also why there is no catch: the
-            // transport declines instead of throwing, and it no longer re-enters this
-            // object's own failure handler from inside the send, so the state machine is
-            // never rewritten from underneath the code that is driving it.
             var decline = _peer.Send(_currentItem.Segment, _currentItem.PacketSize);
             if (decline == TransportError.None) return false;
 
-            // A declined send is terminal for that packet, and no decline is retryable
-            // from here: the socket is gone, or disposed, or the segment was never one of
-            // that pool's slots, or (the transport's PacketTooLarge) the packet is bigger
-            // than that connection can frame at all. Release it and let the machine move on
-            // to the next item (whose own decline will end the same way once the queue is
-            // drained), and say so: a packet that never reached the wire is invisible to an
-            // application unless the engine that let it go reports it, which is what the line
-            // below does.
             var declinedSegment = _currentItem.Segment;
             var declinedPacket = _currentItem.Packet;
             _currentItem = default;
@@ -477,9 +408,6 @@ namespace DuneApplication.Peer
             _peer.Connection.Transport.OnPacketSent -= OnPacketSent;
             _peer.Connection.Transport.OnPacketSendFailed -= OnPacketSendFailed;
 
-            // The wiring claim goes with the hooks it described. Left at 1, the peer would report
-            // itself wired while nothing is hooked to it any more — the same lie S8 closed, seen
-            // from the other end: the claim has to be true whenever anyone reads it.
             Volatile.Write(ref _pipelineWired, 0);
 
             _outboundQueue.Writer.TryComplete();
@@ -488,13 +416,6 @@ namespace DuneApplication.Peer
                 item.Segment.Release();
             }
 
-            // InFlight: either we still hold the item (a decline is being settled on
-            // another thread) or the transport took it — SendArmed tells us which, and
-            // when the transport has it, the transport also frees it: on success it
-            // releases the buffer, and on failure this peer's handler is already unhooked
-            // so the transport returns the segment to the pool itself. Releasing here as
-            // well would be a double release. (Loading: the loader owns its item and
-            // releases it when its InFlight claim fails against this Dead state.)
             if (prevState == SendStateInFlight
                 && _currentItem.Segment.SegmentIndex != 0
                 && !_peer.Connection.Transport.SendArmed)
