@@ -1,0 +1,228 @@
+using System.Diagnostics;
+using System.Net;
+using DuneNetworking;
+using DuneNetworking.Endpoints;
+using DuneNetworkingInfrastructure.Dispatch;
+using DuneNetworkingInfrastructure.Packets;
+using DuneNetworkingInfrastructure.Peers;
+using DuneNetworkingInfrastructure.Security;
+
+namespace DuneNetworkingInfrastructure;
+
+/// <summary>
+/// High-concurrency TCP application server built on <see cref="NetworkHost"/> and <see cref="IPacketDispatcher{TApp}"/>.
+/// Guarantees all packet execution and peer lifecycle callbacks run off the I/O threads.
+/// </summary>
+/// <typeparam name="TApp">Application state/context type.</typeparam>
+public sealed class DuneServer<TApp> : IAsyncDisposable, IDisposable
+{
+    private readonly PacketRegistry<TApp> _registry;
+    private readonly IPacketDispatcher<TApp> _dispatcher;
+    private readonly DuneServerOptions<TApp> _options;
+    private readonly NetworkHost _host;
+    private readonly int _effectiveMaxPayloadLength;
+    private readonly Lock _lifecycleLock = new();
+    private TcpServerListener? _listener;
+    private Timer? _correlationSweepTimer;
+    private int _isSweeping;
+    private bool _started;
+    private bool _stopped;
+
+    /// <summary>Initializes a new <see cref="DuneServer{TApp}"/>.</summary>
+    public DuneServer(
+        TApp app,
+        PacketRegistry<TApp> registry,
+        IPacketDispatcher<TApp> dispatcher,
+        DuneServerOptions<TApp>? options = null)
+    {
+        ArgumentNullException.ThrowIfNull(registry);
+        ArgumentNullException.ThrowIfNull(dispatcher);
+
+        App = app;
+        _registry = registry;
+        _dispatcher = dispatcher;
+        _options = options ?? new DuneServerOptions<TApp>();
+
+        if (_options.MaxPendingRequestsPerPeer < 1)
+        {
+            throw new ArgumentOutOfRangeException(nameof(options), "MaxPendingRequestsPerPeer must be at least 1.");
+        }
+
+        if (_options.MaxConsecutiveSendDrops < 0)
+        {
+            throw new ArgumentOutOfRangeException(nameof(options), "MaxConsecutiveSendDrops cannot be negative.");
+        }
+
+        if (_options.CorrelationSweepInterval < TimeSpan.Zero)
+        {
+            throw new ArgumentOutOfRangeException(nameof(options), "CorrelationSweepInterval cannot be negative.");
+        }
+
+        Peers = new PeerTable<TApp>(_options.Transport.MaxConnections);
+        Sessions = new SessionManager<TApp>();
+
+        int headerSize = (int)_options.Transport.HeaderWidth;
+        int defaultMax = _options.Transport.HeaderWidth == LengthPrefixWidth.OneByte ? byte.MaxValue : ushort.MaxValue;
+        _effectiveMaxPayloadLength = _options.Transport.MaxPayloadLength ?? Math.Min(defaultMax, _options.Transport.ReceiveBufferBytes - headerSize);
+
+        _host = new NetworkHost(_options.Transport, new TransportBridge(this));
+    }
+
+    /// <summary>Gets the shared application context.</summary>
+    public TApp App { get; }
+
+    /// <summary>Gets the O(1) slot-indexed table of active peers.</summary>
+    public PeerTable<TApp> Peers { get; }
+
+    /// <summary>Gets the named room/session manager.</summary>
+    public SessionManager<TApp> Sessions { get; }
+
+    /// <summary>Gets the bound listening endpoint after <see cref="Start"/> succeeds.</summary>
+    public IPEndPoint? BoundEndPoint => _listener?.BoundEndPoint;
+
+    /// <summary>Gets a value indicating whether the server is actively listening.</summary>
+    public bool IsRunning => _listener?.IsListening == true;
+
+    /// <summary>Gets the number of currently active peers.</summary>
+    public int ActivePeerCount => Peers.Count;
+
+    /// <summary>Freezes the packet registry, binds the listener, and begins accepting connections.</summary>
+    public void Start()
+    {
+        using (_lifecycleLock.EnterScope())
+        {
+            ObjectDisposedException.ThrowIf(_stopped, this);
+            if (_started)
+            {
+                throw new InvalidOperationException("DuneServer has already been started.");
+            }
+
+            _registry.Freeze();
+            _listener = _host.StartListener(_options.BindEndPoint, _options.Listener);
+            _started = true;
+
+            if (_options.CorrelationSweepInterval > TimeSpan.Zero)
+            {
+                _correlationSweepTimer = new Timer(
+                    static state => ((DuneServer<TApp>)state!).SweepCorrelators(),
+                    this,
+                    _options.CorrelationSweepInterval,
+                    _options.CorrelationSweepInterval);
+            }
+        }
+    }
+
+    /// <summary>Broadcasts a fire-and-forget packet to all active peers with zero allocations.</summary>
+    public (int SentCount, int FailedCount) Broadcast<TPacket>(in TPacket packet, ConnectionHandle exclude = default)
+        where TPacket : IPacketData<TPacket> =>
+        Peers.Broadcast(in packet, exclude);
+
+    /// <summary>Stops listening, disconnects active peers, stops timers, and awaits clean transport drain.</summary>
+    public async Task StopAsync(CancellationToken cancellationToken = default)
+    {
+        Timer? timer;
+        using (_lifecycleLock.EnterScope())
+        {
+            if (_stopped)
+            {
+                return;
+            }
+
+            _stopped = true;
+            timer = _correlationSweepTimer;
+            _correlationSweepTimer = null;
+        }
+
+        if (timer is not null)
+        {
+            await timer.DisposeAsync().ConfigureAwait(false);
+        }
+
+        await _host.ShutdownAsync(cancellationToken).ConfigureAwait(false);
+    }
+
+    /// <inheritdoc />
+    public async ValueTask DisposeAsync()
+    {
+        await StopAsync().ConfigureAwait(false);
+    }
+
+    /// <inheritdoc />
+    public void Dispose()
+    {
+        StopAsync().GetAwaiter().GetResult();
+    }
+
+    private void SweepCorrelators()
+    {
+        if (Interlocked.CompareExchange(ref _isSweeping, 1, 0) != 0)
+        {
+            return;
+        }
+
+        try
+        {
+            Peers.SweepCorrelators(Stopwatch.GetTimestamp());
+        }
+        finally
+        {
+            Volatile.Write(ref _isSweeping, 0);
+        }
+    }
+
+    private sealed class TransportBridge(DuneServer<TApp> server) : ITransportCallbacks
+    {
+        public void OnConnected(ConnectionContext ctx)
+        {
+            IPacketCipher? cipher = server._options.CipherFactory?.Invoke(ctx.Handle, CipherEndpointRole.Server);
+            var peer = new DunePeer<TApp>(
+                server._host,
+                ctx.Handle,
+                ctx.RemoteEndPoint,
+                server.App,
+                server._effectiveMaxPayloadLength,
+                server._options.MaxPendingRequestsPerPeer,
+                server._options.MaxConsecutiveSendDrops,
+                server._options.DisconnectOnInvalidInbound,
+                cipher,
+                server._options.OnPeerConnected,
+                server._options.OnPeerDisconnected,
+                server._options.OnPacketDropped);
+
+            ctx.Tag = peer;
+            server.Peers.Register(peer);
+
+            if (!server._dispatcher.TryEnqueue(NetworkWorkItem<TApp>.CreateConnected(peer)))
+            {
+                peer.ReportDrop(PacketDirection.Inbound, PacketDropReason.DispatcherRejected, 0);
+                peer.Disconnect(DisconnectReason.LocalDisconnect);
+            }
+        }
+
+        public void OnFrame(ConnectionContext ctx, FrameLease lease)
+        {
+            InboundFrameProcessor.Process(
+                ctx,
+                lease,
+                server._registry,
+                server._dispatcher,
+                server._options.DisconnectOnInvalidInbound);
+        }
+
+        public void OnDisconnected(ConnectionContext ctx, DisconnectReason reason)
+        {
+            if (ctx.Tag is not DunePeer<TApp> peer)
+            {
+                return;
+            }
+
+            server.Peers.Unregister(peer);
+            server.Sessions.LeaveSession(peer);
+            peer.OnTransportDisconnected();
+            if (!server._dispatcher.TryEnqueue(NetworkWorkItem<TApp>.CreateDisconnected(peer, reason)))
+            {
+                peer.FailPendingCorrelations();
+            }
+        }
+    }
+}

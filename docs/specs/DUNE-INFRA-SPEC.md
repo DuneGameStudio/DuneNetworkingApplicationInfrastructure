@@ -1,9 +1,9 @@
 # `DuneNetworkingInfrastructure` — Architectural & Functional Specification
 
 **Document ID:** `DUNE-INFRA-SPEC`  
-**Version:** `2.1` (Off-I/O-Thread Zero-Copy `IPacketDispatcher` Engine)  
+**Version:** `1.0.0` (Off-I/O-Thread Zero-Copy `IPacketDispatcher` Engine)  
 **Target Framework:** `net11.0` (C# 15, 64-bit only, NativeAOT-compatible)  
-**Layer:** Layer 2 — Multi-Threaded `IPacket` Runtime Built on `DuneNetworking`
+**Scope:** Multi-Threaded `IPacket` Runtime Built on `DuneNetworking`
 
 ---
 
@@ -320,8 +320,8 @@ public interface IPacketDispatcher<TApp>
 ```
 
 - **Built-In Implementations (Optional Conveniences):**
-  1. **`ShardedWorkerDispatcher<TApp> : IPacketDispatcher<TApp>, IAsyncDisposable`:**
-     - Spawns `workerCount` dedicated foreground/background threads (default `Environment.ProcessorCount`), each owning a lock-free/bounded `Channel<NetworkWorkItem<TApp>>` (or MPSC ring queue).
+  1. **`ShardedWorkerDispatcher<TApp> : IPacketDispatcher<TApp>, IAsyncDisposable, IDisposable`:**
+     - Spawns `workerCount` dedicated background threads (default `Environment.ProcessorCount`), each owning a zero-allocation circular queue and `AutoResetEvent`.
      - `TryEnqueue` routes by `item.Peer.Handle.SlotIndex % _workers.Length`: **full multi-core concurrency across connections, strict sequential `Connected → Packet* → Disconnected` ordering per connection, 0 execution on I/O threads**.
      - Single clean worker-loop exception boundary around `item.Execute()` invoking `OnHandlerException` (+ `HandlerExceptionPolicy`: `Continue` or `DisconnectPeer`).
      - `DisposeAsync()` completes queues, drains or calls `Discard()` on unexecuted items so 100% of `FrameLease`s return to `PinnedSlabPool`.
@@ -363,7 +363,7 @@ public interface IPacketCipher : IDisposable
 ```
 
 - **Built-In `AesGcmPacketCipher`:**
-  - Uses `new AesGcm(key, AesGcm.TagByteSizes.MaxSize)` (`16`-byte tag, avoiding obsolete `SYSLIB0053`, `OverheadBytes = 16`, `0` wire nonce bytes).
+  - Uses dedicated `_encryptGcm` and `_decryptGcm` instances (`new AesGcm(key, TagSizeBytes)`, `16`-byte tag, avoiding obsolete `SYSLIB0053`, `OverheadBytes = 16`, `0` wire nonce bytes) for lock-free full-duplex safety across OpenSSL/CNG/CryptoKit.
   - Requires a **per-connection unique `(key, 12-byte salt)`** (never reuse the same `(key, salt)` across connections or reconnects!).
   - Stack-allocates a 12-byte directional nonce (`[4B DirectionPrefix XOR Salt][8B LE Sequence XOR Salt]`) and 12-byte AAD (`[4B LE PlaintextLength][8B LE Sequence]`), authenticating frame length and stream order.
   - `TryDecryptInPlace` isolates `AesGcm.Decrypt` in a single `catch (CryptographicException)` → returns `false` (mandatory BCL boundary; Layer 2 **always** disconnects on `DecryptFailed` because implicit sequence counters cannot continue after a corrupted frame).
@@ -444,7 +444,7 @@ public enum CorrelationFailure : byte
   - Pre-check before insert: if `_pending.Count >= MaxPendingRequestsPerPeer` → returns immediately with `CorrelationFailure.QueueFull`.
   - Competing settlement paths: (1) Matching response (`TypeMismatch` if wrong response type), (2) Synchronous send failure (`SendFailed`), (3) Shared timeout sweep (`TimedOut`), (4) Peer disconnect (`ConnectionLost`), (5) Caller cancellation (`Cancelled`).
 - **Cancellation-Safe Zero-Allocation `ValueTask` Pooling:**
-  - `PendingRequestNode<TResponse>` wraps `ManualResetValueTaskSourceCore<CorrelationResult<TResponse>>` (`RunContinuationsAsynchronously = true`) and returns to a bounded per-type `ConcurrentStack` inside `GetResult(short token)` **only when `!hasCt || _ctr.Unregister()`** (eliminating any race with a concurrently firing `CancellationToken` callback on a recycled node!).
+  - `PendingRequestNode<TResponse>` wraps `ManualResetValueTaskSourceCore<CorrelationResult<TResponse>>` (`RunContinuationsAsynchronously = true`), backed by an open-addressed power-of-2 table (backward-shift deletion) and fixed per-type node pool, returning to the pool inside `GetResult(short token)` **only when `!hasCt || _ctr.Unregister()`** (eliminating any race with a concurrently firing `CancellationToken` callback on a recycled node!).
 
 ---
 

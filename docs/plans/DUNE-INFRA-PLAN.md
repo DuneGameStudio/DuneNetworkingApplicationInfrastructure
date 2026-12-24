@@ -1,7 +1,7 @@
 # `DuneNetworkingInfrastructure` — Modular Implementation & Verification Plan
 
 **Document ID:** `DUNE-INFRA-PLAN`  
-**Version:** `2.1`  
+**Version:** `1.0.0`  
 **Companion Spec:** [DUNE-INFRA-SPEC.md](../specs/DUNE-INFRA-SPEC.md)  
 **Underlying Layer 1 Plan:** [DUNE-NET-PLAN.md](../../../DuneNetworking/docs/plans/DUNE-NET-PLAN.md)  
 **Target Solution:** [DuneNetworkingApplicationInfrastructure.sln](../../DuneNetworkingApplicationInfrastructure.sln)  
@@ -203,9 +203,9 @@ flowchart LR
 
 ---
 
-### Phase 5 — End-to-End Zero-Allocation Gate, Multi-Core Stress & Demo Readiness
+### Phase 5 — End-to-End Zero-Allocation Gate, Multi-Core Stress & NativeAOT
 
-**Goal:** Prove full-stack performance (`Layer 1 + Layer 2 + Encryption + IPacketDispatcher + Correlation`) and prepare to rebuild `DuneNetworkingApplicationDemo` on the finished libraries.
+**Goal:** Prove full-stack performance (`DuneNetworking + DuneNetworkingInfrastructure + Encryption + IPacketDispatcher + Correlation`).
 
 1. **Full-Stack Zero-Allocation Gate (`EndToEndZeroAllocationTests.cs`):**
    - Run `DuneServer<TestApp>` + `DuneClient<TestApp>` with `AesGcmPacketCipher` and `ShardedWorkerDispatcher` enabled.
@@ -215,5 +215,3 @@ flowchart LR
 3. **NativeAOT Publish Smoke Gate & BenchmarkDotNet Suite (`PacketRoundTripBenchmarks.cs`):**
    - Verify `dotnet publish /p:PublishAot=true` compiles both `DuneNetworking` and `DuneNetworkingInfrastructure` with `0` AOT/trimming warnings.
    - Measure end-to-end single-peer round-trip latency and multi-peer packets/sec (plaintext vs `AesGcmPacketCipher`, `ShardedWorkerDispatcher` vs `ManualPumpDispatcher`).
-4. **Follow-Up Step (`DuneNetworkingApplicationDemo`):**
-   - Once both libraries pass Phase 5, wipe legacy `DuneNetworkingApplicationDemo` sources and rebuild the clean reference `DemoPackets` / `DemoServer` / `DemoClient` showcasing the 3-step `IPacket` + `IPacketDispatcher` workflow.

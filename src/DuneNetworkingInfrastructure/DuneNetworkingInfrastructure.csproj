@@ -1,0 +1,15 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <IsAotCompatible>true</IsAotCompatible>
+    <GenerateDocumentationFile>true</GenerateDocumentationFile>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <ProjectReference Include="..\..\..\DuneNetworking\src\DuneNetworking\DuneNetworking.csproj" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <InternalsVisibleTo Include="DuneNetworkingInfrastructure.Tests" />
+    <InternalsVisibleTo Include="DuneNetworkingInfrastructure.Benchmarks" />
+  </ItemGroup>
+</Project>
