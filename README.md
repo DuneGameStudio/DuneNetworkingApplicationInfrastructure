@@ -1,6 +1,7 @@
 # DuneNetworkingInfrastructure
 
 [![Version](https://img.shields.io/badge/version-1.0.0-blue.svg)](#)
+[![License: MIT](https://img.shields.io/badge/license-MIT-green.svg)](LICENSE)
 [![.NET](https://img.shields.io/badge/.NET-11.0-512BD4.svg)](https://dotnet.microsoft.com/)
 [![C#](https://img.shields.io/badge/C%23-15-239120.svg)](#)
 [![NativeAOT](https://img.shields.io/badge/NativeAOT-compatible-brightgreen.svg)](#)
@@ -197,3 +198,7 @@ room.Broadcast(new PingPacket { Ticks = Environment.TickCount64 });
 
 - [Architectural & Functional Specification](docs/specs/DUNE-INFRA-SPEC.md)
 - [Implementation & Verification Plan](docs/plans/DUNE-INFRA-PLAN.md)
+
+## License
+
+Licensed under the [MIT License](LICENSE) — free to use, modify, and distribute (including commercially) as long as the copyright notice (`Abdulrahman Hashem, Dune Game Studio`) and license text are included.
