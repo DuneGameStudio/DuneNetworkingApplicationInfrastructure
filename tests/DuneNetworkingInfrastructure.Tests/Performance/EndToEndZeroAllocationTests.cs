@@ -288,7 +288,7 @@ public sealed class EndToEndZeroAllocationTests
         Assert.True(bytesPerCorrelatedRoundTrip < 64.0, $"Expected < 64 B/op process-wide, got {bytesPerCorrelatedRoundTrip:F2} B/op.");
 
         await client.DisconnectAsync();
-        await server.StopAsync();
+        await server.StopAsync(TestContext.Current.CancellationToken);
     }
 
     [Fact]
@@ -369,7 +369,7 @@ public sealed class EndToEndZeroAllocationTests
         }
 
         await Task.WhenAll(tasks);
-        await server.StopAsync();
+        await server.StopAsync(TestContext.Current.CancellationToken);
 
         Assert.Equal(0, serverApp.HandlerExceptions);
         Assert.Equal(0, server.ActivePeerCount);

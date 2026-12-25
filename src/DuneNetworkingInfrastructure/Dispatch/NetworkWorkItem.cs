@@ -86,7 +86,10 @@ public struct NetworkWorkItem<TApp>
     /// <summary>Gets the peer associated with this event.</summary>
     public readonly DunePeer<TApp> Peer => _peer!;
 
-    /// <summary>Gets the packet identifier when <see cref="Kind"/> is <see cref="NetworkWorkKind.Packet"/>.</summary>
+    /// <summary>
+    /// Gets the packet identifier when <see cref="Kind"/> is <see cref="NetworkWorkKind.Packet"/>
+    /// or <see cref="NetworkWorkKind.PacketBatch"/> (<c>0xFFFF</c>).
+    /// </summary>
     public readonly ushort PacketId => _packetId;
 
     /// <summary>Gets the disconnect reason when <see cref="Kind"/> is <see cref="NetworkWorkKind.Disconnected"/>.</summary>
@@ -170,6 +173,7 @@ public struct NetworkWorkItem<TApp>
                 continue;
             }
 
+            bool ok;
             if (entry.IsCorrelated)
             {
                 if (subLen < 6)
@@ -180,12 +184,17 @@ public struct NetworkWorkItem<TApp>
 
                 int wireCorrelationId = BinaryPrimitives.ReadInt32LittleEndian(subFrame.Slice(2, 4));
                 ReadOnlySpan<byte> body = subLen > 6 ? subFrame.Slice(6, subLen - 6) : ReadOnlySpan<byte>.Empty;
-                entry.Trampoline!(peer, body, wireCorrelationId);
+                ok = entry.Trampoline!(peer, body, wireCorrelationId);
             }
             else
             {
                 ReadOnlySpan<byte> body = subLen > 2 ? subFrame.Slice(2, subLen - 2) : ReadOnlySpan<byte>.Empty;
-                entry.Trampoline!(peer, body, 0);
+                ok = entry.Trampoline!(peer, body, 0);
+            }
+
+            if ((!ok && _disconnectOnInvalidInbound) || peer.IsDisconnectRequested || !peer.IsConnected)
+            {
+                return;
             }
         }
 

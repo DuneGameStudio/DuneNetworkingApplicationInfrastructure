@@ -163,7 +163,7 @@ public sealed class EncryptionUpgradeTests
         }
 
         await client.DisconnectAsync();
-        await server.StopAsync();
+        await server.StopAsync(TestContext.Current.CancellationToken);
     }
 
     [Fact]
@@ -208,7 +208,7 @@ public sealed class EncryptionUpgradeTests
         Assert.Equal(UdpDisconnectReason.ProtocolError, reason);
         Assert.Contains(drops, d => d.Direction == PacketDirection.Inbound && d.Reason == PacketDropReason.DecryptFailed);
 
-        await server.StopAsync();
+        await server.StopAsync(TestContext.Current.CancellationToken);
     }
 
     private struct PushNoticePacket : IPacketData<PushNoticePacket>
@@ -359,7 +359,7 @@ public sealed class EncryptionUpgradeTests
         }
 
         Assert.True(encryptedAfter > 0, $"Expected encrypted frames after upgrade (before={plaintextBefore}, after={encryptedAfter}).");
-        await server.StopAsync();
+        await server.StopAsync(TestContext.Current.CancellationToken);
     }
 
     internal static ulong PerformOneRttHandshake(Socket raw, EndPoint target)

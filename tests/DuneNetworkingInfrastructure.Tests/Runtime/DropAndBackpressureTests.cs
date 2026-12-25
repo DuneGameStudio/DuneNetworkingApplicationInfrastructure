@@ -100,7 +100,7 @@ public sealed class DropAndBackpressureTests
         Assert.Contains(drops, d => d.Reason == PacketDropReason.DeserializeFailed && d.PacketId == FailingReadPacket.PacketId);
         Assert.Contains(handlerExceptions, e => e.PacketId == ThrowingPacket.PacketId && e.Ex is InvalidOperationException);
 
-        await server.StopAsync();
+        await server.StopAsync(TestContext.Current.CancellationToken);
     }
 
     [Fact]
@@ -139,7 +139,7 @@ public sealed class DropAndBackpressureTests
         Assert.Equal(PacketDropReason.DispatcherRejected, drop.Reason);
         Assert.Equal(ThrowingPacket.PacketId, drop.PacketId);
 
-        await server.StopAsync();
+        await server.StopAsync(TestContext.Current.CancellationToken);
     }
 
     private static void SendData(Socket raw, EndPoint target, ulong sessionId, uint seq, ReadOnlySpan<byte> payload)

@@ -23,6 +23,7 @@ public sealed class DuneServer<TApp> : IAsyncDisposable, IDisposable
     private readonly Lock _lifecycleLock = new();
     private UdpServerListener? _listener;
     private Timer? _correlationSweepTimer;
+    private Task? _stopCoreTask;
     private int _isSweeping;
     private bool _started;
     private bool _stopped;
@@ -42,9 +43,9 @@ public sealed class DuneServer<TApp> : IAsyncDisposable, IDisposable
         _dispatcher = dispatcher;
         _options = options ?? new DuneServerOptions<TApp>();
 
-        if (_options.MaxPendingRequestsPerPeer < 1)
+        if (_options.MaxPendingRequestsPerPeer is < 1 or > 1_048_576)
         {
-            throw new ArgumentOutOfRangeException(nameof(options), "MaxPendingRequestsPerPeer must be at least 1.");
+            throw new ArgumentOutOfRangeException(nameof(options), "MaxPendingRequestsPerPeer must be between 1 and 1,048,576.");
         }
 
         if (_options.MaxConsecutiveSendDrops < 0)
@@ -117,17 +118,24 @@ public sealed class DuneServer<TApp> : IAsyncDisposable, IDisposable
         Peers.Broadcast(in packet, exclude, deliveryMode ?? _options.DefaultDeliveryMode);
 
     /// <summary>Stops listening, disconnects active peers, stops timers, and awaits clean transport drain.</summary>
-    public async Task StopAsync()
+    public Task StopAsync(CancellationToken cancellationToken = default)
+    {
+        Task core;
+        using (_lifecycleLock.EnterScope())
+        {
+            _stopped = true;
+            _stopCoreTask ??= StopCoreAsync();
+            core = _stopCoreTask;
+        }
+
+        return cancellationToken.CanBeCanceled ? core.WaitAsync(cancellationToken) : core;
+    }
+
+    private async Task StopCoreAsync()
     {
         Timer? timer;
         using (_lifecycleLock.EnterScope())
         {
-            if (_stopped)
-            {
-                return;
-            }
-
-            _stopped = true;
             timer = _correlationSweepTimer;
             _correlationSweepTimer = null;
         }
@@ -219,9 +227,9 @@ public sealed class DuneServer<TApp> : IAsyncDisposable, IDisposable
                 return;
             }
 
+            peer.OnTransportDisconnected();
             server.Peers.Unregister(peer);
             server.Sessions.LeaveSession(peer);
-            peer.OnTransportDisconnected();
             if (!server._dispatcher.TryEnqueue(NetworkWorkItem<TApp>.CreateDisconnected(peer, reason)))
             {
                 peer.FailPendingCorrelations();

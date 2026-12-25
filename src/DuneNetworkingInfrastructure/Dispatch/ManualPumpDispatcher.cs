@@ -1,18 +1,22 @@
-using System.Collections.Concurrent;
-
 namespace DuneNetworkingInfrastructure.Dispatch;
 
 /// <summary>
-/// Lock-free pull-based dispatcher for game loops and tick-driven applications.
+/// Pull-based zero-allocation dispatcher for game loops and tick-driven applications.
 /// I/O threads enqueue work items; the application drains and executes them on its own thread via <see cref="Pump"/>.
+/// Synchronized against <see cref="Dispose"/> so rejected items always return <see langword="false"/> cleanly.
 /// </summary>
 /// <typeparam name="TApp">Application state/context type.</typeparam>
 public sealed class ManualPumpDispatcher<TApp> : IPacketDispatcher<TApp>, IDisposable
 {
-    private readonly ConcurrentQueue<NetworkWorkItem<TApp>> _queue = new();
+    private const int DefaultInitialCapacity = 256;
+
+    private readonly Lock _lock = new();
     private readonly int _maxQueuedItems;
-    private int _queuedCount;
-    private int _disposed;
+    private NetworkWorkItem<TApp>[] _buffer;
+    private int _head;
+    private int _tail;
+    private int _count;
+    private bool _disposed;
 
     /// <summary>Initializes a new <see cref="ManualPumpDispatcher{TApp}"/>.</summary>
     /// <param name="maxQueuedItems">Optional upper cap on queued items (0 = unbounded).</param>
@@ -24,41 +28,38 @@ public sealed class ManualPumpDispatcher<TApp> : IPacketDispatcher<TApp>, IDispo
         }
 
         _maxQueuedItems = maxQueuedItems;
+        int initialCapacity = maxQueuedItems > 0 ? Math.Min(maxQueuedItems, DefaultInitialCapacity) : DefaultInitialCapacity;
+        _buffer = new NetworkWorkItem<TApp>[initialCapacity];
     }
 
-    /// <summary>Gets the approximate number of items waiting in the queue.</summary>
-    public int PendingCount => Volatile.Read(ref _queuedCount);
+    /// <summary>Gets the number of items waiting in the queue.</summary>
+    public int PendingCount => Volatile.Read(ref _count);
 
     /// <inheritdoc />
     public bool TryEnqueue(NetworkWorkItem<TApp> item)
     {
-        if (Volatile.Read(ref _disposed) != 0)
+        using (_lock.EnterScope())
         {
-            return false;
-        }
-
-        if (_maxQueuedItems > 0)
-        {
-            int count = Interlocked.Increment(ref _queuedCount);
-            if (count > _maxQueuedItems)
+            if (_disposed)
             {
-                Interlocked.Decrement(ref _queuedCount);
                 return false;
             }
-        }
-        else
-        {
-            Interlocked.Increment(ref _queuedCount);
-        }
 
-        _queue.Enqueue(item);
+            if (_count == _buffer.Length)
+            {
+                if (_maxQueuedItems > 0 && _buffer.Length >= _maxQueuedItems)
+                {
+                    return false;
+                }
 
-        if (Volatile.Read(ref _disposed) != 0)
-        {
-            DiscardAll();
+                GrowLocked();
+            }
+
+            _buffer[_tail] = item;
+            _tail = (_tail + 1) == _buffer.Length ? 0 : _tail + 1;
+            Volatile.Write(ref _count, _count + 1);
+            return true;
         }
-
-        return true;
     }
 
     /// <summary>
@@ -73,9 +74,22 @@ public sealed class ManualPumpDispatcher<TApp> : IPacketDispatcher<TApp>, IDispo
         }
 
         int processed = 0;
-        while (processed < maxItems && _queue.TryDequeue(out NetworkWorkItem<TApp> item))
+        while (processed < maxItems)
         {
-            Interlocked.Decrement(ref _queuedCount);
+            NetworkWorkItem<TApp> item;
+            using (_lock.EnterScope())
+            {
+                if (_count == 0)
+                {
+                    break;
+                }
+
+                item = _buffer[_head];
+                _buffer[_head] = default;
+                _head = (_head + 1) == _buffer.Length ? 0 : _head + 1;
+                Volatile.Write(ref _count, _count - 1);
+            }
+
             processed++;
             item.Execute();
         }
@@ -86,16 +100,60 @@ public sealed class ManualPumpDispatcher<TApp> : IPacketDispatcher<TApp>, IDispo
     /// <summary>Discards all remaining queued items and releases their underlying leases.</summary>
     public void Dispose()
     {
-        Interlocked.Exchange(ref _disposed, 1);
-        DiscardAll();
+        NetworkWorkItem<TApp>[]? toDiscard = null;
+        int discardCount = 0;
+
+        using (_lock.EnterScope())
+        {
+            _disposed = true;
+            if (_count > 0)
+            {
+                toDiscard = new NetworkWorkItem<TApp>[_count];
+                for (int i = 0; i < _count; i++)
+                {
+                    int idx = (_head + i) % _buffer.Length;
+                    toDiscard[i] = _buffer[idx];
+                    _buffer[idx] = default;
+                }
+
+                discardCount = _count;
+                _head = 0;
+                _tail = 0;
+                Volatile.Write(ref _count, 0);
+            }
+        }
+
+        if (toDiscard is not null)
+        {
+            for (int i = 0; i < discardCount; i++)
+            {
+                toDiscard[i].Discard();
+            }
+        }
     }
 
-    private void DiscardAll()
+    private void GrowLocked()
     {
-        while (_queue.TryDequeue(out NetworkWorkItem<TApp> item))
+        int newCapacity = _buffer.Length >= (int.MaxValue / 2) ? int.MaxValue : _buffer.Length * 2;
+        if (_maxQueuedItems > 0 && newCapacity > _maxQueuedItems)
         {
-            Interlocked.Decrement(ref _queuedCount);
-            item.Discard();
+            newCapacity = _maxQueuedItems;
         }
+
+        var grown = new NetworkWorkItem<TApp>[newCapacity];
+        if (_head < _tail)
+        {
+            Array.Copy(_buffer, _head, grown, 0, _count);
+        }
+        else
+        {
+            int firstSegment = _buffer.Length - _head;
+            Array.Copy(_buffer, _head, grown, 0, firstSegment);
+            Array.Copy(_buffer, 0, grown, firstSegment, _tail);
+        }
+
+        _buffer = grown;
+        _head = 0;
+        _tail = _count;
     }
 }

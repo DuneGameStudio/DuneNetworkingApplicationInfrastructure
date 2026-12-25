@@ -28,6 +28,7 @@ public sealed class DuneClient<TApp> : IAsyncDisposable, IDisposable
     private ClientConnectionState _state = ClientConnectionState.Disconnected;
     private ReconnectRun? _reconnectRun;
     private TaskCompletionSource? _disconnectTcs;
+    private Task? _disposeCoreTask;
     private bool _deliberateDisconnect;
     private bool _disposed;
     private int _isSweeping;
@@ -49,9 +50,9 @@ public sealed class DuneClient<TApp> : IAsyncDisposable, IDisposable
         _dispatcher = dispatcher;
         _options = options;
 
-        if (_options.MaxPendingRequestsPerPeer < 1)
+        if (_options.MaxPendingRequestsPerPeer is < 1 or > 1_048_576)
         {
-            throw new ArgumentOutOfRangeException(nameof(options), "MaxPendingRequestsPerPeer must be at least 1.");
+            throw new ArgumentOutOfRangeException(nameof(options), "MaxPendingRequestsPerPeer must be between 1 and 1,048,576.");
         }
 
         if (_options.MaxConsecutiveSendDrops < 0)
@@ -285,18 +286,25 @@ public sealed class DuneClient<TApp> : IAsyncDisposable, IDisposable
     }
 
     /// <inheritdoc />
-    public async ValueTask DisposeAsync()
+    public ValueTask DisposeAsync()
+    {
+        Task core;
+        using (_stateLock.EnterScope())
+        {
+            _disposeCoreTask ??= DisposeCoreAsync();
+            core = _disposeCoreTask;
+        }
+
+        return new ValueTask(core);
+    }
+
+    private async Task DisposeCoreAsync()
     {
         ReconnectRun? reconnectRun;
         bool stateChanged = false;
 
         using (_stateLock.EnterScope())
         {
-            if (_disposed)
-            {
-                return;
-            }
-
             _disposed = true;
             _deliberateDisconnect = true;
             reconnectRun = _reconnectRun;
@@ -553,6 +561,7 @@ public sealed class DuneClient<TApp> : IAsyncDisposable, IDisposable
 
             ClientConnectionState? nextStateToNotify = null;
             TaskCompletionSource? disconnectTcs = null;
+            ReconnectRun? pendingReconnectRun = null;
 
             using (client._stateLock.EnterScope())
             {
@@ -577,9 +586,8 @@ public sealed class DuneClient<TApp> : IAsyncDisposable, IDisposable
                         client.SetStateLocked(ClientConnectionState.Reconnecting);
                         nextStateToNotify = ClientConnectionState.Reconnecting;
 
-                        var newRun = new ReconnectRun(new CancellationTokenSource());
-                        client._reconnectRun = newRun;
-                        newRun.LoopTask = Task.Run(() => client.RunReconnectLoopAsync(newRun), CancellationToken.None);
+                        pendingReconnectRun = new ReconnectRun(new CancellationTokenSource());
+                        client._reconnectRun = pendingReconnectRun;
                     }
                     else if (client._state != ClientConnectionState.Disconnected)
                     {
@@ -596,9 +604,38 @@ public sealed class DuneClient<TApp> : IAsyncDisposable, IDisposable
 
             disconnectTcs?.TrySetResult();
 
+            // Publish Reconnecting BEFORE launching the reconnect task so OnStateChanged(Reconnecting)
+            // always happens-before OnStateChanged(Connected) even when InitialDelay == TimeSpan.Zero.
             if (nextStateToNotify.HasValue)
             {
                 client._options.OnStateChanged?.Invoke(nextStateToNotify.Value);
+            }
+
+            if (pendingReconnectRun is not null)
+            {
+                bool shouldStart = false;
+                bool shouldDisposeAborted = false;
+                using (client._stateLock.EnterScope())
+                {
+                    if (!client._disposed &&
+                        !client._deliberateDisconnect &&
+                        ReferenceEquals(client._reconnectRun, pendingReconnectRun))
+                    {
+                        pendingReconnectRun.LoopTask = Task.Run(
+                            () => client.RunReconnectLoopAsync(pendingReconnectRun),
+                            CancellationToken.None);
+                        shouldStart = true;
+                    }
+                    else if (!pendingReconnectRun.ClaimedByTeardown)
+                    {
+                        shouldDisposeAborted = true;
+                    }
+                }
+
+                if (!shouldStart && shouldDisposeAborted)
+                {
+                    pendingReconnectRun.Cts.Dispose();
+                }
             }
         }
     }

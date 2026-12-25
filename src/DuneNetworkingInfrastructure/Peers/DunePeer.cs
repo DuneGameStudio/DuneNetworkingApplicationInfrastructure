@@ -38,6 +38,7 @@ public sealed class DunePeer<TApp>
     private PeerSession<TApp>? _currentSession;
     private int _consecutiveSendDrops;
     private int _isConnected;
+    private int _disconnectRequested;
 
     internal DunePeer(
         UdpNetworkHost? host,
@@ -94,6 +95,8 @@ public sealed class DunePeer<TApp>
 
     /// <summary>Gets a value indicating whether the underlying UDP session is still active.</summary>
     public bool IsConnected => Volatile.Read(ref _isConnected) != 0;
+
+    internal bool IsDisconnectRequested => Volatile.Read(ref _disconnectRequested) != 0;
 
     /// <summary>Gets a value indicating whether an <see cref="IPacketCipher"/> is currently active on this peer.</summary>
     public bool IsEncrypted => Volatile.Read(ref _cipherState) == CipherActive;
@@ -267,6 +270,8 @@ public sealed class DunePeer<TApp>
     /// Server-side atomic handshake upgrade: enables inbound decryption BEFORE sending <paramref name="response"/>
     /// in plaintext, and activates outbound encryption atomically under the per-peer send lock so no concurrent
     /// send can leak plaintext after the upgrade response or use a rolled-back cipher on send failure.
+    /// Ownership of <paramref name="cipher"/> transfers to this peer if and only if <see cref="UdpSendStatus.Sent"/>
+    /// is returned; on any other status or exception the peer rolls back and leaves disposal to the caller.
     /// </summary>
     public UdpSendStatus ReplyAndEnableEncryption<TRequest, TResponse>(
         in TRequest request,
@@ -279,50 +284,50 @@ public sealed class DunePeer<TApp>
         ArgumentNullException.ThrowIfNull(cipher);
 
         int wireCorrelationId = (request.CorrelationId & RequestCorrelator.IdMask) | RequestCorrelator.ReplyBit;
-        UdpSendStatus status;
-        bool serializeFailed;
-        bool encryptFailed;
+        UdpSendStatus status = UdpSendStatus.Closed;
+        bool serializeFailed = false;
+        bool encryptFailed = false;
         bool disposeCipherOutsideLock = false;
 
         using (_sendLock.EnterScope())
         {
-            if (_host is null || !IsConnected)
-            {
-                status = UdpSendStatus.Closed;
-                serializeFailed = false;
-                encryptFailed = false;
-            }
-            else
+            if (_host is not null && IsConnected)
             {
                 if (Interlocked.CompareExchange(ref _cipherState, CipherActivating, CipherNone) != CipherNone)
                 {
                     throw new InvalidOperationException("Encryption is already active, activating, or the peer is disposed.");
                 }
 
-                Volatile.Write(ref _inboundCipher, cipher);
-
                 int reserveBytes = ComputeReserveBytes(headerBytes: 6, response.GetMaxByteCount(), overheadBytes: 0);
                 var writer = new CorrelatedFrameWriter<TResponse>(in response, wireCorrelationId, activeCipher: null);
-                status = _host.TrySend(Handle, reserveBytes, ref writer, deliveryMode ?? _defaultDeliveryMode);
-                serializeFailed = writer.SerializeFailed;
-                encryptFailed = writer.EncryptFailed;
+                bool completed = false;
+                Volatile.Write(ref _inboundCipher, cipher);
 
-                if (status == UdpSendStatus.Sent)
+                try
                 {
-                    Volatile.Write(ref _outboundCipher, cipher);
-                    if (Interlocked.CompareExchange(ref _cipherState, CipherActive, CipherActivating) != CipherActivating)
-                    {
-                        Volatile.Write(ref _inboundCipher, null);
-                        Volatile.Write(ref _outboundCipher, null);
-                        disposeCipherOutsideLock = true;
-                    }
+                    status = _host.TrySend(Handle, reserveBytes, ref writer, deliveryMode ?? _defaultDeliveryMode);
+                    serializeFailed = writer.SerializeFailed;
+                    encryptFailed = writer.EncryptFailed;
+                    completed = true;
                 }
-                else
+                finally
                 {
-                    Volatile.Write(ref _inboundCipher, null);
-                    if (Interlocked.CompareExchange(ref _cipherState, CipherNone, CipherActivating) != CipherActivating)
+                    if (completed && status == UdpSendStatus.Sent)
                     {
-                        disposeCipherOutsideLock = true;
+                        Volatile.Write(ref _outboundCipher, cipher);
+                        if (Interlocked.CompareExchange(ref _cipherState, CipherActive, CipherActivating) != CipherActivating)
+                        {
+                            // Disconnect raced after the upgrade reply was sent; ownership transferred, so dispose here.
+                            Volatile.Write(ref _inboundCipher, null);
+                            Volatile.Write(ref _outboundCipher, null);
+                            disposeCipherOutsideLock = true;
+                        }
+                    }
+                    else
+                    {
+                        // Send failed or writer threw; ownership remains with caller, roll back cipher state cleanly.
+                        Volatile.Write(ref _inboundCipher, null);
+                        Interlocked.CompareExchange(ref _cipherState, CipherNone, CipherActivating);
                     }
                 }
             }
@@ -337,17 +342,18 @@ public sealed class DunePeer<TApp>
         return status;
     }
 
-    /// <summary>Client-side (or symmetric barrier) one-time encryption activation on a plaintext session.</summary>
+    /// <summary>
+    /// Client-side (or symmetric barrier) one-time encryption activation on a plaintext session.
+    /// Ownership of <paramref name="cipher"/> transfers to this peer if and only if <see langword="true"/> is returned;
+    /// when <see langword="false"/> is returned the caller retains ownership.
+    /// </summary>
     public bool EnableEncryption(IPacketCipher cipher)
     {
         ArgumentNullException.ThrowIfNull(cipher);
 
-        bool disposeCipherOutsideLock = false;
-        bool activated;
-
         using (_sendLock.EnterScope())
         {
-            if (!IsConnected)
+            if (!IsConnected || IsDisconnectRequested)
             {
                 return false;
             }
@@ -364,21 +370,11 @@ public sealed class DunePeer<TApp>
             {
                 Volatile.Write(ref _inboundCipher, null);
                 Volatile.Write(ref _outboundCipher, null);
-                disposeCipherOutsideLock = true;
-                activated = false;
+                return false;
             }
-            else
-            {
-                activated = true;
-            }
-        }
 
-        if (disposeCipherOutsideLock)
-        {
-            cipher.Dispose();
+            return true;
         }
-
-        return activated;
     }
 
     /// <summary>Sends a correlated request and returns a pooled <see cref="ValueTask{TResult}"/>.</summary>
@@ -465,6 +461,7 @@ public sealed class DunePeer<TApp>
     /// <summary>Disconnects this UDP session (best-effort close notification).</summary>
     public bool Disconnect(UdpDisconnectReason reason = UdpDisconnectReason.LocalDisconnect)
     {
+        Volatile.Write(ref _disconnectRequested, 1);
         if (_host is null || !IsConnected)
         {
             return false;

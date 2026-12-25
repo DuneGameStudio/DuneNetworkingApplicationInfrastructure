@@ -47,7 +47,7 @@ flowchart TD
     Runtime["Runtime Module\nDuneServer<TApp>, DuneClient<TApp>, ReconnectPolicy"]
     Dispatch["Dispatch Module\nIPacketDispatcher<TApp>, NetworkWorkItem<TApp>\nShardedWorkerDispatcher, ManualPumpDispatcher"]
     Peers["Peers & Sessions Module\nDunePeer<TApp>, PeerTable<TApp>, SessionManager<TApp>"]
-    Corr["Correlation Module\nICorrelatedPacket, RequestCorrelator, TimeoutSweeper"]
+    Corr["Correlation Module\nICorrelatedPacket, RequestCorrelator, Sweep Timer"]
     Packets["Packets Module\nIPacket, PacketRegistry<TApp>, PacketReader / PacketWriter"]
     Security["Security Module\nIPacketCipher, AesGcmPacketCipher, XorPacketCipher"]
     L1["Layer 1: DuneNetworking\nNetworkHost (IFrameWriter / ITransportCallbacks / FrameLease)"]
@@ -495,7 +495,7 @@ public enum HandlerExceptionPolicy : byte
   - `Action<DunePeer<TApp>, DisconnectReason>? OnPeerDisconnected`
   - `Action<PacketDropInfo>? OnPacketDropped`
 - `Broadcast<TPacket>(in TPacket packet, ConnectionHandle exclude = default)` iterates `0 .. HighWaterSlotIndex` in `PeerTable<TApp>` with **0 allocations**.
-- `StopAsync()` / `DisposeAsync()` stops accepting, fails pending correlated requests, disconnects all peers, stops sweep timer, and awaits `NetworkHost.ShutdownAsync()`.
+- `StopAsync()` / `DisposeAsync()` stops accepting, disconnects all peers (failing pending correlated requests when disconnected items execute or are discarded), stops sweep timer, and awaits `NetworkHost.ShutdownAsync()`.
 
 #### 4.6.3 `DuneClient<TApp>` & Hardened `ReconnectPolicy`
 - **States (`ClientConnectionState`):** `Disconnected`, `Connecting`, `Connected`, `Reconnecting`, `FailedInitial`, `FailedRetriesExhausted`, `Disposed`.

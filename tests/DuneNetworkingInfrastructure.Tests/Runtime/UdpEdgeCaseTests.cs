@@ -185,7 +185,7 @@ public sealed class UdpEdgeCaseTests
         await WaitUntilAsync(() => validReceived.Count == 2 && Volatile.Read(ref decryptDrops) == 10);
         Assert.Equal(1, server.ActivePeerCount);
         Assert.Equal([100, 200], validReceived.ToArray());
-        await server.StopAsync();
+        await server.StopAsync(TestContext.Current.CancellationToken);
     }
 
     [Fact]
@@ -376,8 +376,8 @@ public sealed class UdpEdgeCaseTests
             b.TryAdd(new BlobMsg { Length = 1_179 })));
 
         // Verify idempotent StopAsync.
-        await server.StopAsync();
-        await server.StopAsync();
+        await server.StopAsync(TestContext.Current.CancellationToken);
+        await server.StopAsync(TestContext.Current.CancellationToken);
         Assert.False(server.IsRunning);
         Assert.True(gotCount >= 1);
     }
@@ -440,7 +440,7 @@ public sealed class UdpEdgeCaseTests
             new SimpleReq { Value = 5 },
             TimeSpan.FromSeconds(10),
             cancellationToken: ct);
-        await server.StopAsync();
+        await server.StopAsync(TestContext.Current.CancellationToken);
 
         CorrelationResult<SimpleResp> res = await pending;
         Assert.Equal(CorrelationFailure.ConnectionLost, res.Failure);

@@ -293,7 +293,7 @@ public sealed class DuneServerClientIntegrationTests
         Assert.Equal(UdpDisconnectReason.RemoteClosed, c2Reason);
 
         await client1.DisconnectAsync();
-        await server.StopAsync();
+        await server.StopAsync(TestContext.Current.CancellationToken);
 
         Assert.Equal(0, serverApp.NonWorkerThreadViolations);
         Assert.Equal(2, serverApp.ConnectedCount);

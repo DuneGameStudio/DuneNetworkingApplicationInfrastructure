@@ -68,6 +68,17 @@ public sealed class SessionManager<TApp>
             }
 
             PeerSession<TApp>? previous = peer.CurrentSession;
+            if (!peer.IsConnected)
+            {
+                if (previous is not null)
+                {
+                    previous.RemoveMember(peer);
+                    peer.SetCurrentSession(null);
+                }
+
+                return target;
+            }
+
             if (ReferenceEquals(previous, target))
             {
                 return target;

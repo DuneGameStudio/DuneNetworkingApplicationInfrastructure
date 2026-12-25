@@ -76,7 +76,8 @@ public sealed class DatagramAesGcmPacketCipher : IPacketCipher
     {
         if (Volatile.Read(ref _disposed) != 0 ||
             plaintextLength < 0 ||
-            buffer.Length < plaintextLength + TotalOverheadBytes)
+            buffer.Length < TotalOverheadBytes ||
+            plaintextLength > buffer.Length - TotalOverheadBytes)
         {
             ciphertextLength = 0;
             return false;

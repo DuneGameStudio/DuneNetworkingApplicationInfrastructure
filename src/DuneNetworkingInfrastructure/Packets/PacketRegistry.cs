@@ -4,7 +4,7 @@ using DuneNetworkingInfrastructure.Peers;
 
 namespace DuneNetworkingInfrastructure.Packets;
 
-internal delegate void PacketTrampoline<TApp>(DunePeer<TApp> peer, ReadOnlySpan<byte> body, int wireCorrelationId);
+internal delegate bool PacketTrampoline<TApp>(DunePeer<TApp> peer, ReadOnlySpan<byte> body, int wireCorrelationId);
 
 internal readonly record struct PacketDispatchEntry<TApp>(
     PacketTrampoline<TApp>? Trampoline,
@@ -36,10 +36,11 @@ public sealed class PacketRegistry<TApp>
             if (!TPacket.TryRead(ref reader, out TPacket packet))
             {
                 peer.ReportDeserializeFailed(TPacket.PacketId);
-                return;
+                return false;
             }
 
             packet.Execute(peer);
+            return true;
         });
         return this;
     }
@@ -55,10 +56,11 @@ public sealed class PacketRegistry<TApp>
             if (!TPacket.TryRead(ref reader, out TPacket packet))
             {
                 peer.ReportDeserializeFailed(TPacket.PacketId);
-                return;
+                return false;
             }
 
             handler(ref packet, peer);
+            return true;
         });
         return this;
     }
@@ -76,7 +78,7 @@ public sealed class PacketRegistry<TApp>
             if (!TPacket.TryRead(ref reader, out TPacket packet))
             {
                 peer.ReportDeserializeFailed(TPacket.PacketId);
-                return;
+                return false;
             }
 
             int cleanId = wireCorrelationId & RequestCorrelator.IdMask;
@@ -90,6 +92,8 @@ public sealed class PacketRegistry<TApp>
             {
                 packet.Execute(peer);
             }
+
+            return true;
         });
         return this;
     }
@@ -105,7 +109,7 @@ public sealed class PacketRegistry<TApp>
             if (!TPacket.TryRead(ref reader, out TPacket packet))
             {
                 peer.ReportDeserializeFailed(TPacket.PacketId);
-                return;
+                return false;
             }
 
             int cleanId = wireCorrelationId & RequestCorrelator.IdMask;
@@ -119,6 +123,8 @@ public sealed class PacketRegistry<TApp>
             {
                 handler(ref packet, peer);
             }
+
+            return true;
         });
         return this;
     }
@@ -133,12 +139,13 @@ public sealed class PacketRegistry<TApp>
             if (!TPacket.TryRead(ref reader, out TPacket packet))
             {
                 peer.ReportDeserializeFailed(TPacket.PacketId);
-                return;
+                return false;
             }
 
             int cleanId = wireCorrelationId & RequestCorrelator.IdMask;
             packet.CorrelationId = cleanId;
             peer.CompleteCorrelatedResponse(cleanId, in packet, TPacket.PacketId);
+            return true;
         });
         return this;
     }

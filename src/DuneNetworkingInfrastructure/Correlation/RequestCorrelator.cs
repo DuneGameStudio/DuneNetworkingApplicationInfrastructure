@@ -19,8 +19,8 @@ internal sealed class RequestCorrelator
 
     internal RequestCorrelator(int maxPending)
     {
-        _maxPending = Math.Max(1, maxPending);
-        int capacity = (int)BitOperations.RoundUpToPowerOf2((uint)Math.Max(8, _maxPending * 2));
+        _maxPending = Math.Clamp(maxPending, 1, 1_048_576);
+        int capacity = (int)BitOperations.RoundUpToPowerOf2((uint)Math.Max(8L, (long)_maxPending * 2L));
         _table = new PendingRequestEntry?[capacity];
         _tableMask = capacity - 1;
     }
@@ -295,6 +295,7 @@ internal sealed class RequestCorrelator
             return 0L;
         }
 
-        return (long)(timeout.TotalSeconds * Stopwatch.Frequency);
+        double ticks = timeout.TotalSeconds * Stopwatch.Frequency;
+        return ticks >= long.MaxValue / 2.0 ? long.MaxValue / 2 : (long)ticks;
     }
 }

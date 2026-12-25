@@ -1,45 +1,46 @@
-# `DuneNetworkingInfrastructure` Tuning Guide
+# `DuneNetworkingInfrastructure` Tuning Guide *(UDP Branch)*
 
-A quick reference for choosing dispatcher, batching, backpressure, and transport settings for different applications. Every choice below is opt-in and **preserves strict per-peer FIFO order** (`Connected → Packet* → Disconnected`).
+A practical handbook for configuring `DuneNetworkingInfrastructure` on top of `DuneNetworkingUDP`.
 
 ## Scenario Matrix
 
-| Setting | Fast Action / Arena *(TCP)* | MMO / Open World | Chat / Lobby / Turn-Based | High-Throughput RPC / Backend |
+| Setting | Competitive FPS / Action Arena | MMO Movement / Combat | Voice / Telemetry | Trusted 1-RTT LAN |
 | :--- | :--- | :--- | :--- | :--- |
-| **Send API** | `peer.Send()` *(immediate)* | `peer.SendBatch(≤ 1,200 B)` per tick *(mix `Send()` for urgent events)* | `peer.Send()` *(low rate)* | `SendBatch()` for bursts, `SendRequestAsync()` |
-| **Dispatcher** | `ManualPumpDispatcher` *(fixed tick)* or `ShardedWorkerDispatcher(spinIterations: 2048)` | `ManualPumpDispatcher` *(single-thread world)* or `ShardedWorkerDispatcher(spinIterations: 0)` | `ShardedWorkerDispatcher(spinIterations: 0)` | `ShardedWorkerDispatcher(spinIterations: 1024–4096)` |
-| **Underlying `HeaderWidth`** | `OneByte` (`≤ 255 B`) or `TwoBytes` | `TwoBytes` | `TwoBytes` | `TwoBytes` or `FourBytes` |
-| **`ReceiveBufferBytes` / `SendBufferBytes`** | `8K–16K` | `16K–32K` | `4K–8K` | `64K–128K` |
-| **`MaxInFlightReceiveSlabs`** | `2–4` | `4–8` | `2` | `8–16` |
-| **`MaxConsecutiveSendDrops`** | `5–20` *(drop lagging peers fast)* | `20–50` | `50+` or `0` | `0` or tuned to SLA |
-| **`IdleTimeout`** | `10–20 s` + heartbeats | `30–60 s` + heartbeats | `2–5 min` or `TimeSpan.Zero` | App-specific |
-| **`CorrelationSweepInterval`** | `100 ms` *(or `Zero` if unused)* | `100–250 ms` | `250–500 ms` | `50–100 ms` |
-| **`MaxPendingRequestsPerPeer`** | `32–64` | `64–256` | `32–64` | `256–1,024` |
+| **`DefaultDeliveryMode`** | `UnreliableSequenced` | `UnreliableSequenced` | `Unreliable` | `UnreliableSequenced` |
+| **`Cipher`** | `DatagramAesGcmPacketCipher` *(+24 B)* | `DatagramAesGcmPacketCipher` | `DatagramAesGcmPacketCipher` or plaintext | Optional (`DatagramAesGcmPacketCipher` / `XorPacketCipher`) |
+| **`SendBatch` budget** | `≤ 1,100 B` *(with 24 B cipher overhead)* | `≤ 1,100 B` | Per-frame payload | Up to `NegotiatedMaxPayload - overhead` |
+| **`Dispatcher`** | `ManualPumpDispatcher` *(tick)* or `ShardedWorkerDispatcher(spinIterations: 2048)` | `ManualPumpDispatcher` or `ShardedWorkerDispatcher(spinIterations: 0)` | `ShardedWorkerDispatcher(spinIterations: 0)` | `ShardedWorkerDispatcher(spinIterations: 1024–4096)` |
+| **`MaxDatagramBytes`** | `1,200` (`1,187 B` payload) | `1,200` | `512`–`1,200` | `1,200`–`1,472` |
+| **`ReusePortSockets`** *(Linux)* | `Math.Clamp(cores, 2, 8)` | `Math.Clamp(cores, 2, 8)` | `2`–`4` | `2`–`4` |
+| **`RequireHandshakeCookie`** | `true` | `true` | `true` | `false` |
+| **`AllowAddressMigration`** | `true` | `true` | `true` | `false` |
+| **`MaxConsecutiveSendDrops`** | `10–25` | `20–50` | `0` or tuned | `0` |
+| **`CorrelationSweepInterval`** | `100 ms` | `100–250 ms` | `Zero` if unused | `50–100 ms` |
 
 ## Practical Tips
 
-### 1. When to Use `SendBatch` vs `Send`
-- **With encryption (`AesGcmPacketCipher`):** On Linux OpenSSL, `AesGcm` pays a fixed per-call setup cost (~`1.75 µs`) regardless of whether the payload is `32 B` or `256 B`. Packing `8 × 32 B` packets into one `SendBatch` measured **`5.4×–5.75×` higher encrypted packet rate** (`0 B` steady-state allocations when using a `static` lambda) with **1 cipher call** and **1 dispatcher work item** instead of 8.
-- **Keep `maxBatchBytes ≤ 1,200`** when sending over the public internet so the entire encrypted batch stays inside a single Ethernet/IPv6/mobile TCP segment.
-- **Mixing is safe:** You can call `Send()` for urgent events and `SendBatch()` for tick updates on the same peer — TCP stream order and dispatcher execution order remain strictly FIFO.
-- **Don't bother batching** if you already send a single composite snapshot packet per tick (or plaintext low-rate messages).
+### 1. Always Use `DatagramAesGcmPacketCipher` Over UDP
+- Stream-sequential `AesGcmPacketCipher` expects every frame to arrive in exact order with zero drops.
+- **`DatagramAesGcmPacketCipher`** appends an explicit 8-byte wire sequence number + 16-byte GCM tag (`24 B` total overhead) and checks a 64-packet sliding replay window inside a dedicated `_decryptLock` — surviving packet loss, duplication, and reordering with full-duplex `Encrypt`/`Decrypt` concurrency and **`0 B`** steady-state allocations.
+- Reserve **`1,200 - 13 - 24 = 1,163 B`** max plaintext per datagram when encryption is enabled on the default MTU.
 
-### 2. When to Raise `spinIterations`
-- Leave **`spinIterations = 0` (default)** on oversubscribed machines, shared containers, or chat/idle-heavy servers where burning idle CPU hurts other threads.
-- Try **`spinIterations: 2048–8192`** on dedicated LAN/RPC hosts with spare CPU cores. In our encrypted loopback benchmark, `spin=8192` lowered mean RTT from **`58.8 µs → 33.9 µs`** (`p99`: **`144.6 µs → 64.9 µs`**).
-- Test under your real load — under heavy host CPU contention (`load avg > cores`), aggressive spinning gives diminishing returns and can raise tail latency.
+### 2. Idempotent Control Actions & Retries
+- UDP has **no retransmission queue** (that is why it never suffers Head-of-Line stalls).
+- For continuous state (movement, aim, positions, health snapshots), simply send the latest state every tick in `UnreliableSequenced` mode — dropped packets self-heal on the next tick.
+- For rare one-off control actions (`JoinRequest`, match start, loadout change), make the server handler **idempotent** and retry `SendRequestAsync` with a short timeout (e.g., `500 ms–1 s` × `5` attempts) while passing a `CancellationToken` if `CorrelationSweepInterval == TimeSpan.Zero`.
 
-### 3. Picking a Dispatcher
-- **`ShardedWorkerDispatcher`:** Best default for independent peers, chat, lobbies, RPC, and room-based servers (multi-core scaling with strict per-peer ordering).
-- **`ManualPumpDispatcher`:** Best for single-threaded fixed-tick game worlds where all game state lives lock-free on one thread.
-- **Custom `IPacketDispatcher<TApp>`:** Implement `TryEnqueue(NetworkWorkItem<TApp>)` to route straight into your own actor system, ECS scheduler, or job queue.
+### 3. Batching & Encryption Efficiency (`SendBatch`)
+- Packing multiple small entity updates into one `SendBatch(maxBatchBytes: 1_100, ...)` pays the AES-GCM tag/setup overhead **once per datagram** instead of once per packet, reduces kernel `sendto`/`recvfrom` syscalls, and keeps everything inside a single unfragmented IP packet.
+- If a sub-packet fails deserialization with `DisconnectOnInvalidInbound = true` (or calls `peer.Disconnect`), `NetworkWorkItem.ExecuteBatch` immediately stops processing subsequent sub-packets in that batch.
 
-### 4. Security & Handshake Reminder
-- Always generate a **unique `(key, 12-byte salt)`** per connection and per reconnect for `AesGcmPacketCipher`.
-- For mid-connection encryption upgrade (`ReplyAndEnableEncryption` / `EnableEncryption`), wait for the client's first encrypted packet before sending server-initiated encrypted messages.
+### 4. Mid-Session Encryption Upgrade Ownership
+- `ReplyAndEnableEncryption`: ownership of `cipher` transfers to the peer **if and only if `UdpSendStatus.Sent` is returned**; on any other status or exception, the peer rolls back cleanly and the caller owns disposal.
+- `EnableEncryption`: ownership transfers **if and only if `true` is returned**.
+- Both serialize against concurrent `Send`/`SendBatch`/`Reply`/`SendRequest` via the peer's `_sendLock`, preventing plaintext leaks after the upgrade reply.
 
-### 5. Transport-Level Tuning
-For raw socket options (`HeaderWidth`, slab sizes, `TcpNoDelay`, `TimeoutReaper`, and Linux limits like `nf_conntrack_max` and `DOTNET_GCHeapHardLimit`), see the standalone [`DuneNetworking` Tuning Guide](../../DuneNetworking/docs/TUNING-GUIDE.md).
+### 5. `ManualPumpDispatcher` vs `ShardedWorkerDispatcher`
+- **`ManualPumpDispatcher`:** Ideal for fixed-tick authoritative game servers (all joins, intents, and disconnects execute lock-free on the simulation tick thread). Synchronized against `Dispose()` so post-dispose `TryEnqueue` always returns `false`.
+- **`ShardedWorkerDispatcher`:** Best for independent peers, rooms, lobbies, voice relays, and multi-core RPC. Keep `spinIterations = 0` on oversubscribed hosts; test `1024–4096` on dedicated bare-metal LAN servers.
 
-### 6. Honest Reality Check for Twitch FPS
-TCP is ideal for reliable ordered games (MMOs, strategy, turn-based, survival, chat, lobbies, backend RPC). If you are building a fast-paced competitive FPS over lossy public internet or mobile networks, TCP Head-of-Line blocking on dropped packets cannot be tuned away — use a UDP transport for unreliable state snapshots.
+### 6. Transport-Level Tuning
+For raw UDP socket options (`MaxDatagramBytes`, `DontFragment`, `RequireHandshakeCookie`, `AllowAddressMigration`, `ReusePortSockets`, `net.core.rmem_max` / `wmem_max`, and `HeartbeatInterval`), see the standalone [`DuneNetworkingUDP` Tuning Guide](../../DuneNetworkingUDP/docs/TUNING-GUIDE.md).
