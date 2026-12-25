@@ -115,6 +115,63 @@ public sealed class PacketDispatcherTests
     }
 
     [Fact]
+    public async Task ShardedWorkerDispatcher_WithSpinIterations_ValidatesAndPreservesOrder()
+    {
+        Assert.Throws<ArgumentOutOfRangeException>(() => new ShardedWorkerDispatcher<EmptyApp>(spinIterations: -1));
+
+        const int Messages = 500;
+        var orderingViolations = 0;
+        var nextExpected = 0;
+        var done = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+
+        await using var dispatcher = new ShardedWorkerDispatcher<EmptyApp>(
+            workerCount: 2,
+            drainOnDispose: true,
+            spinIterations: 512);
+
+        var peer = new DunePeer<EmptyApp>(
+            null,
+            new ConnectionHandle(0, 1),
+            null,
+            EmptyApp.Instance,
+            1_024,
+            16,
+            0,
+            true,
+            null,
+            null,
+            (_, _) => done.TrySetResult(),
+            null);
+
+        Assert.True(dispatcher.TryEnqueue(NetworkWorkItem<EmptyApp>.CreateConnected(peer)));
+        for (int i = 0; i < Messages; i++)
+        {
+            Assert.True(dispatcher.TryEnqueue(NetworkWorkItem<EmptyApp>.CreatePacket(
+                peer,
+                default,
+                (_, _, seq) =>
+                {
+                    if (nextExpected != seq)
+                    {
+                        Interlocked.Increment(ref orderingViolations);
+                    }
+
+                    nextExpected = seq + 1;
+                },
+                plaintextLength: 2,
+                packetId: 1,
+                wireCorrelationId: i,
+                isCorrelated: false)));
+        }
+
+        Assert.True(dispatcher.TryEnqueue(NetworkWorkItem<EmptyApp>.CreateDisconnected(peer, DisconnectReason.RemoteClosed)));
+        await done.Task.WaitAsync(TimeSpan.FromSeconds(10), TestContext.Current.CancellationToken);
+
+        Assert.Equal(0, orderingViolations);
+        Assert.Equal(Messages, nextExpected);
+    }
+
+    [Fact]
     public void ManualPumpDispatcher_ExecutesOnCallingThreadAndSurfacesExceptions()
     {
         int callerThread = Environment.CurrentManagedThreadId;

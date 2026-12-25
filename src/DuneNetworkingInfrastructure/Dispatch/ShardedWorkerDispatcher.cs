@@ -25,12 +25,18 @@ public sealed class ShardedWorkerDispatcher<TApp> : IPacketDispatcher<TApp>, IAs
     /// <param name="onHandlerException">Optional callback invoked when a packet handler throws an unhandled exception.</param>
     /// <param name="exceptionPolicy">Policy applied after reporting an unhandled handler exception.</param>
     /// <param name="drainOnDispose">If <see langword="true"/>, executes queued items during disposal; otherwise discards them.</param>
+    /// <param name="spinIterations">
+    /// Optional number of lightweight spin-wait iterations before parking a worker thread on <see cref="AutoResetEvent"/>
+    /// (defaults to <c>0</c> = immediate park). Raising this (e.g. <c>256–2048</c>) reduces idle-to-active wake latency on LAN/loopback
+    /// at the cost of higher idle CPU usage while preserving strict per-peer FIFO order.
+    /// </param>
     public ShardedWorkerDispatcher(
         int? workerCount = null,
         int capacityPerWorker = 0,
         Action<DunePeer<TApp>, ushort, Exception>? onHandlerException = null,
         HandlerExceptionPolicy exceptionPolicy = HandlerExceptionPolicy.Continue,
-        bool drainOnDispose = false)
+        bool drainOnDispose = false,
+        int spinIterations = 0)
     {
         int count = workerCount ?? Environment.ProcessorCount;
         if (count < 1)
@@ -43,6 +49,11 @@ public sealed class ShardedWorkerDispatcher<TApp> : IPacketDispatcher<TApp>, IAs
             throw new ArgumentOutOfRangeException(nameof(capacityPerWorker), capacityPerWorker, "capacityPerWorker cannot be negative.");
         }
 
+        if (spinIterations < 0)
+        {
+            throw new ArgumentOutOfRangeException(nameof(spinIterations), spinIterations, "spinIterations cannot be negative.");
+        }
+
         _onHandlerException = onHandlerException;
         _exceptionPolicy = exceptionPolicy;
         _drainOnDispose = drainOnDispose;
@@ -50,7 +61,7 @@ public sealed class ShardedWorkerDispatcher<TApp> : IPacketDispatcher<TApp>, IAs
         _shards = new WorkerShard[count];
         for (int i = 0; i < count; i++)
         {
-            var shard = new WorkerShard(this, i, capacityPerWorker);
+            var shard = new WorkerShard(this, i, capacityPerWorker, spinIterations);
             _shards[i] = shard;
             shard.Start();
         }
@@ -144,18 +155,20 @@ public sealed class ShardedWorkerDispatcher<TApp> : IPacketDispatcher<TApp>, IAs
         private readonly AutoResetEvent _signal = new(false);
         private readonly Thread _thread;
         private readonly int _maxCapacity;
+        private readonly int _spinIterations;
 
         private NetworkWorkItem<TApp>[] _buffer;
         private int _head;
         private int _tail;
         private int _count;
         private bool _waiting;
-        private bool _completed;
+        private int _completed;
 
-        internal WorkerShard(ShardedWorkerDispatcher<TApp> owner, int shardIndex, int maxCapacity)
+        internal WorkerShard(ShardedWorkerDispatcher<TApp> owner, int shardIndex, int maxCapacity, int spinIterations)
         {
             _owner = owner;
             _maxCapacity = maxCapacity;
+            _spinIterations = spinIterations;
             int initialCapacity = maxCapacity > 0 ? Math.Min(maxCapacity, DefaultInitialCapacity) : DefaultInitialCapacity;
             _buffer = new NetworkWorkItem<TApp>[initialCapacity];
             _thread = new Thread(RunLoop)
@@ -174,7 +187,7 @@ public sealed class ShardedWorkerDispatcher<TApp> : IPacketDispatcher<TApp>, IAs
             bool shouldSignal = false;
             using (_lock.EnterScope())
             {
-                if (_completed)
+                if (_completed != 0)
                 {
                     return false;
                 }
@@ -191,7 +204,7 @@ public sealed class ShardedWorkerDispatcher<TApp> : IPacketDispatcher<TApp>, IAs
 
                 _buffer[_tail] = item;
                 _tail = (_tail + 1) == _buffer.Length ? 0 : _tail + 1;
-                _count++;
+                Volatile.Write(ref _count, _count + 1);
 
                 if (_waiting)
                 {
@@ -212,7 +225,7 @@ public sealed class ShardedWorkerDispatcher<TApp> : IPacketDispatcher<TApp>, IAs
         {
             using (_lock.EnterScope())
             {
-                _completed = true;
+                Volatile.Write(ref _completed, 1);
                 _waiting = false;
             }
 
@@ -248,17 +261,21 @@ public sealed class ShardedWorkerDispatcher<TApp> : IPacketDispatcher<TApp>, IAs
                         item = _buffer[_head];
                         _buffer[_head] = default;
                         _head = (_head + 1) == _buffer.Length ? 0 : _head + 1;
-                        _count--;
+                        Volatile.Write(ref _count, _count - 1);
                         hasItem = true;
                     }
                     else
                     {
-                        if (_completed)
+                        if (_completed != 0)
                         {
                             return;
                         }
 
-                        _waiting = true;
+                        if (_spinIterations == 0)
+                        {
+                            _waiting = true;
+                        }
+
                         item = default;
                         hasItem = false;
                     }
@@ -273,6 +290,38 @@ public sealed class ShardedWorkerDispatcher<TApp> : IPacketDispatcher<TApp>, IAs
                     else
                     {
                         _owner.ExecuteWithContainment(ref item);
+                    }
+                }
+                else if (_spinIterations > 0)
+                {
+                    bool found = false;
+                    for (int s = 0; s < _spinIterations; s++)
+                    {
+                        if (Volatile.Read(ref _count) > 0 || Volatile.Read(ref _completed) != 0)
+                        {
+                            found = true;
+                            break;
+                        }
+
+                        Thread.SpinWait(1);
+                    }
+
+                    if (!found)
+                    {
+                        bool shouldWait = false;
+                        using (_lock.EnterScope())
+                        {
+                            if (_count == 0 && _completed == 0)
+                            {
+                                _waiting = true;
+                                shouldWait = true;
+                            }
+                        }
+
+                        if (shouldWait)
+                        {
+                            _signal.WaitOne();
+                        }
                     }
                 }
                 else

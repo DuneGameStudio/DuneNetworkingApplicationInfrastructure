@@ -35,6 +35,7 @@ DuneNetworkingApplicationInfrastructure/
 │       │   ├── IPacketData.cs
 │       │   ├── IPacket.cs
 │       │   ├── PacketFrameWriter.cs
+│       │   ├── PacketBatchWriter.cs
 │       │   └── PacketRegistry.cs
 │       ├── Dispatch/
 │       │   ├── NetworkWorkKind.cs
@@ -72,6 +73,7 @@ DuneNetworkingApplicationInfrastructure/
 │   └── DuneNetworkingInfrastructure.Tests/
 │       ├── DuneNetworkingInfrastructure.Tests.csproj
 │       ├── Packets/
+│       │   ├── PacketBatchTests.cs
 │       │   ├── PacketReaderWriterTests.cs
 │       │   └── PacketRegistryTests.cs
 │       ├── Dispatch/
@@ -141,8 +143,9 @@ flowchart LR
    - `Freeze()` compiling compact `PacketDispatchEntry<TApp>[] _jumpTable` sized to `maxPacketId + 1`.
 4. **`Dispatch/` (`NetworkWorkItem<TApp>`, `IPacketDispatcher<TApp>`, `ShardedWorkerDispatcher<TApp>`, `ManualPumpDispatcher<TApp>`):**
    - `NetworkWorkItem<TApp>` carrying `Kind`, `Peer`, `FrameLease`, pre-resolved `PacketTrampoline`, `PacketId`, `CorrelationId`, `Reason`; `Execute()` guarantees `FrameLease.Dispose()` via `finally`; `Discard()` releases `FrameLease` cleanly.
-   - `ShardedWorkerDispatcher<TApp>` (sharded by `Peer.Handle.SlotIndex % workerCount`, single worker exception boundary) and `ManualPumpDispatcher<TApp>` (`Pump(int maxItems)`).
-5. **Phase 1 Exit Gate (`PacketReaderWriterTests.cs`, `PacketRegistryTests.cs`, `PacketDispatcherTests.cs`):**
+   - `ShardedWorkerDispatcher<TApp>` (sharded by `Peer.Handle.SlotIndex % workerCount`, zero-alloc per-shard circular queues + `AutoResetEvent`, optional `spinIterations` spin-then-park default `0`, single worker exception boundary) and `ManualPumpDispatcher<TApp>` (`Pump(int maxItems)`).
+   - Opt-in `PacketBatchWriter` (`0xFFFF` reserved envelope, `SendBatch` on `DunePeer`/`DuneClient`, `NetworkWorkKind.PacketBatch`) packing multiple packets & correlated replies into one frame and one cipher call in strict FIFO order.
+5. **Phase 1 Exit Gate (`PacketReaderWriterTests.cs`, `PacketRegistryTests.cs`, `PacketBatchTests.cs`, `PacketDispatcherTests.cs`):**
    - Round-trip every primitive, `Utf8Span`, `String` (null, empty, ASCII, multi-byte emoji, long ASCII string > `MaxPayloadLength / 3` proving clamped reservation succeeds, and `>= 0xFFFF` byte rejection).
    - Verify `struct` packet dispatch through `NetworkWorkItem.Execute()` allocates **`0` bytes** across 100,000 invocations and guarantees `FrameLease.Dispose()` even when a handler throws.
    - Verify `ShardedWorkerDispatcher` preserves strict per-peer `Connected → Packet* → Disconnected` ordering across 64 concurrent peers and never executes on the calling/I/O thread.

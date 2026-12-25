@@ -210,6 +210,9 @@ server.Start();
 - **Standard Packet (`IPacketData<TSelf>`):** `[LengthPrefix: 1/2/4B LE (Layer 1)]` + `[PacketId: 2B LE][Packet Fields: 0..N B]`
 - **Correlated Packet (`ICorrelatedPacketData<TSelf>`):** `[LengthPrefix: 1/2/4B LE (Layer 1)]` + `[PacketId: 2B LE][WireCorrelationId: 4B LE][Packet Fields: 0..N B]`
   - `WireCorrelationId` bit 31 (`0x8000_0000`) is the **Reply Bit**: `0` = request (`id` in `1 .. 0x7FFF_FFFF`), `1` = reply (`(id & 0x7FFF_FFFF) | 0x8000_0000`).
+- **Batch Envelope (`PacketBatchWriter`, reserved `PacketId = 0xFFFF`):** `[LengthPrefix: 1/2/4B LE (Layer 1)]` + `[0xFFFF: 2B LE][SubCount: 2B LE]([SubLen: 2B LE][SubPacketId: 2B LE][Optional 4B WireCid][SubFields])*`
+  - Unpacked strictly in FIFO order on the peer's `IPacketDispatcher` thread; nested `0xFFFF`, `SubCount == 0`, truncation, and trailing bytes are rejected as `MalformedEnvelope`.
+  - When `IPacketCipher` is active, the entire batch is encrypted/authenticated in a **single** cipher call.
 - When `IPacketCipher` is active on a connection, everything after Layer 1's plaintext `LengthPrefix` (`[PacketId][...][AEAD Tag]`) is encrypted/authenticated in-place as a single payload block.
 
 #### 4.1.2 `PacketWriter` & `PacketReader` (`ref struct` Span Cursors)
@@ -254,6 +257,7 @@ public delegate void PacketHandler<TPacket, TApp>(ref TPacket packet, DunePeer<T
   - Standard packet reserve size: `long raw = 2L + Math.Max(0, packet.GetMaxByteCount()) + cipherOverhead;`
   - Correlated packet reserve size: `long raw = 6L + Math.Max(0, packet.GetMaxByteCount()) + cipherOverhead;`
   - Clamped to `int reserveBytes = (int)Math.Min(raw, transportMaxPayloadLength);` before calling Layer 1 `TrySend`. `PacketWriter.TryWrite` fails cleanly only if the actual encoded bytes exceed `reserveBytes` (rolling back `OutboundBipBuffer` before touching cipher nonces).
+  - `PacketRegistry<TApp>` reserves `PacketId = 0xFFFF` for `PacketBatchWriter` envelopes (rejected during registration with `InvalidOperationException`).
 - **O(1) Compact Jump-Table Compilation (`Freeze()`):**
   - Before `Start()`, `PacketRegistry<TApp>` collects registrations and rejects duplicate `PacketId`s with `InvalidOperationException`.
   - Registration methods:
@@ -276,6 +280,7 @@ public enum NetworkWorkKind : byte
     Connected    = 1,
     Packet       = 2,
     Disconnected = 3,
+    PacketBatch  = 4,
 }
 
 /// <summary>
@@ -321,7 +326,7 @@ public interface IPacketDispatcher<TApp>
 
 - **Built-In Implementations (Optional Conveniences):**
   1. **`ShardedWorkerDispatcher<TApp> : IPacketDispatcher<TApp>, IAsyncDisposable, IDisposable`:**
-     - Spawns `workerCount` dedicated background threads (default `Environment.ProcessorCount`), each owning a zero-allocation circular queue and `AutoResetEvent`.
+     - Spawns `workerCount` dedicated background threads (default `Environment.ProcessorCount`), each owning a zero-allocation circular queue and `AutoResetEvent`, with optional `spinIterations` (default `0` = immediate park) to spin briefly before parking.
      - `TryEnqueue` routes by `item.Peer.Handle.SlotIndex % _workers.Length`: **full multi-core concurrency across connections, strict sequential `Connected → Packet* → Disconnected` ordering per connection, 0 execution on I/O threads**.
      - Single clean worker-loop exception boundary around `item.Execute()` invoking `OnHandlerException` (+ `HandlerExceptionPolicy`: `Continue` or `DisconnectPeer`).
      - `DisposeAsync()` completes queues, drains or calls `Discard()` on unexecuted items so 100% of `FrameLease`s return to `PinnedSlabPool`.
@@ -390,6 +395,7 @@ public interface IPacketCipher : IDisposable
 - **`DunePeer<TApp>` Public Surface:**
   - `ConnectionHandle Handle { get; }`, `TApp App { get; }`, `object? UserState { get; set; }`, `EndPoint? RemoteEndPoint { get; }`, `TimeSpan Uptime { get; }`, `bool IsConnected { get; }`, `bool IsEncrypted { get; }`, `PeerSession<TApp>? CurrentSession { get; }`
   - `SendStatus Send<TPacket>(in TPacket packet) where TPacket : IPacketData<TPacket>`
+  - `SendStatus SendBatch<TState>(int maxBatchBytes, ref TState state, PacketBatchAction<TState> write)` & `SendStatus SendBatch(int maxBatchBytes, PacketBatchAction write)` (also forwarded on `DuneClient<TApp>`; zero-alloc with `static` lambda, single cipher call, strict FIFO order)
   - `SendStatus Reply<TRequest, TResponse>(in TRequest request, in TResponse response)` (`TRequest : ICorrelatedPacketData<TRequest>`, `TResponse : ICorrelatedPacketData<TResponse>`)
   - `SendStatus Reply<TResponse>(int correlationId, in TResponse response)` (for async responders that don't keep the request struct)
   - `SendStatus ReplyAndEnableEncryption<TRequest, TResponse>(in TRequest request, in TResponse response, IPacketCipher cipher)` & `bool EnableEncryption(IPacketCipher cipher)`

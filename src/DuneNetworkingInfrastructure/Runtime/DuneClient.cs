@@ -158,6 +158,35 @@ public sealed class DuneClient<TApp> : IAsyncDisposable, IDisposable
         return peer.Send(in packet);
     }
 
+    /// <summary>Packs multiple outbound packets into a single framed (and single-cipher) message through the active peer.</summary>
+    public SendStatus SendBatch<TState>(
+        int maxBatchBytes,
+        ref TState state,
+        PacketBatchAction<TState> write)
+    {
+        DunePeer<TApp>? peer = Peer;
+        if (peer is null)
+        {
+            _options.OnPacketDropped?.Invoke(new PacketDropInfo(ConnectionHandle.Invalid, PacketDirection.Outbound, PacketDropReason.PeerClosed, PacketBatchWriter.BatchPacketId));
+            return SendStatus.Closed;
+        }
+
+        return peer.SendBatch(maxBatchBytes, ref state, write);
+    }
+
+    /// <summary>Packs multiple outbound packets into a single framed (and single-cipher) message through the active peer.</summary>
+    public SendStatus SendBatch(int maxBatchBytes, PacketBatchAction write)
+    {
+        DunePeer<TApp>? peer = Peer;
+        if (peer is null)
+        {
+            _options.OnPacketDropped?.Invoke(new PacketDropInfo(ConnectionHandle.Invalid, PacketDirection.Outbound, PacketDropReason.PeerClosed, PacketBatchWriter.BatchPacketId));
+            return SendStatus.Closed;
+        }
+
+        return peer.SendBatch(maxBatchBytes, write);
+    }
+
     /// <summary>Sends a correlated request through the active peer.</summary>
     public ValueTask<CorrelationResult<TResponse>> SendRequestAsync<TRequest, TResponse>(
         TRequest request,

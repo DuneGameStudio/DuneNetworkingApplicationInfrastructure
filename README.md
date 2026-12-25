@@ -22,8 +22,8 @@ All packet deserialization, handlers, and connect/disconnect callbacks run **off
 
 ## Key Features
 
-- **Flexible threading (`IPacketDispatcher<TApp>`):** Use built-in `ShardedWorkerDispatcher` (multi-core, zero-alloc per-shard rings), `ManualPumpDispatcher` (tick/game loops), or implement the single-method `TryEnqueue` interface
-- **Zero-allocation packets & correlation:** `struct` packets serialize directly into pinned send buffers; `SendRequestAsync` uses pooled `ValueTask` nodes with reply-bit collision immunity
+- **Flexible threading (`IPacketDispatcher<TApp>`):** Use built-in `ShardedWorkerDispatcher` (multi-core, zero-alloc per-shard rings, optional `spinIterations` spin-then-park), `ManualPumpDispatcher` (tick/game loops), or implement the single-method `TryEnqueue` interface
+- **Zero-allocation packets, batching & correlation:** `struct` packets serialize directly into pinned send buffers; opt-in `SendBatch` packs multiple packets into one frame and one cipher call (preserving strict FIFO order); `SendRequestAsync` uses pooled `ValueTask` nodes with reply-bit collision immunity
 - **In-place encryption:** Built-in `AesGcmPacketCipher` (hardware-accelerated AEAD with directional sequence nonces and AAD) and `XorPacketCipher`, supporting both static setup and race-free mid-connection plaintext → encrypted handshake upgrade
 - **Peers, rooms & broadcasts:** O(1) slot-indexed `PeerTable`, lock-free snapshot `SessionManager` rooms, slow-peer `MaxConsecutiveSendDrops` protection, and `OnPacketDropped` reporting (zero silent drops)
 - **Resilient client:** `DuneClient<TApp>` with generation-isolated peers and exponential-backoff + jitter `ReconnectPolicy`
@@ -176,6 +176,24 @@ room.Broadcast(new PingPacket { Ticks = Environment.TickCount64 });
 
 > **Note:** Always use a unique `(key, 12-byte salt)` pair per connection and reconnect.
 
+### 5. Optional: Zero-Alloc Packet Batching (`SendBatch`) & Spin-Then-Park
+
+Pack multiple small packets (and correlated replies via `TryAddReply`) into one frame and one cipher call while keeping strict per-peer FIFO order:
+
+```csharp
+var state = (Move: movePkt, Shot: shotPkt);
+peer.SendBatch(maxBatchBytes: 1_200, ref state, static (ref PacketBatchWriter batch, ref (MovePkt Move, ShotPkt Shot) s) =>
+    batch.TryAdd(in s.Move) &&
+    batch.TryAdd(in s.Shot));
+
+// Optional low-latency wake tuning (default 0 = immediate park; keep 0 on oversubscribed hosts):
+await using var fastDispatcher = new ShardedWorkerDispatcher<MyApp>(
+    workerCount: Environment.ProcessorCount,
+    spinIterations: 2_048);
+```
+
+> **Note:** `PacketId 0xFFFF` is reserved internally for batch envelopes. Returning `false` from the batch callback (or adding zero packets) rolls back cleanly without advancing the cipher nonce.
+
 ## Key Options (`DuneServerOptions` / `DuneClientOptions`)
 
 | Option | Default | Purpose |
@@ -196,6 +214,7 @@ room.Broadcast(new PingPacket { Ticks = Environment.TickCount64 });
 
 ## Documentation
 
+- [Tuning Guide](docs/TUNING-GUIDE.md)
 - [Architectural & Functional Specification](docs/specs/DUNE-INFRA-SPEC.md)
 - [Implementation & Verification Plan](docs/plans/DUNE-INFRA-PLAN.md)
 

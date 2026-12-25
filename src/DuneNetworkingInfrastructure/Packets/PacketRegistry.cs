@@ -184,6 +184,11 @@ public sealed class PacketRegistry<TApp>
 
     private void AddRegistration(ushort packetId, bool isCorrelated, PacketTrampoline<TApp> trampoline)
     {
+        if (packetId == PacketBatchWriter.BatchPacketId)
+        {
+            throw new InvalidOperationException($"PacketId 0x{packetId:X4} is reserved for packet batch envelopes.");
+        }
+
         if (_jumpTable is not null)
         {
             throw new InvalidOperationException("Cannot register packets after PacketRegistry has been frozen.");

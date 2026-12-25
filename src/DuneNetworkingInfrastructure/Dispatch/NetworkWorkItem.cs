@@ -1,3 +1,4 @@
+using System.Buffers.Binary;
 using DuneNetworking;
 using DuneNetworkingInfrastructure.Packets;
 using DuneNetworkingInfrastructure.Peers;
@@ -16,18 +17,21 @@ public struct NetworkWorkItem<TApp>
     private readonly DunePeer<TApp>? _peer;
     private FrameLease _lease;
     private readonly PacketTrampoline<TApp>? _trampoline;
+    private readonly PacketRegistry<TApp>? _registry;
     private readonly int _plaintextLength;
     private readonly int _wireCorrelationId;
     private readonly DisconnectReason _reason;
     private readonly NetworkWorkKind _kind;
     private readonly ushort _packetId;
+    private readonly ushort _batchCount;
     private readonly bool _isCorrelated;
+    private readonly bool _disconnectOnInvalidInbound;
 
     internal static NetworkWorkItem<TApp> CreateConnected(DunePeer<TApp> peer) =>
-        new(peer, default, null, 0, 0, DisconnectReason.None, NetworkWorkKind.Connected, 0, false);
+        new(peer, default, null, null, 0, 0, DisconnectReason.None, NetworkWorkKind.Connected, 0, 0, false, false);
 
     internal static NetworkWorkItem<TApp> CreateDisconnected(DunePeer<TApp> peer, DisconnectReason reason) =>
-        new(peer, default, null, 0, 0, reason, NetworkWorkKind.Disconnected, 0, false);
+        new(peer, default, null, null, 0, 0, reason, NetworkWorkKind.Disconnected, 0, 0, false, false);
 
     internal static NetworkWorkItem<TApp> CreatePacket(
         DunePeer<TApp> peer,
@@ -37,28 +41,43 @@ public struct NetworkWorkItem<TApp>
         ushort packetId,
         int wireCorrelationId,
         bool isCorrelated) =>
-        new(peer, lease, trampoline, plaintextLength, wireCorrelationId, DisconnectReason.None, NetworkWorkKind.Packet, packetId, isCorrelated);
+        new(peer, lease, trampoline, null, plaintextLength, wireCorrelationId, DisconnectReason.None, NetworkWorkKind.Packet, packetId, 0, isCorrelated, false);
+
+    internal static NetworkWorkItem<TApp> CreatePacketBatch(
+        DunePeer<TApp> peer,
+        FrameLease lease,
+        PacketRegistry<TApp> registry,
+        int plaintextLength,
+        ushort batchCount,
+        bool disconnectOnInvalidInbound) =>
+        new(peer, lease, null, registry, plaintextLength, 0, DisconnectReason.None, NetworkWorkKind.PacketBatch, PacketBatchWriter.BatchPacketId, batchCount, false, disconnectOnInvalidInbound);
 
     private NetworkWorkItem(
         DunePeer<TApp> peer,
         FrameLease lease,
         PacketTrampoline<TApp>? trampoline,
+        PacketRegistry<TApp>? registry,
         int plaintextLength,
         int wireCorrelationId,
         DisconnectReason reason,
         NetworkWorkKind kind,
         ushort packetId,
-        bool isCorrelated)
+        ushort batchCount,
+        bool isCorrelated,
+        bool disconnectOnInvalidInbound)
     {
         _peer = peer;
         _lease = lease;
         _trampoline = trampoline;
+        _registry = registry;
         _plaintextLength = plaintextLength;
         _wireCorrelationId = wireCorrelationId;
         _reason = reason;
         _kind = kind;
         _packetId = packetId;
+        _batchCount = batchCount;
         _isCorrelated = isCorrelated;
+        _disconnectOnInvalidInbound = disconnectOnInvalidInbound;
     }
 
     /// <summary>Gets the kind of work encapsulated by this item.</summary>
@@ -99,6 +118,9 @@ public struct NetworkWorkItem<TApp>
                     _trampoline!(_peer!, body, _wireCorrelationId);
                     break;
                 }
+                case NetworkWorkKind.PacketBatch:
+                    ExecuteBatch(lease.Payload.Slice(0, _plaintextLength));
+                    break;
                 case NetworkWorkKind.Disconnected:
                     _peer?.InvokeOnPeerDisconnected(_reason);
                     break;
@@ -107,6 +129,78 @@ public struct NetworkWorkItem<TApp>
         finally
         {
             lease.Dispose();
+        }
+    }
+
+    private void ExecuteBatch(ReadOnlySpan<byte> payload)
+    {
+        DunePeer<TApp> peer = _peer!;
+        PacketRegistry<TApp> registry = _registry!;
+        int pos = 4;
+
+        for (int i = 0; i < _batchCount; i++)
+        {
+            if (pos + 2 > payload.Length)
+            {
+                ReportMalformedBatch(peer, PacketBatchWriter.BatchPacketId);
+                return;
+            }
+
+            ushort subLen = BinaryPrimitives.ReadUInt16LittleEndian(payload.Slice(pos, 2));
+            pos += 2;
+            if (subLen < 2 || pos + subLen > payload.Length)
+            {
+                ReportMalformedBatch(peer, PacketBatchWriter.BatchPacketId);
+                return;
+            }
+
+            ReadOnlySpan<byte> subFrame = payload.Slice(pos, subLen);
+            pos += subLen;
+
+            ushort subPacketId = BinaryPrimitives.ReadUInt16LittleEndian(subFrame);
+            if (subPacketId == PacketBatchWriter.BatchPacketId)
+            {
+                ReportMalformedBatch(peer, PacketBatchWriter.BatchPacketId);
+                return;
+            }
+
+            if (!registry.TryLookup(subPacketId, out PacketDispatchEntry<TApp> entry))
+            {
+                peer.ReportDrop(PacketDirection.Inbound, PacketDropReason.UnknownPacketId, subPacketId);
+                continue;
+            }
+
+            if (entry.IsCorrelated)
+            {
+                if (subLen < 6)
+                {
+                    ReportMalformedBatch(peer, subPacketId);
+                    return;
+                }
+
+                int wireCorrelationId = BinaryPrimitives.ReadInt32LittleEndian(subFrame.Slice(2, 4));
+                ReadOnlySpan<byte> body = subLen > 6 ? subFrame.Slice(6, subLen - 6) : ReadOnlySpan<byte>.Empty;
+                entry.Trampoline!(peer, body, wireCorrelationId);
+            }
+            else
+            {
+                ReadOnlySpan<byte> body = subLen > 2 ? subFrame.Slice(2, subLen - 2) : ReadOnlySpan<byte>.Empty;
+                entry.Trampoline!(peer, body, 0);
+            }
+        }
+
+        if (pos != payload.Length)
+        {
+            ReportMalformedBatch(peer, PacketBatchWriter.BatchPacketId);
+        }
+    }
+
+    private void ReportMalformedBatch(DunePeer<TApp> peer, ushort packetId)
+    {
+        peer.ReportDrop(PacketDirection.Inbound, PacketDropReason.MalformedEnvelope, packetId);
+        if (_disconnectOnInvalidInbound)
+        {
+            peer.Disconnect(DisconnectReason.ProtocolError);
         }
     }
 

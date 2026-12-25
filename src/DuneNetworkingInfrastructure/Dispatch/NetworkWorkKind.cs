@@ -11,4 +11,7 @@ public enum NetworkWorkKind : byte
 
     /// <summary>Peer disconnected after all previously enqueued packets for that peer.</summary>
     Disconnected = 3,
+
+    /// <summary>Single frame carrying multiple ordered sub-packets unpacked on the execution thread.</summary>
+    PacketBatch = 4,
 }

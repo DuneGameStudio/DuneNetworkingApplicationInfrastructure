@@ -125,6 +125,68 @@ public sealed class DunePeer<TApp>
         return status;
     }
 
+    /// <summary>
+    /// Packs multiple outbound packets into a single framed message (and a single cipher call when encryption is active)
+    /// directly inside the pinned outbound buffer with zero heap allocations when <paramref name="write"/> is a <see langword="static"/> lambda.
+    /// Strict per-peer FIFO order is preserved relative to all other sends.
+    /// </summary>
+    public SendStatus SendBatch<TState>(
+        int maxBatchBytes,
+        ref TState state,
+        PacketBatchAction<TState> write)
+    {
+        ArgumentNullException.ThrowIfNull(write);
+
+        if (_host is null || !IsConnected)
+        {
+            ReportDrop(PacketDirection.Outbound, PacketDropReason.PeerClosed, PacketBatchWriter.BatchPacketId);
+            return SendStatus.Closed;
+        }
+
+        if (maxBatchBytes <= 0)
+        {
+            ReportDrop(PacketDirection.Outbound, PacketDropReason.SerializeFailed, PacketBatchWriter.BatchPacketId);
+            return SendStatus.InvalidLength;
+        }
+
+        IPacketCipher? cipher = Volatile.Read(ref _outboundCipher);
+        int reserveBytes = ComputeReserveBytes(headerBytes: 4, maxBatchBytes, cipher?.OverheadBytes ?? 0);
+
+        var writer = new PacketBatchFrameWriter<TState>(ref state, write, cipher);
+        SendStatus status = _host.TrySend(Handle, reserveBytes, ref writer);
+        HandleSendOutcome(status, PacketBatchWriter.BatchPacketId, writer.SerializeFailed, writer.EncryptFailed);
+        return status;
+    }
+
+    /// <summary>
+    /// Packs multiple outbound packets into a single framed message (and a single cipher call when encryption is active)
+    /// directly inside the pinned outbound buffer. Strict per-peer FIFO order is preserved relative to all other sends.
+    /// </summary>
+    public SendStatus SendBatch(int maxBatchBytes, PacketBatchAction write)
+    {
+        ArgumentNullException.ThrowIfNull(write);
+
+        if (_host is null || !IsConnected)
+        {
+            ReportDrop(PacketDirection.Outbound, PacketDropReason.PeerClosed, PacketBatchWriter.BatchPacketId);
+            return SendStatus.Closed;
+        }
+
+        if (maxBatchBytes <= 0)
+        {
+            ReportDrop(PacketDirection.Outbound, PacketDropReason.SerializeFailed, PacketBatchWriter.BatchPacketId);
+            return SendStatus.InvalidLength;
+        }
+
+        IPacketCipher? cipher = Volatile.Read(ref _outboundCipher);
+        int reserveBytes = ComputeReserveBytes(headerBytes: 4, maxBatchBytes, cipher?.OverheadBytes ?? 0);
+
+        var writer = new PacketBatchSimpleFrameWriter(write, cipher);
+        SendStatus status = _host.TrySend(Handle, reserveBytes, ref writer);
+        HandleSendOutcome(status, PacketBatchWriter.BatchPacketId, writer.SerializeFailed, writer.EncryptFailed);
+        return status;
+    }
+
     /// <summary>Replies to an incoming correlated request using the request's correlation ID.</summary>
     public SendStatus Reply<TRequest, TResponse>(in TRequest request, in TResponse response)
         where TRequest : ICorrelatedPacketData<TRequest>
