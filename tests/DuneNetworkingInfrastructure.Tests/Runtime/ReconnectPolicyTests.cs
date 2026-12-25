@@ -272,4 +272,58 @@ public sealed class ReconnectPolicyTests
         await exhaustedTcs.Task.WaitAsync(TimeSpan.FromSeconds(5), TestContext.Current.CancellationToken);
         Assert.Equal(ClientConnectionState.FailedRetriesExhausted, c2.State);
     }
+
+    [Fact]
+    public async Task DisconnectAsync_And_DisposeAsync_Racing_ActiveReconnectLoop_NeverThrowsObjectDisposed()
+    {
+        await using var clientDisp = new ShardedWorkerDispatcher<EmptyApp>(workerCount: 1);
+
+        for (int iter = 0; iter < 15; iter++)
+        {
+            await using var sDisp = new ShardedWorkerDispatcher<EmptyApp>(workerCount: 1);
+            var server = new DuneServer<EmptyApp>(
+                EmptyApp.Instance,
+                new PacketRegistry<EmptyApp>(),
+                sDisp,
+                new DuneServerOptions<EmptyApp>
+                {
+                    BindEndPoint = new IPEndPoint(IPAddress.Loopback, 0),
+                    Transport = new NetworkHostOptions { MaxConnections = 2 },
+                });
+            server.Start();
+
+            var client = new DuneClient<EmptyApp>(
+                EmptyApp.Instance,
+                new PacketRegistry<EmptyApp>(),
+                clientDisp,
+                new DuneClientOptions<EmptyApp>
+                {
+                    RemoteEndPoint = server.BoundEndPoint!,
+                    ConnectTimeout = TimeSpan.FromMilliseconds(200),
+                    Reconnect = new ReconnectPolicy
+                    {
+                        Enabled = true,
+                        MaxAttempts = 10,
+                        InitialDelay = TimeSpan.FromMilliseconds(5),
+                        MaxDelay = TimeSpan.FromMilliseconds(20),
+                    },
+                });
+
+            Assert.True((await client.ConnectAsync(TestContext.Current.CancellationToken)).IsSuccess);
+            await server.DisposeAsync();
+
+            await Task.Delay(iter % 10, TestContext.Current.CancellationToken);
+            if ((iter & 1) == 0)
+            {
+                await client.DisconnectAsync();
+                await client.DisposeAsync();
+            }
+            else
+            {
+                await client.DisposeAsync();
+            }
+
+            Assert.Equal(ClientConnectionState.Disposed, client.State);
+        }
+    }
 }

@@ -134,4 +134,61 @@ public sealed class AesGcmPacketCipherTests
         Assert.Equal(original.Length, pLen);
         Assert.True(work.SequenceEqual(original));
     }
+
+    [Fact]
+    public async Task EmptyPlaintext_BufferTooShort_And_ConcurrentEncryptDecryptVsDispose_AreSafe()
+    {
+        byte[] key = RandomNumberGenerator.GetBytes(32);
+        byte[] salt = RandomNumberGenerator.GetBytes(12);
+
+        using (var client = new AesGcmPacketCipher(key, salt, CipherEndpointRole.Client))
+        using (var server = new AesGcmPacketCipher(key, salt, CipherEndpointRole.Server))
+        {
+            byte[] tooShort = new byte[AesGcmPacketCipher.TagSizeBytes - 1];
+            Assert.False(client.TryEncryptInPlace(tooShort, 0, out _));
+            Assert.False(server.TryDecryptInPlace(tooShort, out _));
+
+            byte[] empty = new byte[AesGcmPacketCipher.TagSizeBytes];
+            Assert.True(client.TryEncryptInPlace(empty, 0, out int encLen));
+            Assert.Equal(AesGcmPacketCipher.TagSizeBytes, encLen);
+            Assert.True(server.TryDecryptInPlace(empty, out int decLen));
+            Assert.Equal(0, decLen);
+        }
+
+        // Hammer concurrent TryEncryptInPlace + TryDecryptInPlace against Dispose() across 200 iterations.
+        for (int iter = 0; iter < 200; iter++)
+        {
+            var sender = new AesGcmPacketCipher(key, salt, CipherEndpointRole.Client);
+            var target = new AesGcmPacketCipher(key, salt, CipherEndpointRole.Server);
+
+            var prebuilt = new byte[8][];
+            for (int i = 0; i < prebuilt.Length; i++)
+            {
+                prebuilt[i] = new byte[16 + AesGcmPacketCipher.TagSizeBytes];
+                prebuilt[i][0] = (byte)i;
+                Assert.True(sender.TryEncryptInPlace(prebuilt[i], 16, out _));
+            }
+
+            Task decryptor = Task.Run(() =>
+            {
+                for (int i = 0; i < prebuilt.Length; i++)
+                {
+                    target.TryDecryptInPlace(prebuilt[i], out _);
+                }
+            }, TestContext.Current.CancellationToken);
+
+            Task encryptor = Task.Run(() =>
+            {
+                byte[] buf = new byte[16 + AesGcmPacketCipher.TagSizeBytes];
+                for (int i = 0; i < 8; i++)
+                {
+                    target.TryEncryptInPlace(buf, 16, out _);
+                }
+            }, TestContext.Current.CancellationToken);
+
+            target.Dispose();
+            await Task.WhenAll(decryptor, encryptor);
+            sender.Dispose();
+        }
+    }
 }

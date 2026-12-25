@@ -1,3 +1,4 @@
+using System.Buffers.Binary;
 using System.Collections.Concurrent;
 using System.Net;
 using System.Net.Sockets;
@@ -209,5 +210,156 @@ public sealed class EncryptionUpgradeTests
         Assert.Contains(drops, d => d.Direction == PacketDirection.Inbound && d.Reason == PacketDropReason.DecryptFailed);
 
         await server.StopAsync(TestContext.Current.CancellationToken);
+    }
+
+    private struct PushNoticePacket : IPacketData<PushNoticePacket>
+    {
+        public static ushort PacketId => 0x0014;
+        public int Seq;
+        public int GetMaxByteCount() => 4;
+        public bool TryWrite(ref PacketWriter writer) => writer.TryWriteInt32(Seq);
+        public static bool TryRead(ref PacketReader reader, out PushNoticePacket packet)
+        {
+            packet = default;
+            return reader.TryReadInt32(out packet.Seq);
+        }
+    }
+
+    [Fact]
+    public async Task ConcurrentSends_During_ReplyAndEnableEncryption_NeverLeakPlaintextAfterUpgradeOnWire()
+    {
+        var sharedApp = new KeyApp();
+        var serverPeerTcs = new TaskCompletionSource<DunePeer<KeyApp>>(TaskCreationOptions.RunContinuationsAsynchronously);
+
+        await using var serverDisp = new ShardedWorkerDispatcher<KeyApp>(workerCount: 2);
+        var serverReg = new PacketRegistry<KeyApp>()
+            .RegisterCorrelated<HandshakeRequest>();
+
+        await using var server = new DuneServer<KeyApp>(
+            sharedApp,
+            serverReg,
+            serverDisp,
+            new DuneServerOptions<KeyApp>
+            {
+                BindEndPoint = new IPEndPoint(IPAddress.Loopback, 0),
+                Transport = new NetworkHostOptions { MaxConnections = 8, SendBufferBytes = 262_144 },
+                OnPeerConnected = p => serverPeerTcs.TrySetResult(p),
+            });
+        server.Start();
+
+        using var raw = new Socket(AddressFamily.InterNetwork, SocketType.Stream, ProtocolType.Tcp) { NoDelay = true };
+        await raw.ConnectAsync(server.BoundEndPoint!, TestContext.Current.CancellationToken);
+
+        DunePeer<KeyApp> serverPeer = await serverPeerTcs.Task.WaitAsync(TimeSpan.FromSeconds(3), TestContext.Current.CancellationToken);
+
+        // Hammer serverPeer.Send from 4 threads across the exact ReplyAndEnableEncryption transition!
+        using var stopHammer = new CancellationTokenSource();
+        Task[] hammers = Enumerable.Range(0, 4).Select(t => Task.Run(() =>
+        {
+            int seq = 0;
+            while (!stopHammer.IsCancellationRequested)
+            {
+                serverPeer.Send(new PushNoticePacket { Seq = (t * 100_000) + (++seq) });
+                Thread.Yield();
+            }
+        }, CancellationToken.None)).ToArray();
+
+        // Read every length-prefixed TCP frame in exact wire order until we capture HandshakeResponse + 200 encrypted frames.
+        var wireFrames = new List<byte[]>(2_048);
+        Task reader = Task.Run(async () =>
+        {
+            byte[] header = new byte[2];
+            bool sawHandshake = false;
+            int afterHs = 0;
+
+            while (afterHs < 200)
+            {
+                if (!await ReadExactAsync(raw, header, TestContext.Current.CancellationToken))
+                {
+                    break;
+                }
+
+                int frameLen = BinaryPrimitives.ReadUInt16LittleEndian(header);
+                byte[] payload = new byte[frameLen];
+                if (!await ReadExactAsync(raw, payload, TestContext.Current.CancellationToken))
+                {
+                    break;
+                }
+
+                wireFrames.Add(payload);
+                if (!sawHandshake &&
+                    payload.Length == 10 &&
+                    BinaryPrimitives.ReadUInt16LittleEndian(payload) == HandshakeResponse.PacketId)
+                {
+                    sawHandshake = true;
+                }
+                else if (sawHandshake)
+                {
+                    afterHs++;
+                }
+            }
+        }, TestContext.Current.CancellationToken);
+
+        await Task.Delay(15, TestContext.Current.CancellationToken);
+
+        // Send 2-byte length-prefixed plaintext HandshakeRequest (PacketId=0x0010, CorrelationId=1, ClientNonce=77).
+        byte[] hsReq = new byte[2 + 10];
+        BinaryPrimitives.WriteUInt16LittleEndian(hsReq, 10);
+        BinaryPrimitives.WriteUInt16LittleEndian(hsReq.AsSpan(2), HandshakeRequest.PacketId);
+        BinaryPrimitives.WriteInt32LittleEndian(hsReq.AsSpan(4), 1);
+        BinaryPrimitives.WriteInt32LittleEndian(hsReq.AsSpan(8), 77);
+        await raw.SendAsync(hsReq, SocketFlags.None, TestContext.Current.CancellationToken);
+
+        await reader.WaitAsync(TimeSpan.FromSeconds(5), TestContext.Current.CancellationToken);
+        await stopHammer.CancelAsync();
+        await Task.WhenAll(hammers);
+
+        int hsIdx = wireFrames.FindIndex(static f =>
+            f.Length == 10 &&
+            BinaryPrimitives.ReadUInt16LittleEndian(f) == HandshakeResponse.PacketId);
+
+        Assert.True(hsIdx >= 0, $"HandshakeResponse not found in {wireFrames.Count} TCP frames.");
+        Assert.Equal(78, BinaryPrimitives.ReadInt32LittleEndian(wireFrames[hsIdx].AsSpan(6)));
+
+        using var clientCipher = new AesGcmPacketCipher(sharedApp.SharedKey, sharedApp.SharedSalt, CipherEndpointRole.Client);
+
+        // Every frame BEFORE HandshakeResponse must be valid 6-byte plaintext PushNoticePacket.
+        for (int i = 0; i < hsIdx; i++)
+        {
+            Assert.Equal(6, wireFrames[i].Length);
+            Assert.Equal(PushNoticePacket.PacketId, BinaryPrimitives.ReadUInt16LittleEndian(wireFrames[i]));
+        }
+
+        // Every frame AFTER HandshakeResponse must decrypt strictly in sequence via AesGcmPacketCipher (0 plaintext leaks!).
+        int encryptedAfter = 0;
+        for (int i = hsIdx + 1; i < wireFrames.Count; i++)
+        {
+            byte[] payload = wireFrames[i];
+            Assert.Equal(6 + AesGcmPacketCipher.TagSizeBytes, payload.Length);
+            Assert.True(clientCipher.TryDecryptInPlace(payload, out int plainLen), $"Failed to decrypt frame #{i - hsIdx} after upgrade.");
+            Assert.Equal(6, plainLen);
+            Assert.Equal(PushNoticePacket.PacketId, BinaryPrimitives.ReadUInt16LittleEndian(payload));
+            encryptedAfter++;
+        }
+
+        Assert.Equal(200, encryptedAfter);
+        await server.StopAsync(TestContext.Current.CancellationToken);
+    }
+
+    private static async Task<bool> ReadExactAsync(Socket socket, byte[] buffer, CancellationToken ct)
+    {
+        int read = 0;
+        while (read < buffer.Length)
+        {
+            int n = await socket.ReceiveAsync(buffer.AsMemory(read), SocketFlags.None, ct);
+            if (n <= 0)
+            {
+                return false;
+            }
+
+            read += n;
+        }
+
+        return true;
     }
 }

@@ -6,6 +6,8 @@ namespace DuneNetworkingInfrastructure.Security;
 /// <summary>
 /// Hardware-accelerated, zero-allocation in-place AES-GCM cipher with directional sequence nonces
 /// and AAD binding of frame plaintext length and stream sequence.
+/// Thread-safe for full-duplex concurrent <see cref="TryEncryptInPlace"/>, <see cref="TryDecryptInPlace"/>,
+/// and <see cref="Dispose"/>.
 /// </summary>
 public sealed class AesGcmPacketCipher : IPacketCipher
 {
@@ -18,6 +20,8 @@ public sealed class AesGcmPacketCipher : IPacketCipher
     private const uint ClientToServerDirection = 0x43_53_44_4Eu;
     private const uint ServerToClientDirection = 0x53_43_44_4Eu;
 
+    private readonly Lock _encryptLock = new();
+    private readonly Lock _decryptLock = new();
     private readonly AesGcm _encryptGcm;
     private readonly AesGcm _decryptGcm;
     private readonly byte[] _salt;
@@ -63,26 +67,35 @@ public sealed class AesGcmPacketCipher : IPacketCipher
     {
         if (Volatile.Read(ref _disposed) != 0 ||
             plaintextLength < 0 ||
-            buffer.Length < plaintextLength + TagSizeBytes ||
-            _outboundSequence == ulong.MaxValue)
+            buffer.Length < TagSizeBytes ||
+            plaintextLength > buffer.Length - TagSizeBytes)
         {
             ciphertextLength = 0;
             return false;
         }
 
-        ulong seq = _outboundSequence;
         Span<byte> nonce = stackalloc byte[SaltSizeBytes];
-        BuildNonce(nonce, _outboundDirection, seq);
-
         Span<byte> aad = stackalloc byte[12];
-        BinaryPrimitives.WriteInt32LittleEndian(aad, plaintextLength);
-        BinaryPrimitives.WriteUInt64LittleEndian(aad.Slice(4), seq);
-
         Span<byte> dataSlice = buffer.Slice(0, plaintextLength);
         Span<byte> tagSlice = buffer.Slice(plaintextLength, TagSizeBytes);
-        _encryptGcm.Encrypt(nonce, dataSlice, dataSlice, tagSlice, aad);
 
-        _outboundSequence = seq + 1;
+        // Serialize _encryptGcm and _outboundSequence without contending with concurrent Decrypt calls.
+        using (_encryptLock.EnterScope())
+        {
+            if (Volatile.Read(ref _disposed) != 0 || _outboundSequence == ulong.MaxValue)
+            {
+                ciphertextLength = 0;
+                return false;
+            }
+
+            ulong seq = _outboundSequence;
+            BuildNonce(nonce, _outboundDirection, seq);
+            BinaryPrimitives.WriteInt32LittleEndian(aad, plaintextLength);
+            BinaryPrimitives.WriteUInt64LittleEndian(aad.Slice(4), seq);
+            _encryptGcm.Encrypt(nonce, dataSlice, dataSlice, tagSlice, aad);
+            _outboundSequence = seq + 1;
+        }
+
         ciphertextLength = plaintextLength + TagSizeBytes;
         return true;
     }
@@ -90,34 +103,41 @@ public sealed class AesGcmPacketCipher : IPacketCipher
     /// <inheritdoc />
     public bool TryDecryptInPlace(Span<byte> buffer, out int plaintextLength)
     {
-        if (Volatile.Read(ref _disposed) != 0 ||
-            buffer.Length < TagSizeBytes ||
-            _inboundSequence == ulong.MaxValue)
+        if (Volatile.Read(ref _disposed) != 0 || buffer.Length < TagSizeBytes)
         {
             plaintextLength = 0;
             return false;
         }
 
         int plainLen = buffer.Length - TagSizeBytes;
-        ulong seq = _inboundSequence;
-
         Span<byte> nonce = stackalloc byte[SaltSizeBytes];
-        BuildNonce(nonce, _inboundDirection, seq);
-
         Span<byte> aad = stackalloc byte[12];
-        BinaryPrimitives.WriteInt32LittleEndian(aad, plainLen);
-        BinaryPrimitives.WriteUInt64LittleEndian(aad.Slice(4), seq);
-
         Span<byte> dataSlice = buffer.Slice(0, plainLen);
         ReadOnlySpan<byte> tagSlice = buffer.Slice(plainLen, TagSizeBytes);
 
-        if (!TryDecryptCore(nonce, dataSlice, tagSlice, aad))
+        // Serialize _decryptGcm, _inboundSequence, and Dispose() without contending with concurrent Encrypt calls.
+        using (_decryptLock.EnterScope())
         {
-            plaintextLength = 0;
-            return false;
+            if (Volatile.Read(ref _disposed) != 0 || _inboundSequence == ulong.MaxValue)
+            {
+                plaintextLength = 0;
+                return false;
+            }
+
+            ulong seq = _inboundSequence;
+            BuildNonce(nonce, _inboundDirection, seq);
+            BinaryPrimitives.WriteInt32LittleEndian(aad, plainLen);
+            BinaryPrimitives.WriteUInt64LittleEndian(aad.Slice(4), seq);
+
+            if (!TryDecryptCore(nonce, dataSlice, tagSlice, aad))
+            {
+                plaintextLength = 0;
+                return false;
+            }
+
+            _inboundSequence = seq + 1;
         }
 
-        _inboundSequence = seq + 1;
         plaintextLength = plainLen;
         return true;
     }
@@ -130,9 +150,16 @@ public sealed class AesGcmPacketCipher : IPacketCipher
             return;
         }
 
-        _encryptGcm.Dispose();
-        _decryptGcm.Dispose();
-        CryptographicOperations.ZeroMemory(_salt);
+        // Fixed lock order (_encryptLock -> _decryptLock) prevents racing active Encrypt/Decrypt calls.
+        using (_encryptLock.EnterScope())
+        {
+            using (_decryptLock.EnterScope())
+            {
+                _encryptGcm.Dispose();
+                _decryptGcm.Dispose();
+                CryptographicOperations.ZeroMemory(_salt);
+            }
+        }
     }
 
     private void BuildNonce(Span<byte> nonce, uint directionPrefix, ulong sequence)
@@ -152,6 +179,7 @@ public sealed class AesGcmPacketCipher : IPacketCipher
         ReadOnlySpan<byte> tag,
         ReadOnlySpan<byte> aad)
     {
+        // Isolated BCL boundary: AesGcm.Decrypt throws CryptographicException on authentication failure.
         try
         {
             _decryptGcm.Decrypt(nonce, inPlaceData, tag, inPlaceData, aad);

@@ -92,6 +92,7 @@ public sealed class PacketDispatcherTests
                         }
 
                         peerStage[p.Handle.SlotIndex] = current + 1;
+                        return true;
                     },
                     plaintextLength: 2,
                     packetId: 1,
@@ -157,6 +158,7 @@ public sealed class PacketDispatcherTests
                     }
 
                     nextExpected = seq + 1;
+                    return true;
                 },
                 plaintextLength: 2,
                 packetId: 1,

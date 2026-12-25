@@ -38,7 +38,7 @@ All packet deserialization, handlers, and connect/disconnect callbacks run **off
 
 ```bash
 dotnet build DuneNetworkingApplicationInfrastructure.sln -c Release
-dotnet test DuneNetworkingApplicationInfrastructure.sln -c Release
+dotnet test -c Release
 ```
 
 To reference it in your project:
@@ -169,8 +169,7 @@ peer.ReplyAndEnableEncryption(in req, response, new AesGcmPacketCipher(key, salt
 client.Peer!.EnableEncryption(new AesGcmPacketCipher(key, salt, CipherEndpointRole.Client));
 
 // Rooms / groups (zero-allocation lock-free snapshot broadcast)
-var room = server.Sessions.GetOrCreateSession("lobby");
-server.Sessions.JoinSession(peer, room);
+var room = server.Sessions.JoinSession(peer, "lobby");
 room.Broadcast(new PingPacket { Ticks = Environment.TickCount64 });
 ```
 

@@ -184,7 +184,6 @@ public sealed class ShardedWorkerDispatcher<TApp> : IPacketDispatcher<TApp>, IAs
 
         internal bool TryEnqueue(NetworkWorkItem<TApp> item)
         {
-            bool shouldSignal = false;
             using (_lock.EnterScope())
             {
                 if (_completed != 0)
@@ -209,13 +208,8 @@ public sealed class ShardedWorkerDispatcher<TApp> : IPacketDispatcher<TApp>, IAs
                 if (_waiting)
                 {
                     _waiting = false;
-                    shouldSignal = true;
+                    _signal.Set();
                 }
-            }
-
-            if (shouldSignal)
-            {
-                _signal.Set();
             }
 
             return true;
@@ -227,9 +221,8 @@ public sealed class ShardedWorkerDispatcher<TApp> : IPacketDispatcher<TApp>, IAs
             {
                 Volatile.Write(ref _completed, 1);
                 _waiting = false;
+                _signal.Set();
             }
-
-            _signal.Set();
         }
 
         internal void JoinAndDispose(int callerThreadId)
@@ -239,7 +232,10 @@ public sealed class ShardedWorkerDispatcher<TApp> : IPacketDispatcher<TApp>, IAs
                 _thread.Join();
             }
 
-            Dispose();
+            using (_lock.EnterScope())
+            {
+                _signal.Dispose();
+            }
         }
 
         public void Dispose()
@@ -333,7 +329,7 @@ public sealed class ShardedWorkerDispatcher<TApp> : IPacketDispatcher<TApp>, IAs
 
         private void GrowLocked()
         {
-            int newCapacity = _buffer.Length * 2;
+            int newCapacity = _buffer.Length >= (int.MaxValue / 2) ? int.MaxValue : _buffer.Length * 2;
             if (_maxCapacity > 0 && newCapacity > _maxCapacity)
             {
                 newCapacity = _maxCapacity;
