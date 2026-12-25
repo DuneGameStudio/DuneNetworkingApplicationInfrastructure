@@ -1,10 +1,10 @@
 using System.Buffers.Binary;
-using DuneNetworking;
+using DuneNetworkingUDP;
 using DuneNetworkingInfrastructure.Security;
 
 namespace DuneNetworkingInfrastructure.Packets;
 
-internal ref struct PacketFrameWriter<TPacket> : IFrameWriter
+internal ref struct PacketFrameWriter<TPacket> : IUdpFrameWriter
     where TPacket : IPacketData<TPacket>
 {
     private readonly TPacket _packet;

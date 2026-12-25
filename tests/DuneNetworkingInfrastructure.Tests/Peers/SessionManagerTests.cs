@@ -1,4 +1,4 @@
-using DuneNetworking;
+using DuneNetworkingUDP;
 using DuneNetworkingInfrastructure.Packets;
 using DuneNetworkingInfrastructure.Peers;
 
@@ -19,7 +19,7 @@ public sealed class SessionManagerTests
     }
 
     private static DunePeer<EmptyApp> CreateStubPeer(int slot) =>
-        new(null, new ConnectionHandle(slot, 1), null, EmptyApp.Instance, 1_024, 16, 0, true, null, null, null, null);
+        new(null, new UdpConnectionHandle(slot, 1), null, EmptyApp.Instance, 1_024, 16, 0, true, UdpDeliveryMode.UnreliableSequenced, null, null, null, null);
 
     [Fact]
     public void JoinMoveLeaveAndRemoveSession_MaintainExactMembership()

@@ -1,7 +1,7 @@
 using System.Collections.Concurrent;
 using System.Net;
 using System.Net.Sockets;
-using DuneNetworking;
+using DuneNetworkingUDP;
 using DuneNetworkingInfrastructure.Correlation;
 using DuneNetworkingInfrastructure.Dispatch;
 using DuneNetworkingInfrastructure.Packets;
@@ -15,10 +15,8 @@ public sealed class ReconnectPolicyTests
     {
         public static ushort PacketId => 0x0020;
         public int CorrelationId { get; set; }
-
         public int GetMaxByteCount() => 0;
         public bool TryWrite(ref PacketWriter writer) => true;
-
         public static bool TryRead(ref PacketReader reader, out HoldRequest packet)
         {
             packet = default;
@@ -31,20 +29,14 @@ public sealed class ReconnectPolicyTests
         public static ushort PacketId => 0x0021;
         public int CorrelationId { get; set; }
         public int Value;
-
         public int GetMaxByteCount() => 4;
         public bool TryWrite(ref PacketWriter writer) => writer.TryWriteInt32(Value);
-
         public static bool TryRead(ref PacketReader reader, out PingReq packet)
         {
             packet = default;
             return reader.TryReadInt32(out packet.Value);
         }
-
-        public void Execute(DunePeer<EmptyApp> peer)
-        {
-            peer.Reply(in this, new PingResp { Value = Value + 1 });
-        }
+        public void Execute(DunePeer<EmptyApp> peer) => peer.Reply(in this, new PingResp { Value = Value + 1 });
     }
 
     private struct PingResp : ICorrelatedPacketData<PingResp>
@@ -52,10 +44,8 @@ public sealed class ReconnectPolicyTests
         public static ushort PacketId => 0x0022;
         public int CorrelationId { get; set; }
         public int Value;
-
         public int GetMaxByteCount() => 4;
         public bool TryWrite(ref PacketWriter writer) => writer.TryWriteInt32(Value);
-
         public static bool TryRead(ref PacketReader reader, out PingResp packet)
         {
             packet = default;
@@ -78,9 +68,8 @@ public sealed class ReconnectPolicyTests
         Assert.Equal(TimeSpan.FromMilliseconds(200), policy.ComputeDelay(1));
         Assert.Equal(TimeSpan.FromMilliseconds(400), policy.ComputeDelay(2));
         Assert.Equal(TimeSpan.FromSeconds(1), policy.ComputeDelay(10));
-        Assert.Equal(TimeSpan.FromSeconds(1), policy.ComputeDelay(10_000)); // Overflow guard!
+        Assert.Equal(TimeSpan.FromSeconds(1), policy.ComputeDelay(10_000));
 
-        // Multiplier < 1.0, NaN, and Infinity normalize safely to 1.0.
         var badMult = new ReconnectPolicy { InitialDelay = TimeSpan.FromMilliseconds(50), MaxDelay = TimeSpan.FromSeconds(5), BackoffMultiplier = 0.2 };
         Assert.Equal(TimeSpan.FromMilliseconds(50), badMult.ComputeDelay(5));
 
@@ -90,7 +79,6 @@ public sealed class ReconnectPolicyTests
         var infMult = new ReconnectPolicy { InitialDelay = TimeSpan.FromMilliseconds(50), MaxDelay = TimeSpan.FromSeconds(5), BackoffMultiplier = double.PositiveInfinity };
         Assert.Equal(TimeSpan.FromMilliseconds(50), infMult.ComputeDelay(5));
 
-        // Symmetric jitter draws in [1 - j, 1 + j] and caps at MaxDelay.
         var jittered = new ReconnectPolicy
         {
             InitialDelay = TimeSpan.FromMilliseconds(200),
@@ -100,13 +88,12 @@ public sealed class ReconnectPolicyTests
         };
         Assert.Equal(TimeSpan.FromMilliseconds(100), jittered.ComputeDelay(0, unitRandomSample: 0.0));
         Assert.Equal(TimeSpan.FromMilliseconds(200), jittered.ComputeDelay(0, unitRandomSample: 0.5));
-        Assert.Equal(TimeSpan.FromMilliseconds(250), jittered.ComputeDelay(0, unitRandomSample: 1.0)); // Capped at MaxDelay!
+        Assert.Equal(TimeSpan.FromMilliseconds(250), jittered.ComputeDelay(0, unitRandomSample: 1.0));
     }
 
     [Fact]
     public async Task ServerRestart_FailsPendingRequestWithConnectionLost_AndAutoReconnectsCleanly()
     {
-        // Reserve a free loopback port so server 2 can rebind on the exact same port.
         await using var disp1 = new ShardedWorkerDispatcher<EmptyApp>(workerCount: 1);
         var reg1 = new PacketRegistry<EmptyApp>().RegisterCorrelated<PingReq>();
         var server1 = new DuneServer<EmptyApp>(
@@ -116,7 +103,7 @@ public sealed class ReconnectPolicyTests
             new DuneServerOptions<EmptyApp>
             {
                 BindEndPoint = new IPEndPoint(IPAddress.Loopback, 0),
-                Transport = new NetworkHostOptions { MaxConnections = 4 },
+                Transport = new UdpNetworkHostOptions { MaxConnections = 4 },
             });
         server1.Start();
         IPEndPoint endpoint = server1.BoundEndPoint!;
@@ -135,7 +122,7 @@ public sealed class ReconnectPolicyTests
             new DuneClientOptions<EmptyApp>
             {
                 RemoteEndPoint = endpoint,
-                ConnectTimeout = TimeSpan.FromSeconds(2),
+                ConnectTimeout = TimeSpan.FromSeconds(1),
                 Reconnect = new ReconnectPolicy
                 {
                     Enabled = true,
@@ -157,12 +144,10 @@ public sealed class ReconnectPolicyTests
 
         Assert.True((await client.ConnectAsync(TestContext.Current.CancellationToken)).IsSuccess);
 
-        // Send a request that will never be answered (HoldRequest isn't registered on server1),
-        // then drop server1 -> pending request MUST fail immediately with ConnectionLost!
         ValueTask<CorrelationResult<PingResp>> pendingReq = client.SendRequestAsync<HoldRequest, PingResp>(
             new HoldRequest(),
             TimeSpan.FromSeconds(10),
-            TestContext.Current.CancellationToken);
+            cancellationToken: TestContext.Current.CancellationToken);
 
         await server1.DisposeAsync();
 
@@ -170,7 +155,6 @@ public sealed class ReconnectPolicyTests
         Assert.False(lostRes.IsSuccess);
         Assert.Equal(CorrelationFailure.ConnectionLost, lostRes.Failure);
 
-        // Bring up server2 on the same endpoint -> client must transition Reconnecting -> Connected!
         await using var disp2 = new ShardedWorkerDispatcher<EmptyApp>(workerCount: 1);
         var reg2 = new PacketRegistry<EmptyApp>().RegisterCorrelated<PingReq>();
         await using var server2 = new DuneServer<EmptyApp>(
@@ -180,7 +164,7 @@ public sealed class ReconnectPolicyTests
             new DuneServerOptions<EmptyApp>
             {
                 BindEndPoint = endpoint,
-                Transport = new NetworkHostOptions { MaxConnections = 4 },
+                Transport = new UdpNetworkHostOptions { MaxConnections = 4 },
             });
         server2.Start();
 
@@ -188,15 +172,13 @@ public sealed class ReconnectPolicyTests
         Assert.Equal(ClientConnectionState.Connected, client.State);
         Assert.Contains(ClientConnectionState.Reconnecting, states);
 
-        // New request over the reconnected peer succeeds!
         CorrelationResult<PingResp> ok = await client.SendRequestAsync<PingReq, PingResp>(
             new PingReq { Value = 99 },
             TimeSpan.FromSeconds(5),
-            TestContext.Current.CancellationToken);
+            cancellationToken: TestContext.Current.CancellationToken);
         Assert.True(ok.IsSuccess);
         Assert.Equal(100, ok.Response.Value);
 
-        // Deliberate DisconnectAsync suppresses reconnect and stays Disconnected.
         await client.DisconnectAsync();
         await Task.Delay(150, TestContext.Current.CancellationToken);
         Assert.Equal(ClientConnectionState.Disconnected, client.State);
@@ -206,30 +188,28 @@ public sealed class ReconnectPolicyTests
     public async Task InitialFailureAndExhaustedRetries_TransitionToExactTerminalStates()
     {
         int unusedPort;
-        using (var probe = new Socket(AddressFamily.InterNetwork, SocketType.Stream, ProtocolType.Tcp))
+        using (var probe = new Socket(AddressFamily.InterNetwork, SocketType.Dgram, ProtocolType.Udp))
         {
             probe.Bind(new IPEndPoint(IPAddress.Loopback, 0));
             unusedPort = ((IPEndPoint)probe.LocalEndPoint!).Port;
         }
 
         await using var disp = new ShardedWorkerDispatcher<EmptyApp>(workerCount: 1);
-        var reg = new PacketRegistry<EmptyApp>();
-
         await using var client = new DuneClient<EmptyApp>(
             EmptyApp.Instance,
-            reg,
+            new PacketRegistry<EmptyApp>(),
             disp,
             new DuneClientOptions<EmptyApp>
             {
                 RemoteEndPoint = new IPEndPoint(IPAddress.Loopback, unusedPort),
+                ConnectTimeout = TimeSpan.FromMilliseconds(250),
                 Reconnect = new ReconnectPolicy { Enabled = false },
             });
 
-        ConnectResult res = await client.ConnectAsync(TestContext.Current.CancellationToken);
+        UdpConnectResult res = await client.ConnectAsync(TestContext.Current.CancellationToken);
         Assert.False(res.IsSuccess);
         Assert.Equal(ClientConnectionState.FailedInitial, client.State);
 
-        // Now test FailedRetriesExhausted when server shuts down permanently after initial connect.
         await using var sDisp = new ShardedWorkerDispatcher<EmptyApp>(workerCount: 1);
         var server = new DuneServer<EmptyApp>(
             EmptyApp.Instance,
@@ -238,7 +218,7 @@ public sealed class ReconnectPolicyTests
             new DuneServerOptions<EmptyApp>
             {
                 BindEndPoint = new IPEndPoint(IPAddress.Loopback, 0),
-                Transport = new NetworkHostOptions { MaxConnections = 2 },
+                Transport = new UdpNetworkHostOptions { MaxConnections = 2 },
             });
         server.Start();
 
@@ -250,6 +230,7 @@ public sealed class ReconnectPolicyTests
             new DuneClientOptions<EmptyApp>
             {
                 RemoteEndPoint = server.BoundEndPoint!,
+                ConnectTimeout = TimeSpan.FromMilliseconds(200),
                 Reconnect = new ReconnectPolicy
                 {
                     Enabled = true,
@@ -271,5 +252,60 @@ public sealed class ReconnectPolicyTests
 
         await exhaustedTcs.Task.WaitAsync(TimeSpan.FromSeconds(5), TestContext.Current.CancellationToken);
         Assert.Equal(ClientConnectionState.FailedRetriesExhausted, c2.State);
+    }
+
+    [Fact]
+    public async Task DisconnectAsync_And_DisposeAsync_Racing_ActiveReconnectLoop_NeverThrowsObjectDisposed()
+    {
+        await using var clientDisp = new ShardedWorkerDispatcher<EmptyApp>(workerCount: 1);
+
+        for (int iter = 0; iter < 15; iter++)
+        {
+            await using var sDisp = new ShardedWorkerDispatcher<EmptyApp>(workerCount: 1);
+            var server = new DuneServer<EmptyApp>(
+                EmptyApp.Instance,
+                new PacketRegistry<EmptyApp>(),
+                sDisp,
+                new DuneServerOptions<EmptyApp>
+                {
+                    BindEndPoint = new IPEndPoint(IPAddress.Loopback, 0),
+                    Transport = new UdpNetworkHostOptions { MaxConnections = 2, RequireHandshakeCookie = false },
+                });
+            server.Start();
+
+            var client = new DuneClient<EmptyApp>(
+                EmptyApp.Instance,
+                new PacketRegistry<EmptyApp>(),
+                clientDisp,
+                new DuneClientOptions<EmptyApp>
+                {
+                    RemoteEndPoint = server.BoundEndPoint!,
+                    ConnectTimeout = TimeSpan.FromMilliseconds(200),
+                    Reconnect = new ReconnectPolicy
+                    {
+                        Enabled = true,
+                        MaxAttempts = 10,
+                        InitialDelay = TimeSpan.FromMilliseconds(5),
+                        MaxDelay = TimeSpan.FromMilliseconds(20),
+                    },
+                });
+
+            Assert.True((await client.ConnectAsync(TestContext.Current.CancellationToken)).IsSuccess);
+            await server.DisposeAsync();
+
+            // Race DisconnectAsync or DisposeAsync directly against the spinning reconnect loop.
+            await Task.Delay(iter % 10, TestContext.Current.CancellationToken);
+            if ((iter & 1) == 0)
+            {
+                await client.DisconnectAsync();
+                await client.DisposeAsync();
+            }
+            else
+            {
+                await client.DisposeAsync();
+            }
+
+            Assert.Equal(ClientConnectionState.Disposed, client.State);
+        }
     }
 }

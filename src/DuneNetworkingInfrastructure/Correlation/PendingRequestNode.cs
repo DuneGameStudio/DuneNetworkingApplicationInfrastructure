@@ -1,6 +1,6 @@
 using System.Diagnostics;
 using System.Threading.Tasks.Sources;
-using DuneNetworking;
+using DuneNetworkingUDP;
 
 namespace DuneNetworkingInfrastructure.Correlation;
 
@@ -25,7 +25,7 @@ internal abstract class PendingRequestEntry
 
     protected bool TryClaim() => Interlocked.CompareExchange(ref _state, StateClaimed, StatePending) == StatePending;
 
-    internal abstract void Fail(CorrelationFailure failure, SendStatus sendStatus = SendStatus.Queued);
+    internal abstract void Fail(CorrelationFailure failure, UdpSendStatus sendStatus = UdpSendStatus.Sent);
 
     protected TimeSpan ComputeElapsed()
     {
@@ -104,7 +104,7 @@ internal sealed class PendingRequestNode<TResponse> : PendingRequestEntry, IValu
         return true;
     }
 
-    internal override void Fail(CorrelationFailure failure, SendStatus sendStatus = SendStatus.Queued)
+    internal override void Fail(CorrelationFailure failure, UdpSendStatus sendStatus = UdpSendStatus.Sent)
     {
         if (!TryClaim())
         {
@@ -186,7 +186,7 @@ internal sealed class CallbackPendingRequestNode<TResponse> : PendingRequestEntr
         return true;
     }
 
-    internal override void Fail(CorrelationFailure failure, SendStatus sendStatus = SendStatus.Queued)
+    internal override void Fail(CorrelationFailure failure, UdpSendStatus sendStatus = UdpSendStatus.Sent)
     {
         if (!TryClaim())
         {

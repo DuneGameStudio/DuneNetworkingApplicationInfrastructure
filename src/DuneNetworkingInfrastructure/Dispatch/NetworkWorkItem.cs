@@ -1,13 +1,13 @@
 using System.Buffers.Binary;
-using DuneNetworking;
+using DuneNetworkingUDP;
 using DuneNetworkingInfrastructure.Packets;
 using DuneNetworkingInfrastructure.Peers;
 
 namespace DuneNetworkingInfrastructure.Dispatch;
 
 /// <summary>
-/// Zero-allocation value-type work item handed from Layer 2's I/O thread to <see cref="IPacketDispatcher{TApp}"/>.
-/// Carries a zero-copy <see cref="FrameLease"/> for packet items. Ownership transfers to the dispatcher
+/// Zero-allocation value-type work item handed from the I/O thread to <see cref="IPacketDispatcher{TApp}"/>.
+/// Carries a zero-copy <see cref="UdpFrameLease"/> for packet items. Ownership transfers to the dispatcher
 /// when <see cref="IPacketDispatcher{TApp}.TryEnqueue"/> returns <see langword="true"/>;
 /// callers must invoke <see cref="Execute"/> or <see cref="Discard"/> exactly once.
 /// </summary>
@@ -15,12 +15,12 @@ namespace DuneNetworkingInfrastructure.Dispatch;
 public struct NetworkWorkItem<TApp>
 {
     private readonly DunePeer<TApp>? _peer;
-    private FrameLease _lease;
+    private UdpFrameLease _lease;
     private readonly PacketTrampoline<TApp>? _trampoline;
     private readonly PacketRegistry<TApp>? _registry;
     private readonly int _plaintextLength;
     private readonly int _wireCorrelationId;
-    private readonly DisconnectReason _reason;
+    private readonly UdpDisconnectReason _reason;
     private readonly NetworkWorkKind _kind;
     private readonly ushort _packetId;
     private readonly ushort _batchCount;
@@ -28,38 +28,38 @@ public struct NetworkWorkItem<TApp>
     private readonly bool _disconnectOnInvalidInbound;
 
     internal static NetworkWorkItem<TApp> CreateConnected(DunePeer<TApp> peer) =>
-        new(peer, default, null, null, 0, 0, DisconnectReason.None, NetworkWorkKind.Connected, 0, 0, false, false);
+        new(peer, default, null, null, 0, 0, UdpDisconnectReason.None, NetworkWorkKind.Connected, 0, 0, false, false);
 
-    internal static NetworkWorkItem<TApp> CreateDisconnected(DunePeer<TApp> peer, DisconnectReason reason) =>
+    internal static NetworkWorkItem<TApp> CreateDisconnected(DunePeer<TApp> peer, UdpDisconnectReason reason) =>
         new(peer, default, null, null, 0, 0, reason, NetworkWorkKind.Disconnected, 0, 0, false, false);
 
     internal static NetworkWorkItem<TApp> CreatePacket(
         DunePeer<TApp> peer,
-        FrameLease lease,
+        UdpFrameLease lease,
         PacketTrampoline<TApp> trampoline,
         int plaintextLength,
         ushort packetId,
         int wireCorrelationId,
         bool isCorrelated) =>
-        new(peer, lease, trampoline, null, plaintextLength, wireCorrelationId, DisconnectReason.None, NetworkWorkKind.Packet, packetId, 0, isCorrelated, false);
+        new(peer, lease, trampoline, null, plaintextLength, wireCorrelationId, UdpDisconnectReason.None, NetworkWorkKind.Packet, packetId, 0, isCorrelated, false);
 
     internal static NetworkWorkItem<TApp> CreatePacketBatch(
         DunePeer<TApp> peer,
-        FrameLease lease,
+        UdpFrameLease lease,
         PacketRegistry<TApp> registry,
         int plaintextLength,
         ushort batchCount,
         bool disconnectOnInvalidInbound) =>
-        new(peer, lease, null, registry, plaintextLength, 0, DisconnectReason.None, NetworkWorkKind.PacketBatch, PacketBatchWriter.BatchPacketId, batchCount, false, disconnectOnInvalidInbound);
+        new(peer, lease, null, registry, plaintextLength, 0, UdpDisconnectReason.None, NetworkWorkKind.PacketBatch, PacketBatchWriter.BatchPacketId, batchCount, false, disconnectOnInvalidInbound);
 
     private NetworkWorkItem(
         DunePeer<TApp> peer,
-        FrameLease lease,
+        UdpFrameLease lease,
         PacketTrampoline<TApp>? trampoline,
         PacketRegistry<TApp>? registry,
         int plaintextLength,
         int wireCorrelationId,
-        DisconnectReason reason,
+        UdpDisconnectReason reason,
         NetworkWorkKind kind,
         ushort packetId,
         ushort batchCount,
@@ -90,15 +90,15 @@ public struct NetworkWorkItem<TApp>
     public readonly ushort PacketId => _packetId;
 
     /// <summary>Gets the disconnect reason when <see cref="Kind"/> is <see cref="NetworkWorkKind.Disconnected"/>.</summary>
-    public readonly DisconnectReason Reason => _reason;
+    public readonly UdpDisconnectReason Reason => _reason;
 
     /// <summary>
     /// Executes this item on the caller's execution thread and guarantees release of any underlying
-    /// <see cref="FrameLease"/> via <see langword="finally"/> even if user logic throws.
+    /// <see cref="UdpFrameLease"/> via <see langword="finally"/> even if user logic throws.
     /// </summary>
     public void Execute()
     {
-        FrameLease lease = _lease;
+        UdpFrameLease lease = _lease;
         _lease = default;
 
         try
@@ -200,14 +200,14 @@ public struct NetworkWorkItem<TApp>
         peer.ReportDrop(PacketDirection.Inbound, PacketDropReason.MalformedEnvelope, packetId);
         if (_disconnectOnInvalidInbound)
         {
-            peer.Disconnect(DisconnectReason.ProtocolError);
+            peer.Disconnect(UdpDisconnectReason.ProtocolError);
         }
     }
 
-    /// <summary>Releases any underlying <see cref="FrameLease"/> without invoking application logic.</summary>
+    /// <summary>Releases any underlying <see cref="UdpFrameLease"/> without invoking application logic.</summary>
     public void Discard()
     {
-        FrameLease lease = _lease;
+        UdpFrameLease lease = _lease;
         _lease = default;
         lease.Dispose();
         if (_kind == NetworkWorkKind.Disconnected)

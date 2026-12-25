@@ -1,4 +1,4 @@
-using DuneNetworking;
+using DuneNetworkingUDP;
 using DuneNetworkingInfrastructure.Correlation;
 using DuneNetworkingInfrastructure.Peers;
 

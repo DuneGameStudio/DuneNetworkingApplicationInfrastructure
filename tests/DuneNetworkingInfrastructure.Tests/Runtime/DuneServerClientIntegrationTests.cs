@@ -1,6 +1,6 @@
 using System.Collections.Concurrent;
 using System.Net;
-using DuneNetworking;
+using DuneNetworkingUDP;
 using DuneNetworkingInfrastructure.Correlation;
 using DuneNetworkingInfrastructure.Dispatch;
 using DuneNetworkingInfrastructure.Packets;
@@ -35,10 +35,8 @@ public sealed class DuneServerClientIntegrationTests
 
         public int GetMaxByteCount() =>
             PacketWriter.GetMaxStringByteCount(Username) + PacketWriter.GetMaxStringByteCount(Token);
-
         public bool TryWrite(ref PacketWriter writer) =>
             writer.TryWriteString(Username) && writer.TryWriteString(Token);
-
         public static bool TryRead(ref PacketReader reader, out LoginRequest packet)
         {
             packet = default;
@@ -67,7 +65,7 @@ public sealed class DuneServerClientIntegrationTests
 
             if (!ok)
             {
-                peer.DisconnectAfterFlush(DisconnectReason.LocalDisconnect);
+                peer.Disconnect(UdpDisconnectReason.LocalDisconnect);
             }
         }
     }
@@ -80,10 +78,8 @@ public sealed class DuneServerClientIntegrationTests
         public string? Message;
 
         public int GetMaxByteCount() => 1 + PacketWriter.GetMaxStringByteCount(Message);
-
         public bool TryWrite(ref PacketWriter writer) =>
             writer.TryWriteBool(Accepted) && writer.TryWriteString(Message);
-
         public static bool TryRead(ref PacketReader reader, out LoginResponse packet)
         {
             packet = default;
@@ -98,7 +94,6 @@ public sealed class DuneServerClientIntegrationTests
 
         public int GetMaxByteCount() => PacketWriter.GetMaxStringByteCount(Text);
         public bool TryWrite(ref PacketWriter writer) => writer.TryWriteString(Text);
-
         public static bool TryRead(ref PacketReader reader, out ChatBroadcast packet)
         {
             packet = default;
@@ -121,17 +116,14 @@ public sealed class DuneServerClientIntegrationTests
 
         public int GetMaxByteCount() => PacketWriter.GetMaxStringByteCount(Text);
         public bool TryWrite(ref PacketWriter writer) => writer.TryWriteString(Text);
-
         public static bool TryRead(ref PacketReader reader, out EchoStringRequest packet)
         {
             packet = default;
             return reader.TryReadString(out packet.Text);
         }
 
-        public void Execute(DunePeer<TestServerApp> peer)
-        {
+        public void Execute(DunePeer<TestServerApp> peer) =>
             peer.Reply(in this, new EchoStringResponse { Text = Text });
-        }
     }
 
     private struct EchoStringResponse : ICorrelatedPacketData<EchoStringResponse>
@@ -142,7 +134,6 @@ public sealed class DuneServerClientIntegrationTests
 
         public int GetMaxByteCount() => PacketWriter.GetMaxStringByteCount(Text);
         public bool TryWrite(ref PacketWriter writer) => writer.TryWriteString(Text);
-
         public static bool TryRead(ref PacketReader reader, out EchoStringResponse packet)
         {
             packet = default;
@@ -151,7 +142,7 @@ public sealed class DuneServerClientIntegrationTests
     }
 
     [Fact]
-    public async Task EndToEnd_LoginSessionBroadcastLongStringAndFlushReject_RunsStrictlyOffIoThreads()
+    public async Task EndToEnd_LoginSessionBroadcastJumboStringAndReject_RunsStrictlyOffIoThreads()
     {
         var serverApp = new TestServerApp();
         await using var serverDispatcher = new ShardedWorkerDispatcher<TestServerApp>(workerCount: 2);
@@ -168,12 +159,12 @@ public sealed class DuneServerClientIntegrationTests
             new DuneServerOptions<TestServerApp>
             {
                 BindEndPoint = new IPEndPoint(IPAddress.Loopback, 0),
-                Transport = new NetworkHostOptions
+                Transport = new UdpNetworkHostOptions
                 {
                     MaxConnections = 16,
-                    ReceiveBufferBytes = 65_536,
-                    SendBufferBytes = 65_536,
-                    MaxPayloadLength = 30_000,
+                    MaxDatagramBytes = 32_000,
+                    PreAllocatedDatagramSlots = 16,
+                    MaxDatagramSlots = 64,
                 },
                 OnPeerConnected = _ =>
                 {
@@ -197,7 +188,6 @@ public sealed class DuneServerClientIntegrationTests
         serverApp.Server = server;
         server.Start();
 
-        // Client 1 uses ManualPumpDispatcher to prove execution occurs ONLY on caller's Pump() thread!
         var client1App = new TestClientApp();
         using var client1Pump = new ManualPumpDispatcher<TestClientApp>();
         var clientRegistry = new PacketRegistry<TestClientApp>()
@@ -212,24 +202,23 @@ public sealed class DuneServerClientIntegrationTests
             new DuneClientOptions<TestClientApp>
             {
                 RemoteEndPoint = server.BoundEndPoint!,
-                Transport = new NetworkHostOptions
+                Transport = new UdpNetworkHostOptions
                 {
                     MaxConnections = 1,
-                    ReceiveBufferBytes = 65_536,
-                    SendBufferBytes = 65_536,
-                    MaxPayloadLength = 30_000,
+                    MaxDatagramBytes = 32_000,
+                    PreAllocatedDatagramSlots = 8,
+                    MaxDatagramSlots = 32,
                 },
                 Reconnect = new ReconnectPolicy { Enabled = false },
             });
 
-        ConnectResult c1 = await client1.ConnectAsync(TestContext.Current.CancellationToken);
+        UdpConnectResult c1 = await client1.ConnectAsync(TestContext.Current.CancellationToken);
         Assert.True(c1.IsSuccess);
 
-        // Send LoginRequest and pump on caller's thread until response arrives.
         ValueTask<CorrelationResult<LoginResponse>> loginTask = client1.SendRequestAsync<LoginRequest, LoginResponse>(
             new LoginRequest { Username = "Abdo", Token = "valid" },
             TimeSpan.FromSeconds(5),
-            TestContext.Current.CancellationToken);
+            cancellationToken: TestContext.Current.CancellationToken);
 
         while (!loginTask.IsCompleted)
         {
@@ -242,13 +231,12 @@ public sealed class DuneServerClientIntegrationTests
         Assert.True(loginRes.Response.Accepted);
         Assert.Equal("Welcome Abdo", loginRes.Response.Message);
 
-        // Test clamped string reservation: 20,000-char ASCII string has GetMaxStringByteCount = 60,005 > MaxPayloadLength (30,000),
-        // yet actual UTF-8 wire size is 20,008 bytes -> MUST succeed!
+        // Jumbo UDP datagram + clamped string reservation (60,005 max > 31,987 negotiated; actual wire = 20,008 bytes).
         string longAscii = new('Z', 20_000);
         ValueTask<CorrelationResult<EchoStringResponse>> echoTask = client1.SendRequestAsync<EchoStringRequest, EchoStringResponse>(
             new EchoStringRequest { Text = longAscii },
             TimeSpan.FromSeconds(5),
-            TestContext.Current.CancellationToken);
+            cancellationToken: TestContext.Current.CancellationToken);
 
         while (!echoTask.IsCompleted)
         {
@@ -260,7 +248,6 @@ public sealed class DuneServerClientIntegrationTests
         Assert.True(echoRes.IsSuccess);
         Assert.Equal(longAscii, echoRes.Response.Text);
 
-        // Broadcast via lobby session and verify execution runs on the Pump() thread!
         Assert.True(server.Sessions.TryGetSession("lobby", out PeerSession<TestServerApp>? lobby));
         Assert.Equal(1, lobby!.MemberCount);
         lobby.Broadcast(new ChatBroadcast { Text = "hello-room" });
@@ -276,10 +263,9 @@ public sealed class DuneServerClientIntegrationTests
         Assert.Equal("hello-room", await client1App.FirstBroadcast.Task);
         Assert.Equal(pumpThreadId, client1App.ExecuteThreadId);
 
-        // Client 2 sends invalid token -> receives LoginResponse(Accepted=false) BEFORE observing disconnect!
         var client2App = new TestClientApp();
         await using var client2Disp = new ShardedWorkerDispatcher<TestClientApp>(workerCount: 1);
-        var client2Disconnected = new TaskCompletionSource<DisconnectReason>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var client2Disconnected = new TaskCompletionSource<UdpDisconnectReason>(TaskCreationOptions.RunContinuationsAsynchronously);
         var client2Registry = new PacketRegistry<TestClientApp>().RegisterResponse<LoginResponse>();
 
         await using var client2 = new DuneClient<TestClientApp>(
@@ -297,17 +283,17 @@ public sealed class DuneServerClientIntegrationTests
         CorrelationResult<LoginResponse> rejected = await client2.SendRequestAsync<LoginRequest, LoginResponse>(
             new LoginRequest { Username = "BadUser", Token = "invalid" },
             TimeSpan.FromSeconds(5),
-            TestContext.Current.CancellationToken);
+            cancellationToken: TestContext.Current.CancellationToken);
 
         Assert.True(rejected.IsSuccess);
         Assert.False(rejected.Response.Accepted);
         Assert.Equal("Rejected", rejected.Response.Message);
 
-        DisconnectReason c2Reason = await client2Disconnected.Task.WaitAsync(TimeSpan.FromSeconds(5), TestContext.Current.CancellationToken);
-        Assert.Equal(DisconnectReason.RemoteClosed, c2Reason);
+        UdpDisconnectReason c2Reason = await client2Disconnected.Task.WaitAsync(TimeSpan.FromSeconds(5), TestContext.Current.CancellationToken);
+        Assert.Equal(UdpDisconnectReason.RemoteClosed, c2Reason);
 
         await client1.DisconnectAsync();
-        await server.StopAsync(TestContext.Current.CancellationToken);
+        await server.StopAsync();
 
         Assert.Equal(0, serverApp.NonWorkerThreadViolations);
         Assert.Equal(2, serverApp.ConnectedCount);

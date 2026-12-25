@@ -1,32 +1,25 @@
 using System.Buffers.Binary;
-using DuneNetworking;
+using DuneNetworkingUDP;
 using DuneNetworkingInfrastructure.Packets;
-using DuneNetworkingInfrastructure.Peers;
 using DuneNetworkingInfrastructure.Security;
 
 namespace DuneNetworkingInfrastructure.Correlation;
 
-internal ref struct CorrelatedFrameWriter<TPacket, TApp> : IFrameWriter
+internal ref struct CorrelatedFrameWriter<TPacket> : IUdpFrameWriter
     where TPacket : ICorrelatedPacketData<TPacket>
 {
     private readonly TPacket _packet;
     private readonly int _wireCorrelationId;
     private readonly IPacketCipher? _activeCipher;
-    private readonly DunePeer<TApp>? _peerToUpgrade;
-    private readonly IPacketCipher? _cipherToActivate;
 
     internal CorrelatedFrameWriter(
         in TPacket packet,
         int wireCorrelationId,
-        IPacketCipher? activeCipher,
-        DunePeer<TApp>? peerToUpgrade = null,
-        IPacketCipher? cipherToActivate = null)
+        IPacketCipher? activeCipher)
     {
         _packet = packet;
         _wireCorrelationId = wireCorrelationId;
         _activeCipher = activeCipher;
-        _peerToUpgrade = peerToUpgrade;
-        _cipherToActivate = cipherToActivate;
     }
 
     internal bool SerializeFailed { get; private set; }
@@ -55,11 +48,6 @@ internal ref struct CorrelatedFrameWriter<TPacket, TApp> : IFrameWriter
         int plainLen = 6 + writer.Position;
         if (_activeCipher is null)
         {
-            if (_peerToUpgrade is not null && _cipherToActivate is not null)
-            {
-                _peerToUpgrade.CommitOutboundCipher(_cipherToActivate);
-            }
-
             return plainLen;
         }
 

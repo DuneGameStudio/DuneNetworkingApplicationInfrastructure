@@ -1,4 +1,4 @@
-using DuneNetworking;
+using DuneNetworkingUDP;
 using DuneNetworkingInfrastructure.Peers;
 
 namespace DuneNetworkingInfrastructure.Dispatch;
@@ -141,7 +141,7 @@ public sealed class ShardedWorkerDispatcher<TApp> : IPacketDispatcher<TApp>, IAs
             _onHandlerException?.Invoke(peer, packetId, ex);
             if (_exceptionPolicy == HandlerExceptionPolicy.DisconnectPeer)
             {
-                peer.Disconnect(DisconnectReason.ProtocolError);
+                peer.Disconnect(UdpDisconnectReason.ProtocolError);
             }
         }
     }

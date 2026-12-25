@@ -1,6 +1,6 @@
 using System.Buffers.Binary;
 using System.Runtime.CompilerServices;
-using DuneNetworking;
+using DuneNetworkingUDP;
 using DuneNetworkingInfrastructure.Dispatch;
 using DuneNetworkingInfrastructure.Packets;
 using DuneNetworkingInfrastructure.Peers;
@@ -11,8 +11,8 @@ namespace DuneNetworkingInfrastructure;
 internal static class InboundFrameProcessor
 {
     internal static void Process<TApp>(
-        ConnectionContext ctx,
-        FrameLease lease,
+        UdpConnectionContext ctx,
+        UdpFrameLease lease,
         PacketRegistry<TApp> registry,
         IPacketDispatcher<TApp> dispatcher,
         bool disconnectOnInvalidInbound)
@@ -30,7 +30,11 @@ internal static class InboundFrameProcessor
         {
             lease.Dispose();
             peer.ReportDrop(PacketDirection.Inbound, PacketDropReason.DecryptFailed, 0);
-            peer.Disconnect(DisconnectReason.ProtocolError);
+            if (disconnectOnInvalidInbound)
+            {
+                peer.Disconnect(UdpDisconnectReason.ProtocolError);
+            }
+
             return;
         }
 
@@ -40,7 +44,7 @@ internal static class InboundFrameProcessor
             peer.ReportDrop(PacketDirection.Inbound, PacketDropReason.MalformedEnvelope, 0);
             if (disconnectOnInvalidInbound)
             {
-                peer.Disconnect(DisconnectReason.ProtocolError);
+                peer.Disconnect(UdpDisconnectReason.ProtocolError);
             }
 
             return;
@@ -55,7 +59,7 @@ internal static class InboundFrameProcessor
                 peer.ReportDrop(PacketDirection.Inbound, PacketDropReason.MalformedEnvelope, packetId);
                 if (disconnectOnInvalidInbound)
                 {
-                    peer.Disconnect(DisconnectReason.ProtocolError);
+                    peer.Disconnect(UdpDisconnectReason.ProtocolError);
                 }
 
                 return;
@@ -68,7 +72,7 @@ internal static class InboundFrameProcessor
                 peer.ReportDrop(PacketDirection.Inbound, PacketDropReason.MalformedEnvelope, packetId);
                 if (disconnectOnInvalidInbound)
                 {
-                    peer.Disconnect(DisconnectReason.ProtocolError);
+                    peer.Disconnect(UdpDisconnectReason.ProtocolError);
                 }
 
                 return;
@@ -107,7 +111,7 @@ internal static class InboundFrameProcessor
                 peer.ReportDrop(PacketDirection.Inbound, PacketDropReason.MalformedEnvelope, packetId);
                 if (disconnectOnInvalidInbound)
                 {
-                    peer.Disconnect(DisconnectReason.ProtocolError);
+                    peer.Disconnect(UdpDisconnectReason.ProtocolError);
                 }
 
                 return;

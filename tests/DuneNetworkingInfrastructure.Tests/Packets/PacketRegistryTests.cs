@@ -1,4 +1,4 @@
-using DuneNetworking;
+using DuneNetworkingUDP;
 using DuneNetworkingInfrastructure.Packets;
 using DuneNetworkingInfrastructure.Peers;
 
@@ -69,13 +69,14 @@ public sealed class PacketRegistryTests
 
         var peer = new DunePeer<CounterApp>(
             host: null,
-            handle: new ConnectionHandle(0, 1),
+            handle: new UdpConnectionHandle(0, 1),
             remoteEndPoint: null,
             app: app,
             maxPayloadLength: 1_024,
             maxPendingRequests: 16,
             maxConsecutiveSendDrops: 0,
             disconnectOnInvalidInbound: true,
+            defaultDeliveryMode: UdpDeliveryMode.UnreliableSequenced,
             initialCipher: null,
             onPeerConnected: null,
             onPeerDisconnected: null,

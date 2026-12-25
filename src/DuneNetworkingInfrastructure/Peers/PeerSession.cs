@@ -1,4 +1,4 @@
-using DuneNetworking;
+using DuneNetworkingUDP;
 using DuneNetworkingInfrastructure.Packets;
 
 namespace DuneNetworkingInfrastructure.Peers;
@@ -31,7 +31,10 @@ public sealed class PeerSession<TApp>
     /// <summary>
     /// Broadcasts a fire-and-forget packet to all members of this session with zero locks and zero allocations.
     /// </summary>
-    public (int SentCount, int FailedCount) Broadcast<TPacket>(in TPacket packet, ConnectionHandle exclude = default)
+    public (int SentCount, int FailedCount) Broadcast<TPacket>(
+        in TPacket packet,
+        UdpConnectionHandle exclude = default,
+        UdpDeliveryMode deliveryMode = UdpDeliveryMode.UnreliableSequenced)
         where TPacket : IPacketData<TPacket>
     {
         DunePeer<TApp>[] members = Volatile.Read(ref _snapshot);
@@ -46,7 +49,7 @@ public sealed class PeerSession<TApp>
                 continue;
             }
 
-            if (member.Send(in packet) == SendStatus.Queued)
+            if (member.Send(in packet, deliveryMode) == UdpSendStatus.Sent)
             {
                 sent++;
             }

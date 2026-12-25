@@ -1,4 +1,4 @@
-using DuneNetworking;
+using DuneNetworkingUDP;
 using DuneNetworkingInfrastructure.Packets;
 
 namespace DuneNetworkingInfrastructure.Peers;
@@ -22,8 +22,8 @@ public sealed class PeerTable<TApp>
     /// <summary>Gets the number of currently registered peers.</summary>
     public int Count => Volatile.Read(ref _count);
 
-    /// <summary>Attempts to retrieve an active peer by its <see cref="ConnectionHandle"/> in O(1).</summary>
-    public bool TryGetPeer(ConnectionHandle handle, out DunePeer<TApp>? peer)
+    /// <summary>Attempts to retrieve an active peer by its <see cref="UdpConnectionHandle"/> in O(1).</summary>
+    public bool TryGetPeer(UdpConnectionHandle handle, out DunePeer<TApp>? peer)
     {
         if (handle.IsValid && (uint)handle.SlotIndex < (uint)_peersBySlot.Length)
         {
@@ -42,7 +42,10 @@ public sealed class PeerTable<TApp>
     /// <summary>
     /// Broadcasts a fire-and-forget packet to all active peers with zero heap allocations.
     /// </summary>
-    public (int SentCount, int FailedCount) Broadcast<TPacket>(in TPacket packet, ConnectionHandle exclude = default)
+    public (int SentCount, int FailedCount) Broadcast<TPacket>(
+        in TPacket packet,
+        UdpConnectionHandle exclude = default,
+        UdpDeliveryMode deliveryMode = UdpDeliveryMode.UnreliableSequenced)
         where TPacket : IPacketData<TPacket>
     {
         int highWater = Volatile.Read(ref _highWaterSlotIndex);
@@ -57,7 +60,7 @@ public sealed class PeerTable<TApp>
                 continue;
             }
 
-            if (peer.Send(in packet) == SendStatus.Queued)
+            if (peer.Send(in packet, deliveryMode) == UdpSendStatus.Sent)
             {
                 sent++;
             }

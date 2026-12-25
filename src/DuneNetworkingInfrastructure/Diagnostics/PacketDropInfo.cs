@@ -1,4 +1,4 @@
-using DuneNetworking;
+using DuneNetworkingUDP;
 
 namespace DuneNetworkingInfrastructure;
 
@@ -8,7 +8,7 @@ namespace DuneNetworkingInfrastructure;
 /// <param name="Reason">Specific reason the packet was dropped.</param>
 /// <param name="PacketId">Packet identifier when known, otherwise 0.</param>
 public readonly record struct PacketDropInfo(
-    ConnectionHandle Handle,
+    UdpConnectionHandle Handle,
     PacketDirection Direction,
     PacketDropReason Reason,
     ushort PacketId);

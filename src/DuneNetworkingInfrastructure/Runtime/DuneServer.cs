@@ -1,7 +1,6 @@
 using System.Diagnostics;
 using System.Net;
-using DuneNetworking;
-using DuneNetworking.Endpoints;
+using DuneNetworkingUDP;
 using DuneNetworkingInfrastructure.Dispatch;
 using DuneNetworkingInfrastructure.Packets;
 using DuneNetworkingInfrastructure.Peers;
@@ -10,7 +9,7 @@ using DuneNetworkingInfrastructure.Security;
 namespace DuneNetworkingInfrastructure;
 
 /// <summary>
-/// High-concurrency TCP application server built on <see cref="NetworkHost"/> and <see cref="IPacketDispatcher{TApp}"/>.
+/// High-concurrency UDP application server built on <see cref="UdpNetworkHost"/> and <see cref="IPacketDispatcher{TApp}"/>.
 /// Guarantees all packet execution and peer lifecycle callbacks run off the I/O threads.
 /// </summary>
 /// <typeparam name="TApp">Application state/context type.</typeparam>
@@ -19,10 +18,10 @@ public sealed class DuneServer<TApp> : IAsyncDisposable, IDisposable
     private readonly PacketRegistry<TApp> _registry;
     private readonly IPacketDispatcher<TApp> _dispatcher;
     private readonly DuneServerOptions<TApp> _options;
-    private readonly NetworkHost _host;
+    private readonly UdpNetworkHost _host;
     private readonly int _effectiveMaxPayloadLength;
     private readonly Lock _lifecycleLock = new();
-    private TcpServerListener? _listener;
+    private UdpServerListener? _listener;
     private Timer? _correlationSweepTimer;
     private int _isSweeping;
     private bool _started;
@@ -60,12 +59,9 @@ public sealed class DuneServer<TApp> : IAsyncDisposable, IDisposable
 
         Peers = new PeerTable<TApp>(_options.Transport.MaxConnections);
         Sessions = new SessionManager<TApp>();
+        _effectiveMaxPayloadLength = _options.Transport.MaxPayloadBytes;
 
-        int headerSize = (int)_options.Transport.HeaderWidth;
-        int defaultMax = _options.Transport.HeaderWidth == LengthPrefixWidth.OneByte ? byte.MaxValue : ushort.MaxValue;
-        _effectiveMaxPayloadLength = _options.Transport.MaxPayloadLength ?? Math.Min(defaultMax, _options.Transport.ReceiveBufferBytes - headerSize);
-
-        _host = new NetworkHost(_options.Transport, new TransportBridge(this));
+        _host = new UdpNetworkHost(_options.Transport, new TransportBridge(this));
     }
 
     /// <summary>Gets the shared application context.</summary>
@@ -81,12 +77,12 @@ public sealed class DuneServer<TApp> : IAsyncDisposable, IDisposable
     public IPEndPoint? BoundEndPoint => _listener?.BoundEndPoint;
 
     /// <summary>Gets a value indicating whether the server is actively listening.</summary>
-    public bool IsRunning => _listener?.IsListening == true;
+    public bool IsRunning => _started && !_stopped;
 
     /// <summary>Gets the number of currently active peers.</summary>
     public int ActivePeerCount => Peers.Count;
 
-    /// <summary>Freezes the packet registry, binds the listener, and begins accepting connections.</summary>
+    /// <summary>Freezes the packet registry, binds the UDP listener, and begins accepting sessions.</summary>
     public void Start()
     {
         using (_lifecycleLock.EnterScope())
@@ -113,12 +109,15 @@ public sealed class DuneServer<TApp> : IAsyncDisposable, IDisposable
     }
 
     /// <summary>Broadcasts a fire-and-forget packet to all active peers with zero allocations.</summary>
-    public (int SentCount, int FailedCount) Broadcast<TPacket>(in TPacket packet, ConnectionHandle exclude = default)
+    public (int SentCount, int FailedCount) Broadcast<TPacket>(
+        in TPacket packet,
+        UdpConnectionHandle exclude = default,
+        UdpDeliveryMode? deliveryMode = null)
         where TPacket : IPacketData<TPacket> =>
-        Peers.Broadcast(in packet, exclude);
+        Peers.Broadcast(in packet, exclude, deliveryMode ?? _options.DefaultDeliveryMode);
 
     /// <summary>Stops listening, disconnects active peers, stops timers, and awaits clean transport drain.</summary>
-    public async Task StopAsync(CancellationToken cancellationToken = default)
+    public async Task StopAsync()
     {
         Timer? timer;
         using (_lifecycleLock.EnterScope())
@@ -138,7 +137,7 @@ public sealed class DuneServer<TApp> : IAsyncDisposable, IDisposable
             await timer.DisposeAsync().ConfigureAwait(false);
         }
 
-        await _host.ShutdownAsync(cancellationToken).ConfigureAwait(false);
+        await _host.ShutdownAsync().ConfigureAwait(false);
     }
 
     /// <inheritdoc />
@@ -170,20 +169,24 @@ public sealed class DuneServer<TApp> : IAsyncDisposable, IDisposable
         }
     }
 
-    private sealed class TransportBridge(DuneServer<TApp> server) : ITransportCallbacks
+    private sealed class TransportBridge(DuneServer<TApp> server) : IUdpTransportCallbacks
     {
-        public void OnConnected(ConnectionContext ctx)
+        public void OnConnected(UdpConnectionContext ctx)
         {
             IPacketCipher? cipher = server._options.CipherFactory?.Invoke(ctx.Handle, CipherEndpointRole.Server);
+            int negotiated = server._host.GetNegotiatedMaxPayload(ctx.Handle);
+            int maxPayload = negotiated > 0 ? Math.Min(negotiated, server._effectiveMaxPayloadLength) : server._effectiveMaxPayloadLength;
+
             var peer = new DunePeer<TApp>(
                 server._host,
                 ctx.Handle,
                 ctx.RemoteEndPoint,
                 server.App,
-                server._effectiveMaxPayloadLength,
+                maxPayload,
                 server._options.MaxPendingRequestsPerPeer,
                 server._options.MaxConsecutiveSendDrops,
                 server._options.DisconnectOnInvalidInbound,
+                server._options.DefaultDeliveryMode,
                 cipher,
                 server._options.OnPeerConnected,
                 server._options.OnPeerDisconnected,
@@ -195,11 +198,11 @@ public sealed class DuneServer<TApp> : IAsyncDisposable, IDisposable
             if (!server._dispatcher.TryEnqueue(NetworkWorkItem<TApp>.CreateConnected(peer)))
             {
                 peer.ReportDrop(PacketDirection.Inbound, PacketDropReason.DispatcherRejected, 0);
-                peer.Disconnect(DisconnectReason.LocalDisconnect);
+                peer.Disconnect(UdpDisconnectReason.LocalDisconnect);
             }
         }
 
-        public void OnFrame(ConnectionContext ctx, FrameLease lease)
+        public void OnFrame(UdpConnectionContext ctx, UdpFrameLease lease, UdpDeliveryMode mode)
         {
             InboundFrameProcessor.Process(
                 ctx,
@@ -209,7 +212,7 @@ public sealed class DuneServer<TApp> : IAsyncDisposable, IDisposable
                 server._options.DisconnectOnInvalidInbound);
         }
 
-        public void OnDisconnected(ConnectionContext ctx, DisconnectReason reason)
+        public void OnDisconnected(UdpConnectionContext ctx, UdpDisconnectReason reason)
         {
             if (ctx.Tag is not DunePeer<TApp> peer)
             {

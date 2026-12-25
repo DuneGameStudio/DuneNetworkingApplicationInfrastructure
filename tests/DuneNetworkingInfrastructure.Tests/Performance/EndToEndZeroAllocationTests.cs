@@ -1,6 +1,6 @@
 using System.Net;
 using System.Security.Cryptography;
-using DuneNetworking;
+using DuneNetworkingUDP;
 using DuneNetworkingInfrastructure.Correlation;
 using DuneNetworkingInfrastructure.Dispatch;
 using DuneNetworkingInfrastructure.Packets;
@@ -15,7 +15,6 @@ public sealed class EndToEndZeroAllocationTests
     {
         public readonly AutoResetEvent ReplySignal = new(false);
         public long LastEcho;
-
         public void Dispose() => ReplySignal.Dispose();
     }
 
@@ -23,36 +22,27 @@ public sealed class EndToEndZeroAllocationTests
     {
         public static ushort PacketId => 0x0001;
         public long Seq;
-
         public int GetMaxByteCount() => 8;
         public bool TryWrite(ref PacketWriter writer) => writer.TryWriteInt64(Seq);
-
         public static bool TryRead(ref PacketReader reader, out PingPkt packet)
         {
             packet = default;
             return reader.TryReadInt64(out packet.Seq);
         }
-
-        public void Execute(DunePeer<EmptyApp> peer)
-        {
-            peer.Send(new PongPkt { Seq = Seq });
-        }
+        public void Execute(DunePeer<EmptyApp> peer) => peer.Send(new PongPkt { Seq = Seq });
     }
 
     private struct PongPkt : IPacket<PongPkt, PingPongClientState>
     {
         public static ushort PacketId => 0x0002;
         public long Seq;
-
         public int GetMaxByteCount() => 8;
         public bool TryWrite(ref PacketWriter writer) => writer.TryWriteInt64(Seq);
-
         public static bool TryRead(ref PacketReader reader, out PongPkt packet)
         {
             packet = default;
             return reader.TryReadInt64(out packet.Seq);
         }
-
         public void Execute(DunePeer<PingPongClientState> peer)
         {
             Volatile.Write(ref peer.App.LastEcho, Seq);
@@ -65,20 +55,14 @@ public sealed class EndToEndZeroAllocationTests
         public static ushort PacketId => 0x0003;
         public int CorrelationId { get; set; }
         public long Seq;
-
         public int GetMaxByteCount() => 8;
         public bool TryWrite(ref PacketWriter writer) => writer.TryWriteInt64(Seq);
-
         public static bool TryRead(ref PacketReader reader, out CorrPingReq packet)
         {
             packet = default;
             return reader.TryReadInt64(out packet.Seq);
         }
-
-        public void Execute(DunePeer<EmptyApp> peer)
-        {
-            peer.Reply(in this, new CorrPingResp { Seq = Seq });
-        }
+        public void Execute(DunePeer<EmptyApp> peer) => peer.Reply(in this, new CorrPingResp { Seq = Seq });
     }
 
     private struct CorrPingResp : ICorrelatedPacketData<CorrPingResp>
@@ -86,10 +70,8 @@ public sealed class EndToEndZeroAllocationTests
         public static ushort PacketId => 0x0004;
         public int CorrelationId { get; set; }
         public long Seq;
-
         public int GetMaxByteCount() => 8;
         public bool TryWrite(ref PacketWriter writer) => writer.TryWriteInt64(Seq);
-
         public static bool TryRead(ref PacketReader reader, out CorrPingResp packet)
         {
             packet = default;
@@ -111,22 +93,17 @@ public sealed class EndToEndZeroAllocationTests
         public static ushort PacketId => 0x0010;
         public int CorrelationId { get; set; }
         public int RoomId;
-
         public int GetMaxByteCount() => 4;
         public bool TryWrite(ref PacketWriter writer) => writer.TryWriteInt32(RoomId);
-
         public static bool TryRead(ref PacketReader reader, out StressUpgradeReq packet)
         {
             packet = default;
             return reader.TryReadInt32(out packet.RoomId);
         }
-
         public void Execute(DunePeer<StressServerApp> peer)
         {
-            // Store desired room; join AFTER the client sends its first encrypted packet
-            // (respecting the half-duplex encryption upgrade handshake barrier).
             peer.UserState = RoomId;
-            var cipher = new AesGcmPacketCipher(peer.App.Key, peer.App.Salt, CipherEndpointRole.Server);
+            var cipher = new DatagramAesGcmPacketCipher(peer.App.Key, peer.App.Salt, CipherEndpointRole.Server);
             peer.ReplyAndEnableEncryption(in this, new StressUpgradeResp { Ok = true }, cipher);
         }
     }
@@ -136,10 +113,8 @@ public sealed class EndToEndZeroAllocationTests
         public static ushort PacketId => 0x0011;
         public int CorrelationId { get; set; }
         public bool Ok;
-
         public int GetMaxByteCount() => 1;
         public bool TryWrite(ref PacketWriter writer) => writer.TryWriteBool(Ok);
-
         public static bool TryRead(ref PacketReader reader, out StressUpgradeResp packet)
         {
             packet = default;
@@ -152,16 +127,13 @@ public sealed class EndToEndZeroAllocationTests
         public static ushort PacketId => 0x0012;
         public int CorrelationId { get; set; }
         public int Value;
-
         public int GetMaxByteCount() => 4;
         public bool TryWrite(ref PacketWriter writer) => writer.TryWriteInt32(Value);
-
         public static bool TryRead(ref PacketReader reader, out StressWorkReq packet)
         {
             packet = default;
             return reader.TryReadInt32(out packet.Value);
         }
-
         public void Execute(DunePeer<StressServerApp> peer)
         {
             if (peer.CurrentSession is null && peer.UserState is int roomId)
@@ -183,10 +155,8 @@ public sealed class EndToEndZeroAllocationTests
         public static ushort PacketId => 0x0013;
         public int CorrelationId { get; set; }
         public int Result;
-
         public int GetMaxByteCount() => 4;
         public bool TryWrite(ref PacketWriter writer) => writer.TryWriteInt32(Result);
-
         public static bool TryRead(ref PacketReader reader, out StressWorkResp packet)
         {
             packet = default;
@@ -198,21 +168,18 @@ public sealed class EndToEndZeroAllocationTests
     {
         public static ushort PacketId => 0x0014;
         public int Code;
-
         public int GetMaxByteCount() => 4;
         public bool TryWrite(ref PacketWriter writer) => writer.TryWriteInt32(Code);
-
         public static bool TryRead(ref PacketReader reader, out StressNotify packet)
         {
             packet = default;
             return reader.TryReadInt32(out packet.Code);
         }
-
         public void Execute(DunePeer<EmptyApp> peer) { }
     }
 
     [Fact]
-    public async Task EncryptedEndToEnd_50KFireAndForgetAnd10KCorrelated_AllocatesZeroBytesSteadyState()
+    public async Task EncryptedUdpEndToEnd_50KFireAndForgetAnd10KCorrelated_AllocatesZeroBytesSteadyState()
     {
         const int Warmup = 500;
         const int FireAndForgetCount = 50_000;
@@ -233,8 +200,8 @@ public sealed class EndToEndZeroAllocationTests
             new DuneServerOptions<EmptyApp>
             {
                 BindEndPoint = new IPEndPoint(IPAddress.Loopback, 0),
-                Transport = new NetworkHostOptions { MaxConnections = 4, ReaperInterval = TimeSpan.Zero },
-                CipherFactory = (_, role) => new AesGcmPacketCipher(key, salt, role),
+                Transport = new UdpNetworkHostOptions { MaxConnections = 4, ReaperInterval = TimeSpan.Zero },
+                CipherFactory = (_, role) => new DatagramAesGcmPacketCipher(key, salt, role),
                 CorrelationSweepInterval = TimeSpan.Zero,
             });
         server.Start();
@@ -252,8 +219,8 @@ public sealed class EndToEndZeroAllocationTests
             new DuneClientOptions<PingPongClientState>
             {
                 RemoteEndPoint = server.BoundEndPoint!,
-                Transport = new NetworkHostOptions { MaxConnections = 1, PreAllocatedConnections = 1, ReaperInterval = TimeSpan.Zero },
-                CipherFactory = (_, role) => new AesGcmPacketCipher(key, salt, role),
+                Transport = new UdpNetworkHostOptions { MaxConnections = 1, ReaperInterval = TimeSpan.Zero },
+                CipherFactory = (_, role) => new DatagramAesGcmPacketCipher(key, salt, role),
                 CorrelationSweepInterval = TimeSpan.Zero,
                 Reconnect = new ReconnectPolicy { Enabled = false },
             });
@@ -261,7 +228,6 @@ public sealed class EndToEndZeroAllocationTests
         Assert.True((await client.ConnectAsync(TestContext.Current.CancellationToken)).IsSuccess);
         DunePeer<PingPongClientState> peer = client.Peer!;
 
-        // 1. 50,000 encrypted fire-and-forget round-trips on a dedicated sender thread -> 0 bytes allocated!
         long fireAndForgetAlloc = -1;
         var senderThread = new Thread(() =>
         {
@@ -274,10 +240,10 @@ public sealed class EndToEndZeroAllocationTests
             long before = GC.GetAllocatedBytesForCurrentThread();
             for (int i = 0; i < FireAndForgetCount; i++)
             {
-                SendStatus st = peer.Send(new PingPkt { Seq = i });
-                if (st != SendStatus.Queued)
+                UdpSendStatus st = peer.Send(new PingPkt { Seq = i });
+                if (st != UdpSendStatus.Sent)
                 {
-                    throw new InvalidOperationException($"Unexpected SendStatus: {st}");
+                    throw new InvalidOperationException($"Unexpected UdpSendStatus: {st}");
                 }
 
                 if (!clientState.ReplySignal.WaitOne(TimeSpan.FromSeconds(5)) || Volatile.Read(ref clientState.LastEcho) != i)
@@ -293,13 +259,12 @@ public sealed class EndToEndZeroAllocationTests
         Assert.False(senderThread.IsAlive);
         Assert.Equal(0, fireAndForgetAlloc);
 
-        // 2. 10,000 encrypted correlated ValueTask round-trips -> verify steady-state pooled zero allocation!
         for (int i = 0; i < 64; i++)
         {
             CorrelationResult<CorrPingResp> w = await peer.SendRequestAsync<CorrPingReq, CorrPingResp>(
                 new CorrPingReq { Seq = i },
                 TimeSpan.FromSeconds(5),
-                TestContext.Current.CancellationToken);
+                cancellationToken: TestContext.Current.CancellationToken);
             Assert.True(w.IsSuccess);
             Assert.Equal(i, w.Response.Seq);
         }
@@ -307,7 +272,7 @@ public sealed class EndToEndZeroAllocationTests
         long totalBefore = GC.GetTotalAllocatedBytes(precise: true);
         for (int i = 0; i < CorrelatedCount; i++)
         {
-#pragma warning disable xUnit1051 // Intentionally testing zero-allocation CancellationToken.None hot path.
+#pragma warning disable xUnit1051
             CorrelationResult<CorrPingResp> res = await peer.SendRequestAsync<CorrPingReq, CorrPingResp>(
                 new CorrPingReq { Seq = i },
                 TimeSpan.FromSeconds(5));
@@ -320,16 +285,14 @@ public sealed class EndToEndZeroAllocationTests
 
         long totalAfter = GC.GetTotalAllocatedBytes(precise: true);
         double bytesPerCorrelatedRoundTrip = (double)(totalAfter - totalBefore) / CorrelatedCount;
-        // Async state machine continuation across threads may allocate small runtime overhead under parallel xUnit;
-        // verify near-zero (< 64 B/op process-wide across 10k encrypted TCP round-trips).
         Assert.True(bytesPerCorrelatedRoundTrip < 64.0, $"Expected < 64 B/op process-wide, got {bytesPerCorrelatedRoundTrip:F2} B/op.");
 
         await client.DisconnectAsync();
-        await server.StopAsync(TestContext.Current.CancellationToken);
+        await server.StopAsync();
     }
 
     [Fact]
-    public async Task HighConcurrencyStress_250EncryptedClientsWithUpgradesRoomsAndChurn_CleanShutdown()
+    public async Task HighConcurrencyStress_250EncryptedUdpClientsWithUpgradesRoomsAndChurn_CleanShutdown()
     {
         const int ClientCount = 250;
         var serverApp = new StressServerApp();
@@ -348,14 +311,8 @@ public sealed class EndToEndZeroAllocationTests
             new DuneServerOptions<StressServerApp>
             {
                 BindEndPoint = new IPEndPoint(IPAddress.Loopback, 0),
-                Transport = new NetworkHostOptions
-                {
-                    MaxConnections = 512,
-                    PreAllocatedConnections = 64,
-                    ReceiveBufferBytes = 16_384,
-                    SendBufferBytes = 16_384,
-                    MaxPayloadLength = 1_024,
-                },
+                Transport = new UdpNetworkHostOptions { MaxConnections = 512 },
+                Listener = new UdpListenerOptions { ReusePortSockets = 4 },
             });
         serverApp.Server = server;
         server.Start();
@@ -380,38 +337,29 @@ public sealed class EndToEndZeroAllocationTests
                     new DuneClientOptions<EmptyApp>
                     {
                         RemoteEndPoint = server.BoundEndPoint!,
-                        Transport = new NetworkHostOptions
-                        {
-                            MaxConnections = 1,
-                            PreAllocatedConnections = 1,
-                            ReceiveBufferBytes = 8_192,
-                            SendBufferBytes = 8_192,
-                            MaxPayloadLength = 1_024,
-                        },
+                        Transport = new UdpNetworkHostOptions { MaxConnections = 1 },
                         Reconnect = new ReconnectPolicy { Enabled = false },
                     });
 
-                ConnectResult conn = await client.ConnectAsync(TestContext.Current.CancellationToken);
+                UdpConnectResult conn = await client.ConnectAsync(TestContext.Current.CancellationToken);
                 Assert.True(conn.IsSuccess, $"Client {clientId} failed to connect: {conn.SocketError}");
 
-                // Handshake upgrade to AES-GCM and join one of 5 rooms.
                 CorrelationResult<StressUpgradeResp> hs = await client.SendRequestAsync<StressUpgradeReq, StressUpgradeResp>(
                     new StressUpgradeReq { RoomId = clientId % 5 },
                     TimeSpan.FromSeconds(10),
-                    TestContext.Current.CancellationToken);
+                    cancellationToken: TestContext.Current.CancellationToken);
                 Assert.True(hs.IsSuccess && hs.Response.Ok);
 
-                var cipher = new AesGcmPacketCipher(serverApp.Key, serverApp.Salt, CipherEndpointRole.Client);
+                var cipher = new DatagramAesGcmPacketCipher(serverApp.Key, serverApp.Salt, CipherEndpointRole.Client);
                 Assert.True(client.Peer!.EnableEncryption(cipher));
 
-                // Exchange 8 encrypted correlated work requests (triggering room broadcasts).
                 for (int r = 0; r < 8; r++)
                 {
                     int val = (clientId * 10) + r;
                     CorrelationResult<StressWorkResp> work = await client.SendRequestAsync<StressWorkReq, StressWorkResp>(
                         new StressWorkReq { Value = val },
                         TimeSpan.FromSeconds(10),
-                        TestContext.Current.CancellationToken);
+                        cancellationToken: TestContext.Current.CancellationToken);
                     Assert.True(work.IsSuccess, $"Client {clientId} req {r} failed: {work.Failure}");
                     Assert.Equal(val * 2, work.Response.Result);
                 }
@@ -421,7 +369,7 @@ public sealed class EndToEndZeroAllocationTests
         }
 
         await Task.WhenAll(tasks);
-        await server.StopAsync(TestContext.Current.CancellationToken);
+        await server.StopAsync();
 
         Assert.Equal(0, serverApp.HandlerExceptions);
         Assert.Equal(0, server.ActivePeerCount);

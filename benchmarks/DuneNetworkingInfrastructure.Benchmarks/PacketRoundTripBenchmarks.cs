@@ -1,7 +1,7 @@
 using System.Net;
 using System.Security.Cryptography;
 using BenchmarkDotNet.Attributes;
-using DuneNetworking;
+using DuneNetworkingUDP;
 using DuneNetworkingInfrastructure.Correlation;
 using DuneNetworkingInfrastructure.Dispatch;
 using DuneNetworkingInfrastructure.Packets;
@@ -98,7 +98,7 @@ public class PacketRoundTripBenchmarks : IDisposable
         _plainServer = new DuneServer<EmptyApp>(EmptyApp.Instance, plainServerReg, _plainServerDisp, new DuneServerOptions<EmptyApp>
         {
             BindEndPoint = new IPEndPoint(IPAddress.Loopback, 0),
-            Transport = new NetworkHostOptions { MaxConnections = 4, ReaperInterval = TimeSpan.Zero },
+            Transport = new UdpNetworkHostOptions { MaxConnections = 4, ReaperInterval = TimeSpan.Zero },
             CorrelationSweepInterval = TimeSpan.Zero,
         });
         _plainServer.Start();
@@ -109,7 +109,7 @@ public class PacketRoundTripBenchmarks : IDisposable
         _plainClient = new DuneClient<BenchClientState>(_plainState, plainClientReg, _plainClientDisp, new DuneClientOptions<BenchClientState>
         {
             RemoteEndPoint = _plainServer.BoundEndPoint!,
-            Transport = new NetworkHostOptions { MaxConnections = 1, PreAllocatedConnections = 1, ReaperInterval = TimeSpan.Zero },
+            Transport = new UdpNetworkHostOptions { MaxConnections = 1, ReaperInterval = TimeSpan.Zero },
             CorrelationSweepInterval = TimeSpan.Zero,
             Reconnect = new ReconnectPolicy { Enabled = false },
         });
@@ -122,8 +122,8 @@ public class PacketRoundTripBenchmarks : IDisposable
         _encServer = new DuneServer<EmptyApp>(EmptyApp.Instance, encServerReg, _encServerDisp, new DuneServerOptions<EmptyApp>
         {
             BindEndPoint = new IPEndPoint(IPAddress.Loopback, 0),
-            Transport = new NetworkHostOptions { MaxConnections = 4, ReaperInterval = TimeSpan.Zero },
-            CipherFactory = (_, role) => new AesGcmPacketCipher(key, salt, role),
+            Transport = new UdpNetworkHostOptions { MaxConnections = 4, ReaperInterval = TimeSpan.Zero },
+            CipherFactory = (_, role) => new DatagramAesGcmPacketCipher(key, salt, role),
             CorrelationSweepInterval = TimeSpan.Zero,
         });
         _encServer.Start();
@@ -134,8 +134,8 @@ public class PacketRoundTripBenchmarks : IDisposable
         _encClient = new DuneClient<BenchClientState>(_encState, encClientReg, _encClientDisp, new DuneClientOptions<BenchClientState>
         {
             RemoteEndPoint = _encServer.BoundEndPoint!,
-            Transport = new NetworkHostOptions { MaxConnections = 1, PreAllocatedConnections = 1, ReaperInterval = TimeSpan.Zero },
-            CipherFactory = (_, role) => new AesGcmPacketCipher(key, salt, role),
+            Transport = new UdpNetworkHostOptions { MaxConnections = 1, ReaperInterval = TimeSpan.Zero },
+            CipherFactory = (_, role) => new DatagramAesGcmPacketCipher(key, salt, role),
             CorrelationSweepInterval = TimeSpan.Zero,
             Reconnect = new ReconnectPolicy { Enabled = false },
         });
@@ -170,7 +170,7 @@ public class PacketRoundTripBenchmarks : IDisposable
     }
 
     [Benchmark(Baseline = true, OperationsPerInvoke = RoundTrips)]
-    public void PlaintextPingPong()
+    public void PlaintextUdpPingPong()
     {
         DunePeer<BenchClientState> peer = _plainClient.Peer!;
         for (int i = 0; i < RoundTrips; i++)
@@ -181,7 +181,7 @@ public class PacketRoundTripBenchmarks : IDisposable
     }
 
     [Benchmark(OperationsPerInvoke = RoundTrips)]
-    public void AesGcmPingPong()
+    public void DatagramAesGcmUdpPingPong()
     {
         DunePeer<BenchClientState> peer = _encClient.Peer!;
         for (int i = 0; i < RoundTrips; i++)
@@ -192,7 +192,7 @@ public class PacketRoundTripBenchmarks : IDisposable
     }
 
     [Benchmark(OperationsPerInvoke = RoundTrips)]
-    public async Task AesGcmCorrelatedRequestAsync()
+    public async Task DatagramAesGcmUdpCorrelatedRequestAsync()
     {
         DunePeer<BenchClientState> peer = _encClient.Peer!;
         for (int i = 0; i < RoundTrips; i++)

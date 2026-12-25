@@ -1,6 +1,6 @@
 using System.Diagnostics;
 using System.Numerics;
-using DuneNetworking;
+using DuneNetworkingUDP;
 
 namespace DuneNetworkingInfrastructure.Correlation;
 
@@ -113,7 +113,7 @@ internal sealed class RequestCorrelator
         }
     }
 
-    internal void FailRegistration(int requestId, PendingRequestEntry entry, CorrelationFailure failure, SendStatus sendStatus)
+    internal void FailRegistration(int requestId, PendingRequestEntry entry, CorrelationFailure failure, UdpSendStatus sendStatus)
     {
         RemoveEntry(requestId, entry);
         entry.Fail(failure, sendStatus);

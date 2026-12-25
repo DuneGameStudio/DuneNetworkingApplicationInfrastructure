@@ -1,5 +1,5 @@
 using System.Collections.Concurrent;
-using DuneNetworking;
+using DuneNetworkingUDP;
 using DuneNetworkingInfrastructure.Dispatch;
 using DuneNetworkingInfrastructure.Peers;
 
@@ -28,13 +28,14 @@ public sealed class PacketDispatcherTests
             int slot = i;
             peers[i] = new DunePeer<EmptyApp>(
                 host: null,
-                handle: new ConnectionHandle(slot, 1),
+                handle: new UdpConnectionHandle(slot, 1),
                 remoteEndPoint: null,
                 app: EmptyApp.Instance,
                 maxPayloadLength: 1_024,
                 maxPendingRequests: 16,
                 maxConsecutiveSendDrops: 0,
                 disconnectOnInvalidInbound: true,
+                defaultDeliveryMode: UdpDeliveryMode.UnreliableSequenced,
                 initialCipher: null,
                 onPeerConnected: p =>
                 {
@@ -104,7 +105,7 @@ public sealed class PacketDispatcherTests
 
         for (int i = 0; i < PeerCount; i++)
         {
-            Assert.True(dispatcher.TryEnqueue(NetworkWorkItem<EmptyApp>.CreateDisconnected(peers[i], DisconnectReason.RemoteClosed)));
+            Assert.True(dispatcher.TryEnqueue(NetworkWorkItem<EmptyApp>.CreateDisconnected(peers[i], UdpDisconnectReason.RemoteClosed)));
         }
 
         await allDone.Task.WaitAsync(TimeSpan.FromSeconds(10), TestContext.Current.CancellationToken);
@@ -131,13 +132,14 @@ public sealed class PacketDispatcherTests
 
         var peer = new DunePeer<EmptyApp>(
             null,
-            new ConnectionHandle(0, 1),
+            new UdpConnectionHandle(0, 1),
             null,
             EmptyApp.Instance,
             1_024,
             16,
             0,
             true,
+            UdpDeliveryMode.UnreliableSequenced,
             null,
             null,
             (_, _) => done.TrySetResult(),
@@ -164,7 +166,7 @@ public sealed class PacketDispatcherTests
                 isCorrelated: false)));
         }
 
-        Assert.True(dispatcher.TryEnqueue(NetworkWorkItem<EmptyApp>.CreateDisconnected(peer, DisconnectReason.RemoteClosed)));
+        Assert.True(dispatcher.TryEnqueue(NetworkWorkItem<EmptyApp>.CreateDisconnected(peer, UdpDisconnectReason.RemoteClosed)));
         await done.Task.WaitAsync(TimeSpan.FromSeconds(10), TestContext.Current.CancellationToken);
 
         Assert.Equal(0, orderingViolations);
@@ -180,13 +182,14 @@ public sealed class PacketDispatcherTests
 
         var peer = new DunePeer<EmptyApp>(
             null,
-            new ConnectionHandle(0, 1),
+            new UdpConnectionHandle(0, 1),
             null,
             EmptyApp.Instance,
             1_024,
             16,
             0,
             true,
+            UdpDeliveryMode.UnreliableSequenced,
             null,
             _ => executedThread = Environment.CurrentManagedThreadId,
             null,
@@ -203,7 +206,7 @@ public sealed class PacketDispatcherTests
             isCorrelated: false)));
 
         // Cap of 2 enforced cleanly.
-        Assert.False(pump.TryEnqueue(NetworkWorkItem<EmptyApp>.CreateDisconnected(peer, DisconnectReason.LocalDisconnect)));
+        Assert.False(pump.TryEnqueue(NetworkWorkItem<EmptyApp>.CreateDisconnected(peer, UdpDisconnectReason.LocalDisconnect)));
 
         Assert.Equal(1, pump.Pump(maxItems: 1));
         Assert.Equal(callerThread, executedThread);

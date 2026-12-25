@@ -1,5 +1,5 @@
 using System.Diagnostics;
-using DuneNetworking;
+using DuneNetworkingUDP;
 using DuneNetworkingInfrastructure.Correlation;
 using DuneNetworkingInfrastructure.Packets;
 using DuneNetworkingInfrastructure.Peers;
@@ -46,7 +46,7 @@ public sealed class RequestCorrelatorTests
         registry.Freeze();
 
         var peer = new DunePeer<List<int>>(
-            null, new ConnectionHandle(0, 1), null, executedRequests, 1_024, 16, 0, true, null, null, null, null);
+            null, new UdpConnectionHandle(0, 1), null, executedRequests, 1_024, 16, 0, true, UdpDeliveryMode.UnreliableSequenced, null, null, null, null);
 
         // Register a pending outgoing request with requestId = 1 on the peer's correlator.
         var correlator = new RequestCorrelator(maxPending: 16);

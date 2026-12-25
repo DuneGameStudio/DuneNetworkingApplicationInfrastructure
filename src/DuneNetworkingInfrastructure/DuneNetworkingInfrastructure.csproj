@@ -5,7 +5,7 @@
   </PropertyGroup>
 
   <ItemGroup>
-    <ProjectReference Include="..\..\..\DuneNetworking\src\DuneNetworking\DuneNetworking.csproj" />
+    <ProjectReference Include="..\..\..\DuneNetworkingUDP\src\DuneNetworkingUDP\DuneNetworkingUDP.csproj" />
   </ItemGroup>
 
   <ItemGroup>

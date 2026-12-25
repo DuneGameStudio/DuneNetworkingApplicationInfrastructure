@@ -1,5 +1,5 @@
 using System.Buffers.Binary;
-using DuneNetworking;
+using DuneNetworkingUDP;
 using DuneNetworkingInfrastructure.Correlation;
 using DuneNetworkingInfrastructure.Security;
 
@@ -125,7 +125,7 @@ public ref struct PacketBatchWriter
     }
 }
 
-internal ref struct PacketBatchFrameWriter<TState> : IFrameWriter
+internal ref struct PacketBatchFrameWriter<TState> : IUdpFrameWriter
 {
     private ref TState _state;
     private readonly PacketBatchAction<TState> _action;
@@ -176,7 +176,7 @@ internal ref struct PacketBatchFrameWriter<TState> : IFrameWriter
     }
 }
 
-internal ref struct PacketBatchSimpleFrameWriter : IFrameWriter
+internal ref struct PacketBatchSimpleFrameWriter : IUdpFrameWriter
 {
     private readonly PacketBatchAction _action;
     private readonly IPacketCipher? _cipher;
