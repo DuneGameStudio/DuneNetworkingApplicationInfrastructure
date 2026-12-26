@@ -1,13 +1,15 @@
 using System.Buffers.Binary;
 using System.Security.Cryptography;
+using DuneNetworkingUDP;
 
 namespace DuneNetworkingInfrastructure.Security;
 
 /// <summary>
 /// Hardware-accelerated, zero-allocation in-place AES-GCM cipher safe for unreliable and out-of-order datagrams.
 /// Appends an explicit 8-byte wire sequence number and 16-byte authentication tag
-/// (<c>[Ciphertext: N][Seq: 8 B LE][Tag: 16 B]</c>) with a 64-packet sliding replay window.
-/// Survives packet loss and reordering without breaking nonce sequencing or shifting plaintext.
+/// (<c>[Ciphertext: N][Seq: 8 B LE][Tag: 16 B]</c>) with independent per-<see cref="UdpDeliveryMode"/> lanes
+/// (separate outbound sequences, 64-packet sliding replay windows, nonce direction bits, and 13-byte AAD).
+/// Survives packet loss, reordering, and mixed delivery modes without breaking nonce sequencing or allowing cross-lane replay.
 /// </summary>
 public sealed class DatagramAesGcmPacketCipher : IPacketCipher
 {
@@ -25,6 +27,9 @@ public sealed class DatagramAesGcmPacketCipher : IPacketCipher
 
     private const uint ClientToServerDirection = 0x43_53_44_4Eu;
     private const uint ServerToClientDirection = 0x53_43_44_4Eu;
+    private const byte LaneSequenced = 0;
+    private const byte LaneUnreliable = 1;
+    private const int AadSizeBytes = 13;
 
     private readonly Lock _encryptLock = new();
     private readonly Lock _decryptLock = new();
@@ -33,11 +38,19 @@ public sealed class DatagramAesGcmPacketCipher : IPacketCipher
     private readonly byte[] _salt;
     private readonly uint _outboundDirection;
     private readonly uint _inboundDirection;
-    private ulong _outboundSequence;
 
-    private ulong _replayHead;
-    private ulong _replayBitmap;
-    private bool _hasInbound;
+    // Lane 0: UdpDeliveryMode.UnreliableSequenced
+    private ulong _outboundSeqSequenced;
+    private ulong _replayHeadSeq;
+    private ulong _replayBitmapSeq;
+    private bool _hasInboundSeq;
+
+    // Lane 1: UdpDeliveryMode.Unreliable
+    private ulong _outboundSeqUnreliable;
+    private ulong _replayHeadUnrel;
+    private ulong _replayBitmapUnrel;
+    private bool _hasInboundUnrel;
+
     private int _disposed;
 
     /// <summary>
@@ -72,7 +85,11 @@ public sealed class DatagramAesGcmPacketCipher : IPacketCipher
     public int OverheadBytes => TotalOverheadBytes;
 
     /// <inheritdoc />
-    public bool TryEncryptInPlace(Span<byte> buffer, int plaintextLength, out int ciphertextLength)
+    public bool TryEncryptInPlace(Span<byte> buffer, int plaintextLength, out int ciphertextLength) =>
+        TryEncryptInPlace(buffer, plaintextLength, UdpDeliveryMode.UnreliableSequenced, out ciphertextLength);
+
+    /// <inheritdoc />
+    public bool TryEncryptInPlace(Span<byte> buffer, int plaintextLength, UdpDeliveryMode mode, out int ciphertextLength)
     {
         if (Volatile.Read(ref _disposed) != 0 ||
             plaintextLength < 0 ||
@@ -83,8 +100,9 @@ public sealed class DatagramAesGcmPacketCipher : IPacketCipher
             return false;
         }
 
+        byte lane = GetLane(mode);
         Span<byte> nonce = stackalloc byte[SaltSizeBytes];
-        Span<byte> aad = stackalloc byte[12];
+        Span<byte> aad = stackalloc byte[AadSizeBytes];
         Span<byte> dataSlice = buffer.Slice(0, plaintextLength);
         Span<byte> seqSlice = buffer.Slice(plaintextLength, SequenceSizeBytes);
         Span<byte> tagSlice = buffer.Slice(plaintextLength + SequenceSizeBytes, TagSizeBytes);
@@ -92,19 +110,27 @@ public sealed class DatagramAesGcmPacketCipher : IPacketCipher
         // Serialize _encryptGcm access because OpenSSL EVP_CIPHER_CTX is not safe for concurrent Encrypt calls.
         using (_encryptLock.EnterScope())
         {
-            if (Volatile.Read(ref _disposed) != 0 || _outboundSequence == ulong.MaxValue)
+            if (Volatile.Read(ref _disposed) != 0)
             {
                 ciphertextLength = 0;
                 return false;
             }
 
-            ulong seq = _outboundSequence;
-            BuildNonce(nonce, _outboundDirection, seq);
+            ref ulong outboundSequence = ref (lane == LaneUnreliable ? ref _outboundSeqUnreliable : ref _outboundSeqSequenced);
+            if (outboundSequence == ulong.MaxValue)
+            {
+                ciphertextLength = 0;
+                return false;
+            }
+
+            ulong seq = outboundSequence;
+            BuildNonce(nonce, _outboundDirection ^ lane, seq);
             BinaryPrimitives.WriteInt32LittleEndian(aad, plaintextLength);
             BinaryPrimitives.WriteUInt64LittleEndian(aad.Slice(4), seq);
+            aad[12] = lane;
             BinaryPrimitives.WriteUInt64LittleEndian(seqSlice, seq);
             _encryptGcm.Encrypt(nonce, dataSlice, dataSlice, tagSlice, aad);
-            _outboundSequence = seq + 1;
+            outboundSequence = seq + 1;
         }
 
         ciphertextLength = plaintextLength + TotalOverheadBytes;
@@ -112,7 +138,11 @@ public sealed class DatagramAesGcmPacketCipher : IPacketCipher
     }
 
     /// <inheritdoc />
-    public bool TryDecryptInPlace(Span<byte> buffer, out int plaintextLength)
+    public bool TryDecryptInPlace(Span<byte> buffer, out int plaintextLength) =>
+        TryDecryptInPlace(buffer, UdpDeliveryMode.UnreliableSequenced, out plaintextLength);
+
+    /// <inheritdoc />
+    public bool TryDecryptInPlace(Span<byte> buffer, UdpDeliveryMode mode, out int plaintextLength)
     {
         if (Volatile.Read(ref _disposed) != 0 || buffer.Length < TotalOverheadBytes)
         {
@@ -120,26 +150,38 @@ public sealed class DatagramAesGcmPacketCipher : IPacketCipher
             return false;
         }
 
+        byte lane = GetLane(mode);
         int plainLen = buffer.Length - TotalOverheadBytes;
         ulong seq = BinaryPrimitives.ReadUInt64LittleEndian(buffer.Slice(plainLen, SequenceSizeBytes));
 
         Span<byte> nonce = stackalloc byte[SaltSizeBytes];
-        Span<byte> aad = stackalloc byte[12];
+        Span<byte> aad = stackalloc byte[AadSizeBytes];
         Span<byte> dataSlice = buffer.Slice(0, plainLen);
         ReadOnlySpan<byte> tagSlice = buffer.Slice(plainLen + SequenceSizeBytes, TagSizeBytes);
 
-        // Serialize _decryptGcm, replay window, and Dispose() without contending with concurrent Encrypt calls.
+        // Serialize _decryptGcm, per-lane replay window, and Dispose() without contending with concurrent Encrypt calls.
         using (_decryptLock.EnterScope())
         {
-            if (Volatile.Read(ref _disposed) != 0 || IsKnownReplay(seq))
+            if (Volatile.Read(ref _disposed) != 0)
             {
                 plaintextLength = 0;
                 return false;
             }
 
-            BuildNonce(nonce, _inboundDirection, seq);
+            ref ulong replayHead = ref (lane == LaneUnreliable ? ref _replayHeadUnrel : ref _replayHeadSeq);
+            ref ulong replayBitmap = ref (lane == LaneUnreliable ? ref _replayBitmapUnrel : ref _replayBitmapSeq);
+            ref bool hasInbound = ref (lane == LaneUnreliable ? ref _hasInboundUnrel : ref _hasInboundSeq);
+
+            if (IsKnownReplay(seq, replayHead, replayBitmap, hasInbound))
+            {
+                plaintextLength = 0;
+                return false;
+            }
+
+            BuildNonce(nonce, _inboundDirection ^ lane, seq);
             BinaryPrimitives.WriteInt32LittleEndian(aad, plainLen);
             BinaryPrimitives.WriteUInt64LittleEndian(aad.Slice(4), seq);
+            aad[12] = lane;
 
             if (!TryDecryptCore(nonce, dataSlice, tagSlice, aad))
             {
@@ -147,7 +189,7 @@ public sealed class DatagramAesGcmPacketCipher : IPacketCipher
                 return false;
             }
 
-            RecordAccepted(seq);
+            RecordAccepted(seq, ref replayHead, ref replayBitmap, ref hasInbound);
         }
 
         plaintextLength = plainLen;
@@ -174,49 +216,52 @@ public sealed class DatagramAesGcmPacketCipher : IPacketCipher
         }
     }
 
-    private bool IsKnownReplay(ulong seq)
+    private static byte GetLane(UdpDeliveryMode mode) =>
+        mode == UdpDeliveryMode.Unreliable ? LaneUnreliable : LaneSequenced;
+
+    private static bool IsKnownReplay(ulong seq, ulong replayHead, ulong replayBitmap, bool hasInbound)
     {
-        if (!_hasInbound)
+        if (!hasInbound)
         {
             return false;
         }
 
-        if (seq > _replayHead)
+        if (seq > replayHead)
         {
             return false;
         }
 
-        ulong age = _replayHead - seq;
+        ulong age = replayHead - seq;
         if (age >= 64)
         {
             return true;
         }
 
-        return (_replayBitmap & (1UL << (int)age)) != 0;
+        return (replayBitmap & (1UL << (int)age)) != 0;
     }
 
-    private void RecordAccepted(ulong seq)
+    private static void RecordAccepted(ulong seq, ref ulong replayHead, ref ulong replayBitmap, ref bool hasInbound)
     {
-        if (!_hasInbound)
+        if (!hasInbound)
         {
-            _hasInbound = true;
-            _replayHead = seq;
-            _replayBitmap = 1UL;
+            hasInbound = true;
+            replayHead = seq;
+            replayBitmap = 1UL;
             return;
         }
 
-        if (seq > _replayHead)
+        if (seq > replayHead)
         {
-            ulong delta = seq - _replayHead;
-            _replayBitmap = delta >= 64 ? 1UL : (_replayBitmap << (int)delta) | 1UL;
-            _replayHead = seq;
+            ulong delta = seq - replayHead;
+            replayBitmap = delta >= 64 ? 1UL : (replayBitmap << (int)delta) | 1UL;
+            replayHead = seq;
             return;
         }
 
-        ulong age = _replayHead - seq;
+        ulong age = replayHead - seq;
         if (age < 64)
         {
-            _replayBitmap |= 1UL << (int)age;
+            replayBitmap |= 1UL << (int)age;
         }
     }
 

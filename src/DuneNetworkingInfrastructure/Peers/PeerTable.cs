@@ -45,7 +45,7 @@ public sealed class PeerTable<TApp>
     public (int SentCount, int FailedCount) Broadcast<TPacket>(
         in TPacket packet,
         UdpConnectionHandle exclude = default,
-        UdpDeliveryMode deliveryMode = UdpDeliveryMode.UnreliableSequenced)
+        UdpDeliveryMode? deliveryMode = null)
         where TPacket : IPacketData<TPacket>
     {
         int highWater = Volatile.Read(ref _highWaterSlotIndex);

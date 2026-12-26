@@ -34,7 +34,7 @@ public sealed class PeerSession<TApp>
     public (int SentCount, int FailedCount) Broadcast<TPacket>(
         in TPacket packet,
         UdpConnectionHandle exclude = default,
-        UdpDeliveryMode deliveryMode = UdpDeliveryMode.UnreliableSequenced)
+        UdpDeliveryMode? deliveryMode = null)
         where TPacket : IPacketData<TPacket>
     {
         DunePeer<TApp>[] members = Volatile.Read(ref _snapshot);

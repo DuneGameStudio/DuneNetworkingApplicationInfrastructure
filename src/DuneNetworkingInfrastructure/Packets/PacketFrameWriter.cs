@@ -9,11 +9,13 @@ internal ref struct PacketFrameWriter<TPacket> : IUdpFrameWriter
 {
     private readonly TPacket _packet;
     private readonly IPacketCipher? _cipher;
+    private readonly UdpDeliveryMode _deliveryMode;
 
-    internal PacketFrameWriter(in TPacket packet, IPacketCipher? cipher)
+    internal PacketFrameWriter(in TPacket packet, IPacketCipher? cipher, UdpDeliveryMode deliveryMode)
     {
         _packet = packet;
         _cipher = cipher;
+        _deliveryMode = deliveryMode;
     }
 
     internal bool SerializeFailed { get; private set; }
@@ -43,7 +45,7 @@ internal ref struct PacketFrameWriter<TPacket> : IUdpFrameWriter
             return plainLen;
         }
 
-        if (!_cipher.TryEncryptInPlace(destination.Slice(0, plainLen + overhead), plainLen, out int cipherLen))
+        if (!_cipher.TryEncryptInPlace(destination.Slice(0, plainLen + overhead), plainLen, _deliveryMode, out int cipherLen))
         {
             EncryptFailed = true;
             return -1;

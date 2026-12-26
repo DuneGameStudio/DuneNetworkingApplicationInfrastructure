@@ -27,6 +27,13 @@ public sealed class DuneClientOptions<TApp>
     /// <summary>Gets or initializes whether malformed envelopes or failed deserializations disconnect. Defaults to <see langword="true"/>.</summary>
     public bool DisconnectOnInvalidInbound { get; init; } = true;
 
+    /// <summary>
+    /// Gets or initializes whether inbound cipher decryption/authentication failures disconnect.
+    /// Defaults to <see langword="false"/> on UDP so forged, replayed, or &gt;64-late datagrams drop and report
+    /// <see cref="PacketDropReason.DecryptFailed"/> without terminating the session.
+    /// </summary>
+    public bool DisconnectOnDecryptFailed { get; init; }
+
     /// <summary>Gets or initializes consecutive outbound <see cref="UdpSendStatus.BufferFull"/> drops before auto-disconnect (0 = drop + report only).</summary>
     public int MaxConsecutiveSendDrops { get; init; }
 

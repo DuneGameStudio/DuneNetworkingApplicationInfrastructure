@@ -1,11 +1,13 @@
 # `DuneNetworkingInfrastructure` — Modular Implementation & Verification Plan
 
 **Document ID:** `DUNE-INFRA-PLAN`  
-**Version:** `1.0.0`  
+**Version:** `1.0.0-udp`  
 **Companion Spec:** [DUNE-INFRA-SPEC.md](../specs/DUNE-INFRA-SPEC.md)  
-**Underlying Layer 1 Plan:** [DUNE-NET-PLAN.md](../../../DuneNetworking/docs/plans/DUNE-NET-PLAN.md)  
+**Underlying Layer 1 Plan:** [DUNE-UDP-SPEC.md](../../../DuneNetworkingUDP/docs/specs/DUNE-UDP-SPEC.md)  
 **Target Solution:** [DuneNetworkingApplicationInfrastructure.sln](../../DuneNetworkingApplicationInfrastructure.sln)  
 **Prerequisite SDK:** `.NET 11` SDK (`net11.0`, C# 15) installed on build machine
+
+> **Branch note:** This plan originally documented the TCP baseline (`DuneNetworking`, `AesGcmPacketCipher`). On the `DuneNetworkingInfrastructureUDP` branch, Layer 1 is `DuneNetworkingUDP` (`UdpNetworkHost`, `DatagramAesGcmPacketCipher` with per-`UdpDeliveryMode` lanes, pre-commit `TryAuthenticateFrame`, and `DisconnectOnDecryptFailed = false`). See [README.md](../../README.md) and [TUNING-GUIDE.md](../TUNING-GUIDE.md) for current UDP details.
 
 ---
 

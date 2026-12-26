@@ -134,7 +134,7 @@ public sealed class ShardedWorkerDispatcher<TApp> : IPacketDispatcher<TApp>, IAs
 
         try
         {
-            item.Execute();
+            item.ExecuteCore(out packetId);
         }
         catch (Exception ex)
         {

@@ -32,4 +32,7 @@ public enum PacketDropReason : byte
 
     /// <summary>Target peer connection was already closed or flushing.</summary>
     PeerClosed = 10,
+
+    /// <summary>Inbound datagram was dropped by the transport because the pooled datagram slab was exhausted.</summary>
+    TransportPoolExhausted = 11,
 }

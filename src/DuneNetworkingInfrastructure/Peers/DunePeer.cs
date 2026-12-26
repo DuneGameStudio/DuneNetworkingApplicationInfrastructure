@@ -39,6 +39,7 @@ public sealed class DunePeer<TApp>
     private int _consecutiveSendDrops;
     private int _isConnected;
     private int _disconnectRequested;
+    private int _connectedEnqueued;
 
     internal DunePeer(
         UdpNetworkHost? host,
@@ -98,6 +99,10 @@ public sealed class DunePeer<TApp>
 
     internal bool IsDisconnectRequested => Volatile.Read(ref _disconnectRequested) != 0;
 
+    internal bool ConnectedEnqueued => Volatile.Read(ref _connectedEnqueued) != 0;
+
+    internal void MarkConnectedEnqueued() => Volatile.Write(ref _connectedEnqueued, 1);
+
     /// <summary>Gets a value indicating whether an <see cref="IPacketCipher"/> is currently active on this peer.</summary>
     public bool IsEncrypted => Volatile.Read(ref _cipherState) == CipherActive;
 
@@ -114,9 +119,11 @@ public sealed class DunePeer<TApp>
     public UdpSendStatus Send<TPacket>(in TPacket packet, UdpDeliveryMode? deliveryMode = null)
         where TPacket : IPacketData<TPacket>
     {
+        UdpDeliveryMode effectiveMode = deliveryMode ?? _defaultDeliveryMode;
         UdpSendStatus status;
         bool serializeFailed;
         bool encryptFailed;
+        bool dropDisconnect = false;
 
         using (_sendLock.EnterScope())
         {
@@ -131,14 +138,15 @@ public sealed class DunePeer<TApp>
                 IPacketCipher? cipher = Volatile.Read(ref _outboundCipher);
                 int reserveBytes = ComputeReserveBytes(headerBytes: 2, packet.GetMaxByteCount(), cipher?.OverheadBytes ?? 0);
 
-                var writer = new PacketFrameWriter<TPacket>(in packet, cipher);
-                status = _host.TrySend(Handle, reserveBytes, ref writer, deliveryMode ?? _defaultDeliveryMode);
+                var writer = new PacketFrameWriter<TPacket>(in packet, cipher, effectiveMode);
+                status = _host.TrySend(Handle, reserveBytes, ref writer, effectiveMode);
                 serializeFailed = writer.SerializeFailed;
                 encryptFailed = writer.EncryptFailed;
+                dropDisconnect = UpdateSendDropCounterLocked(status);
             }
         }
 
-        HandleSendOutcome(status, TPacket.PacketId, serializeFailed, encryptFailed);
+        HandleSendOutcome(status, TPacket.PacketId, serializeFailed, encryptFailed, dropDisconnect);
         return status;
     }
 
@@ -157,9 +165,11 @@ public sealed class DunePeer<TApp>
             return UdpSendStatus.InvalidLength;
         }
 
+        UdpDeliveryMode effectiveMode = deliveryMode ?? _defaultDeliveryMode;
         UdpSendStatus status;
         bool serializeFailed;
         bool encryptFailed;
+        bool dropDisconnect = false;
 
         using (_sendLock.EnterScope())
         {
@@ -174,14 +184,15 @@ public sealed class DunePeer<TApp>
                 IPacketCipher? cipher = Volatile.Read(ref _outboundCipher);
                 int reserveBytes = ComputeReserveBytes(headerBytes: 4, maxBatchBytes, cipher?.OverheadBytes ?? 0);
 
-                var writer = new PacketBatchFrameWriter<TState>(ref state, write, cipher);
-                status = _host.TrySend(Handle, reserveBytes, ref writer, deliveryMode ?? _defaultDeliveryMode);
+                var writer = new PacketBatchFrameWriter<TState>(ref state, write, cipher, effectiveMode);
+                status = _host.TrySend(Handle, reserveBytes, ref writer, effectiveMode);
                 serializeFailed = writer.SerializeFailed;
                 encryptFailed = writer.EncryptFailed;
+                dropDisconnect = UpdateSendDropCounterLocked(status);
             }
         }
 
-        HandleSendOutcome(status, PacketBatchWriter.BatchPacketId, serializeFailed, encryptFailed);
+        HandleSendOutcome(status, PacketBatchWriter.BatchPacketId, serializeFailed, encryptFailed, dropDisconnect);
         return status;
     }
 
@@ -199,9 +210,11 @@ public sealed class DunePeer<TApp>
             return UdpSendStatus.InvalidLength;
         }
 
+        UdpDeliveryMode effectiveMode = deliveryMode ?? _defaultDeliveryMode;
         UdpSendStatus status;
         bool serializeFailed;
         bool encryptFailed;
+        bool dropDisconnect = false;
 
         using (_sendLock.EnterScope())
         {
@@ -216,14 +229,15 @@ public sealed class DunePeer<TApp>
                 IPacketCipher? cipher = Volatile.Read(ref _outboundCipher);
                 int reserveBytes = ComputeReserveBytes(headerBytes: 4, maxBatchBytes, cipher?.OverheadBytes ?? 0);
 
-                var writer = new PacketBatchSimpleFrameWriter(write, cipher);
-                status = _host.TrySend(Handle, reserveBytes, ref writer, deliveryMode ?? _defaultDeliveryMode);
+                var writer = new PacketBatchSimpleFrameWriter(write, cipher, effectiveMode);
+                status = _host.TrySend(Handle, reserveBytes, ref writer, effectiveMode);
                 serializeFailed = writer.SerializeFailed;
                 encryptFailed = writer.EncryptFailed;
+                dropDisconnect = UpdateSendDropCounterLocked(status);
             }
         }
 
-        HandleSendOutcome(status, PacketBatchWriter.BatchPacketId, serializeFailed, encryptFailed);
+        HandleSendOutcome(status, PacketBatchWriter.BatchPacketId, serializeFailed, encryptFailed, dropDisconnect);
         return status;
     }
 
@@ -238,9 +252,11 @@ public sealed class DunePeer<TApp>
         where TResponse : ICorrelatedPacketData<TResponse>
     {
         int wireCorrelationId = (correlationId & RequestCorrelator.IdMask) | RequestCorrelator.ReplyBit;
+        UdpDeliveryMode effectiveMode = deliveryMode ?? _defaultDeliveryMode;
         UdpSendStatus status;
         bool serializeFailed;
         bool encryptFailed;
+        bool dropDisconnect = false;
 
         using (_sendLock.EnterScope())
         {
@@ -255,14 +271,15 @@ public sealed class DunePeer<TApp>
                 IPacketCipher? cipher = Volatile.Read(ref _outboundCipher);
                 int reserveBytes = ComputeReserveBytes(headerBytes: 6, response.GetMaxByteCount(), cipher?.OverheadBytes ?? 0);
 
-                var writer = new CorrelatedFrameWriter<TResponse>(in response, wireCorrelationId, cipher);
-                status = _host.TrySend(Handle, reserveBytes, ref writer, deliveryMode ?? _defaultDeliveryMode);
+                var writer = new CorrelatedFrameWriter<TResponse>(in response, wireCorrelationId, cipher, effectiveMode);
+                status = _host.TrySend(Handle, reserveBytes, ref writer, effectiveMode);
                 serializeFailed = writer.SerializeFailed;
                 encryptFailed = writer.EncryptFailed;
+                dropDisconnect = UpdateSendDropCounterLocked(status);
             }
         }
 
-        HandleSendOutcome(status, TResponse.PacketId, serializeFailed, encryptFailed);
+        HandleSendOutcome(status, TResponse.PacketId, serializeFailed, encryptFailed, dropDisconnect);
         return status;
     }
 
@@ -284,50 +301,63 @@ public sealed class DunePeer<TApp>
         ArgumentNullException.ThrowIfNull(cipher);
 
         int wireCorrelationId = (request.CorrelationId & RequestCorrelator.IdMask) | RequestCorrelator.ReplyBit;
+        UdpDeliveryMode effectiveMode = deliveryMode ?? _defaultDeliveryMode;
         UdpSendStatus status = UdpSendStatus.Closed;
         bool serializeFailed = false;
         bool encryptFailed = false;
+        bool dropDisconnect = false;
         bool disposeCipherOutsideLock = false;
 
         using (_sendLock.EnterScope())
         {
             if (_host is not null && IsConnected)
             {
-                if (Interlocked.CompareExchange(ref _cipherState, CipherActivating, CipherNone) != CipherNone)
-                {
-                    throw new InvalidOperationException("Encryption is already active, activating, or the peer is disposed.");
-                }
-
+                // Pre-compute reserveBytes and writer BEFORE transitioning _cipherState so throwing GetMaxByteCount()
+                // never strands _cipherState in CipherActivating.
                 int reserveBytes = ComputeReserveBytes(headerBytes: 6, response.GetMaxByteCount(), overheadBytes: 0);
-                var writer = new CorrelatedFrameWriter<TResponse>(in response, wireCorrelationId, activeCipher: null);
-                bool completed = false;
-                Volatile.Write(ref _inboundCipher, cipher);
+                var writer = new CorrelatedFrameWriter<TResponse>(in response, wireCorrelationId, activeCipher: null, effectiveMode);
 
-                try
+                int prevCipherState = Interlocked.CompareExchange(ref _cipherState, CipherActivating, CipherNone);
+                if (prevCipherState == CipherDisposed)
                 {
-                    status = _host.TrySend(Handle, reserveBytes, ref writer, deliveryMode ?? _defaultDeliveryMode);
-                    serializeFailed = writer.SerializeFailed;
-                    encryptFailed = writer.EncryptFailed;
-                    completed = true;
+                    status = UdpSendStatus.Closed;
                 }
-                finally
+                else if (prevCipherState != CipherNone)
                 {
-                    if (completed && status == UdpSendStatus.Sent)
+                    throw new InvalidOperationException("Encryption is already active or activating.");
+                }
+                else
+                {
+                    bool completed = false;
+                    Volatile.Write(ref _inboundCipher, cipher);
+
+                    try
                     {
-                        Volatile.Write(ref _outboundCipher, cipher);
-                        if (Interlocked.CompareExchange(ref _cipherState, CipherActive, CipherActivating) != CipherActivating)
-                        {
-                            // Disconnect raced after the upgrade reply was sent; ownership transferred, so dispose here.
-                            Volatile.Write(ref _inboundCipher, null);
-                            Volatile.Write(ref _outboundCipher, null);
-                            disposeCipherOutsideLock = true;
-                        }
+                        status = _host.TrySend(Handle, reserveBytes, ref writer, effectiveMode);
+                        serializeFailed = writer.SerializeFailed;
+                        encryptFailed = writer.EncryptFailed;
+                        dropDisconnect = UpdateSendDropCounterLocked(status);
+                        completed = true;
                     }
-                    else
+                    finally
                     {
-                        // Send failed or writer threw; ownership remains with caller, roll back cipher state cleanly.
-                        Volatile.Write(ref _inboundCipher, null);
-                        Interlocked.CompareExchange(ref _cipherState, CipherNone, CipherActivating);
+                        if (completed && status == UdpSendStatus.Sent)
+                        {
+                            Volatile.Write(ref _outboundCipher, cipher);
+                            if (Interlocked.CompareExchange(ref _cipherState, CipherActive, CipherActivating) != CipherActivating)
+                            {
+                                // Disconnect raced after the upgrade reply was sent; ownership transferred, so dispose here.
+                                Volatile.Write(ref _inboundCipher, null);
+                                Volatile.Write(ref _outboundCipher, null);
+                                disposeCipherOutsideLock = true;
+                            }
+                        }
+                        else
+                        {
+                            // Send failed or writer threw; ownership remains with caller, roll back cipher state cleanly.
+                            Volatile.Write(ref _inboundCipher, null);
+                            Interlocked.CompareExchange(ref _cipherState, CipherNone, CipherActivating);
+                        }
                     }
                 }
             }
@@ -338,7 +368,7 @@ public sealed class DunePeer<TApp>
             cipher.Dispose();
         }
 
-        HandleSendOutcome(status, TResponse.PacketId, serializeFailed, encryptFailed);
+        HandleSendOutcome(status, TResponse.PacketId, serializeFailed, encryptFailed, dropDisconnect);
         return status;
     }
 
@@ -358,9 +388,15 @@ public sealed class DunePeer<TApp>
                 return false;
             }
 
-            if (Interlocked.CompareExchange(ref _cipherState, CipherActivating, CipherNone) != CipherNone)
+            int prevCipherState = Interlocked.CompareExchange(ref _cipherState, CipherActivating, CipherNone);
+            if (prevCipherState == CipherDisposed)
             {
-                throw new InvalidOperationException("Encryption is already active, activating, or the peer is disposed.");
+                return false;
+            }
+
+            if (prevCipherState != CipherNone)
+            {
+                throw new InvalidOperationException("Encryption is already active or activating.");
             }
 
             Volatile.Write(ref _inboundCipher, cipher);
@@ -413,7 +449,18 @@ public sealed class DunePeer<TApp>
             }
         }
 
-        UdpSendStatus status = SendCorrelatedRequest(in request, requestId, deliveryMode ?? _defaultDeliveryMode);
+        UdpSendStatus status;
+        try
+        {
+            status = SendCorrelatedRequest(in request, requestId, deliveryMode ?? _defaultDeliveryMode);
+        }
+        catch
+        {
+            correlator.FailRegistration(requestId, node!, CorrelationFailure.SendFailed, UdpSendStatus.InvalidWriterLength);
+            node!.CleanupCancellation();
+            throw;
+        }
+
         if (status != UdpSendStatus.Sent)
         {
             correlator.FailRegistration(requestId, node!, CorrelationFailure.SendFailed, status);
@@ -448,7 +495,17 @@ public sealed class DunePeer<TApp>
         }
 
         request.CorrelationId = requestId;
-        UdpSendStatus status = SendCorrelatedRequest(in request, requestId, deliveryMode ?? _defaultDeliveryMode);
+        UdpSendStatus status;
+        try
+        {
+            status = SendCorrelatedRequest(in request, requestId, deliveryMode ?? _defaultDeliveryMode);
+        }
+        catch
+        {
+            correlator.FailRegistration(requestId, node!, CorrelationFailure.SendFailed, UdpSendStatus.InvalidWriterLength);
+            throw;
+        }
+
         if (status != UdpSendStatus.Sent)
         {
             correlator.FailRegistration(requestId, node!, CorrelationFailure.SendFailed, status);
@@ -543,6 +600,7 @@ public sealed class DunePeer<TApp>
         UdpSendStatus status;
         bool serializeFailed;
         bool encryptFailed;
+        bool dropDisconnect = false;
 
         using (_sendLock.EnterScope())
         {
@@ -557,14 +615,15 @@ public sealed class DunePeer<TApp>
                 IPacketCipher? cipher = Volatile.Read(ref _outboundCipher);
                 int reserveBytes = ComputeReserveBytes(headerBytes: 6, request.GetMaxByteCount(), cipher?.OverheadBytes ?? 0);
 
-                var writer = new CorrelatedFrameWriter<TRequest>(in request, requestId & RequestCorrelator.IdMask, cipher);
+                var writer = new CorrelatedFrameWriter<TRequest>(in request, requestId & RequestCorrelator.IdMask, cipher, deliveryMode);
                 status = _host.TrySend(Handle, reserveBytes, ref writer, deliveryMode);
                 serializeFailed = writer.SerializeFailed;
                 encryptFailed = writer.EncryptFailed;
+                dropDisconnect = UpdateSendDropCounterLocked(status);
             }
         }
 
-        HandleSendOutcome(status, TRequest.PacketId, serializeFailed, encryptFailed);
+        HandleSendOutcome(status, TRequest.PacketId, serializeFailed, encryptFailed, dropDisconnect);
         return status;
     }
 
@@ -575,15 +634,26 @@ public sealed class DunePeer<TApp>
         return (int)Math.Min(raw, _maxPayloadLength);
     }
 
-    private void HandleSendOutcome(UdpSendStatus status, ushort packetId, bool serializeFailed, bool encryptFailed)
+    private bool UpdateSendDropCounterLocked(UdpSendStatus status)
     {
         if (status == UdpSendStatus.Sent)
         {
-            if (Volatile.Read(ref _consecutiveSendDrops) != 0)
-            {
-                Volatile.Write(ref _consecutiveSendDrops, 0);
-            }
+            _consecutiveSendDrops = 0;
+            return false;
+        }
 
+        if (status == UdpSendStatus.BufferFull && _maxConsecutiveSendDrops > 0)
+        {
+            return ++_consecutiveSendDrops >= _maxConsecutiveSendDrops;
+        }
+
+        return false;
+    }
+
+    private void HandleSendOutcome(UdpSendStatus status, ushort packetId, bool serializeFailed, bool encryptFailed, bool dropDisconnect)
+    {
+        if (status == UdpSendStatus.Sent)
+        {
             return;
         }
 
@@ -591,8 +661,7 @@ public sealed class DunePeer<TApp>
         {
             case UdpSendStatus.BufferFull:
                 ReportDrop(PacketDirection.Outbound, PacketDropReason.SendBufferFull, packetId);
-                if (_maxConsecutiveSendDrops > 0 &&
-                    Interlocked.Increment(ref _consecutiveSendDrops) >= _maxConsecutiveSendDrops)
+                if (dropDisconnect)
                 {
                     Disconnect(UdpDisconnectReason.LocalDisconnect);
                 }

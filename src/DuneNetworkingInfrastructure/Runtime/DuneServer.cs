@@ -53,16 +53,27 @@ public sealed class DuneServer<TApp> : IAsyncDisposable, IDisposable
             throw new ArgumentOutOfRangeException(nameof(options), "MaxConsecutiveSendDrops cannot be negative.");
         }
 
-        if (_options.CorrelationSweepInterval < TimeSpan.Zero)
+        if (_options.CorrelationSweepInterval < TimeSpan.Zero ||
+            _options.CorrelationSweepInterval.TotalMilliseconds > uint.MaxValue - 1)
         {
-            throw new ArgumentOutOfRangeException(nameof(options), "CorrelationSweepInterval cannot be negative.");
+            throw new ArgumentOutOfRangeException(
+                nameof(options),
+                $"CorrelationSweepInterval must be between TimeSpan.Zero and {uint.MaxValue - 1} ms.");
+        }
+
+        if (_options.Transport.MaxConnections < 1)
+        {
+            throw new ArgumentOutOfRangeException(nameof(options), "Transport.MaxConnections must be at least 1.");
         }
 
         Peers = new PeerTable<TApp>(_options.Transport.MaxConnections);
         Sessions = new SessionManager<TApp>();
         _effectiveMaxPayloadLength = _options.Transport.MaxPayloadBytes;
 
-        _host = new UdpNetworkHost(_options.Transport, new TransportBridge(this));
+        UdpNetworkHostOptions resolvedTransport = InboundFrameProcessor.BuildResolvedTransportOptions(
+            _options.Transport,
+            _options.OnPacketDropped);
+        _host = new UdpNetworkHost(resolvedTransport, new TransportBridge(this));
     }
 
     /// <summary>Gets the shared application context.</summary>
@@ -78,7 +89,7 @@ public sealed class DuneServer<TApp> : IAsyncDisposable, IDisposable
     public IPEndPoint? BoundEndPoint => _listener?.BoundEndPoint;
 
     /// <summary>Gets a value indicating whether the server is actively listening.</summary>
-    public bool IsRunning => _started && !_stopped;
+    public bool IsRunning => Volatile.Read(ref _started) && !Volatile.Read(ref _stopped);
 
     /// <summary>Gets the number of currently active peers.</summary>
     public int ActivePeerCount => Peers.Count;
@@ -203,16 +214,28 @@ public sealed class DuneServer<TApp> : IAsyncDisposable, IDisposable
             ctx.Tag = peer;
             server.Peers.Register(peer);
 
-            if (!server._dispatcher.TryEnqueue(NetworkWorkItem<TApp>.CreateConnected(peer)))
+            if (server._dispatcher.TryEnqueue(NetworkWorkItem<TApp>.CreateConnected(peer)))
+            {
+                peer.MarkConnectedEnqueued();
+            }
+            else
             {
                 peer.ReportDrop(PacketDirection.Inbound, PacketDropReason.DispatcherRejected, 0);
                 peer.Disconnect(UdpDisconnectReason.LocalDisconnect);
             }
         }
 
+        public bool TryAuthenticateFrame(UdpConnectionContext ctx, Span<byte> payload, UdpDeliveryMode mode, out int authenticatedLength) =>
+            InboundFrameProcessor.TryAuthenticate<TApp>(
+                ctx,
+                payload,
+                mode,
+                server._options.DisconnectOnDecryptFailed,
+                out authenticatedLength);
+
         public void OnFrame(UdpConnectionContext ctx, UdpFrameLease lease, UdpDeliveryMode mode)
         {
-            InboundFrameProcessor.Process(
+            InboundFrameProcessor.ProcessDecrypted(
                 ctx,
                 lease,
                 server._registry,
@@ -230,7 +253,14 @@ public sealed class DuneServer<TApp> : IAsyncDisposable, IDisposable
             peer.OnTransportDisconnected();
             server.Peers.Unregister(peer);
             server.Sessions.LeaveSession(peer);
-            if (!server._dispatcher.TryEnqueue(NetworkWorkItem<TApp>.CreateDisconnected(peer, reason)))
+            if (peer.ConnectedEnqueued)
+            {
+                if (!server._dispatcher.TryEnqueue(NetworkWorkItem<TApp>.CreateDisconnected(peer, reason)))
+                {
+                    peer.FailPendingCorrelations();
+                }
+            }
+            else
             {
                 peer.FailPendingCorrelations();
             }

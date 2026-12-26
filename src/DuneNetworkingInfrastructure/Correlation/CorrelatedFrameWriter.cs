@@ -11,15 +11,18 @@ internal ref struct CorrelatedFrameWriter<TPacket> : IUdpFrameWriter
     private readonly TPacket _packet;
     private readonly int _wireCorrelationId;
     private readonly IPacketCipher? _activeCipher;
+    private readonly UdpDeliveryMode _deliveryMode;
 
     internal CorrelatedFrameWriter(
         in TPacket packet,
         int wireCorrelationId,
-        IPacketCipher? activeCipher)
+        IPacketCipher? activeCipher,
+        UdpDeliveryMode deliveryMode)
     {
         _packet = packet;
         _wireCorrelationId = wireCorrelationId;
         _activeCipher = activeCipher;
+        _deliveryMode = deliveryMode;
     }
 
     internal bool SerializeFailed { get; private set; }
@@ -51,7 +54,7 @@ internal ref struct CorrelatedFrameWriter<TPacket> : IUdpFrameWriter
             return plainLen;
         }
 
-        if (!_activeCipher.TryEncryptInPlace(destination.Slice(0, plainLen + overhead), plainLen, out int cipherLen))
+        if (!_activeCipher.TryEncryptInPlace(destination.Slice(0, plainLen + overhead), plainLen, _deliveryMode, out int cipherLen))
         {
             EncryptFailed = true;
             return -1;

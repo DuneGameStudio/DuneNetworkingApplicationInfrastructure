@@ -99,10 +99,13 @@ public struct NetworkWorkItem<TApp>
     /// Executes this item on the caller's execution thread and guarantees release of any underlying
     /// <see cref="UdpFrameLease"/> via <see langword="finally"/> even if user logic throws.
     /// </summary>
-    public void Execute()
+    public void Execute() => ExecuteCore(out _);
+
+    internal void ExecuteCore(out ushort failedPacketId)
     {
         UdpFrameLease lease = _lease;
         _lease = default;
+        failedPacketId = _packetId;
 
         try
         {
@@ -122,7 +125,7 @@ public struct NetworkWorkItem<TApp>
                     break;
                 }
                 case NetworkWorkKind.PacketBatch:
-                    ExecuteBatch(lease.Payload.Slice(0, _plaintextLength));
+                    ExecuteBatch(lease.Payload.Slice(0, _plaintextLength), out failedPacketId);
                     break;
                 case NetworkWorkKind.Disconnected:
                     _peer?.InvokeOnPeerDisconnected(_reason);
@@ -135,11 +138,12 @@ public struct NetworkWorkItem<TApp>
         }
     }
 
-    private void ExecuteBatch(ReadOnlySpan<byte> payload)
+    private void ExecuteBatch(ReadOnlySpan<byte> payload, out ushort failedPacketId)
     {
         DunePeer<TApp> peer = _peer!;
         PacketRegistry<TApp> registry = _registry!;
         int pos = 4;
+        failedPacketId = PacketBatchWriter.BatchPacketId;
 
         for (int i = 0; i < _batchCount; i++)
         {
@@ -161,6 +165,7 @@ public struct NetworkWorkItem<TApp>
             pos += subLen;
 
             ushort subPacketId = BinaryPrimitives.ReadUInt16LittleEndian(subFrame);
+            failedPacketId = subPacketId;
             if (subPacketId == PacketBatchWriter.BatchPacketId)
             {
                 ReportMalformedBatch(peer, PacketBatchWriter.BatchPacketId);

@@ -185,6 +185,7 @@ public sealed class EncryptionUpgradeTests
                 Transport = new UdpNetworkHostOptions { MaxConnections = 4, RequireHandshakeCookie = false },
                 CipherFactory = (_, role) => new DatagramAesGcmPacketCipher(key, salt, role),
                 DisconnectOnInvalidInbound = true,
+                DisconnectOnDecryptFailed = true,
                 OnPacketDropped = drops.Add,
                 OnPeerDisconnected = (_, reason) => disconnected.TrySetResult(reason),
             });

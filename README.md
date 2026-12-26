@@ -181,7 +181,7 @@ room.Broadcast(new PlayerMovePacket { X = 1f, Y = 2f });
 
 ### 5. Zero-Alloc Datagram Batching (`SendBatch`)
 
-Pack multiple small packets into **one MTU-safe datagram (`≤ 1,187 B` payload, `≤ 1,163 B` encrypted)** and one cipher call:
+Pack multiple small packets into **one MTU-safe datagram (`≤ 1,183 B` usable `maxBatchBytes` plaintext, `≤ 1,159 B` encrypted)** and one cipher call:
 
 ```csharp
 var state = (Move: movePkt, Shot: shotPkt);
@@ -199,6 +199,7 @@ peer.SendBatch(maxBatchBytes: 1_100, ref state, static (ref PacketBatchWriter ba
 | `DefaultDeliveryMode` | `UnreliableSequenced` | Default delivery mode for `Send`, `SendBatch`, `Reply`, `Broadcast` |
 | `CipherFactory` | `null` | Optional per-peer cipher created on connect |
 | `DisconnectOnInvalidInbound` | `true` | Closes peers on malformed envelopes / failed deserialization |
+| `DisconnectOnDecryptFailed` | `false` | Closes peers on decryption/auth failure (default drops & reports `DecryptFailed` pre-commit) |
 | `MaxConsecutiveSendDrops` | `0` (report only) | Auto-disconnect threshold on repeated `BufferFull` drops |
 | `CorrelationSweepInterval` | `100 ms` | Shared timer expiring pending `SendRequestAsync` calls |
 | `MaxPendingRequestsPerPeer` | `256` *(max `1,048,576`)* | Upper cap on concurrent pending correlated requests |

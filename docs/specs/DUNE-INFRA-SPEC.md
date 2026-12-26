@@ -1,9 +1,11 @@
 # `DuneNetworkingInfrastructure` — Architectural & Functional Specification
 
 **Document ID:** `DUNE-INFRA-SPEC`  
-**Version:** `1.0.0` (Off-I/O-Thread Zero-Copy `IPacketDispatcher` Engine)  
+**Version:** `1.0.0-udp` (Off-I/O-Thread Zero-Copy `IPacketDispatcher` Engine — UDP Branch)  
 **Target Framework:** `net11.0` (C# 15, 64-bit only, NativeAOT-compatible)  
-**Scope:** Multi-Threaded `IPacket` Runtime Built on `DuneNetworking`
+**Scope:** Multi-Threaded `IPacket` Runtime Built on `DuneNetworkingUDP`
+
+> **Branch note:** On the `DuneNetworkingInfrastructureUDP` branch, Layer 1 is `DuneNetworkingUDP` (`UdpNetworkHost`, `IUdpTransportCallbacks`, `UdpFrameLease`, `UdpDeliveryMode`, `DatagramAesGcmPacketCipher` with 24 B overhead and per-`UdpDeliveryMode` lanes, pre-commit `TryAuthenticateFrame`, and `DisconnectOnDecryptFailed = false` by default). See [README.md](../../README.md) and [TUNING-GUIDE.md](../TUNING-GUIDE.md) for current UDP usage.
 
 ---
 
@@ -20,7 +22,7 @@
 ### 1.2 Core Design Principles
 
 1. **Strict Separation of I/O Threads and Execution Threads (`Execute` NEVER Runs on an I/O Thread):**
-   - **I/O threads ONLY do stream-ordered framing & crypto:** Receive framed bytes from Layer 1 (`FrameLease`), run optional in-place `IPacketCipher.TryDecryptInPlace` (required in TCP stream order for sequential nonces), validate header length + `PacketId`, and hand a zero-allocation `NetworkWorkItem<TApp>` to `IPacketDispatcher<TApp>.TryEnqueue(...)`.
+   - **I/O threads ONLY do pre-commit crypto & framing:** Authenticate/decrypt in place via `IUdpTransportCallbacks.TryAuthenticateFrame` (before Layer 1 commits replay-window, migration, or idle-timeout state), validate header length + `PacketId`, and hand a zero-allocation `NetworkWorkItem<TApp>` to `IPacketDispatcher<TApp>.TryEnqueue(...)`.
    - **User execution threads do ALL deserialization and application logic:** `TryRead`, `OnPeerConnected`, `IPacket.Execute`, correlation completion, and `OnPeerDisconnected` run exclusively where the user's `IPacketDispatcher<TApp>` drains `NetworkWorkItem<TApp>` (e.g., sharded multi-core worker threads, a single-threaded game loop, or custom actor/ECS queues).
    - **Strict per-peer ordering preserved:** `Connected`, `Packet`, and `Disconnected` flow through the same unified `NetworkWorkItem<TApp>` stream, so a peer's `OnPeerDisconnected` never overtakes already-queued packets.
    - **Outbound from any thread:** `peer.Send(...)`, `peer.Reply(...)`, `session.Broadcast(...)`, and `peer.SendRequestAsync(...)` are completely thread-safe from any thread.
@@ -32,7 +34,7 @@
    - Correlated `SendRequestAsync` uses per-type pooled `IValueTaskSource` nodes — **0 `Task` or closure allocations in steady state**.
 3. **The Dune Exception Standard (Clean Error Discipline):**
    - **Zero `try/catch` for internal state or concurrency.** Every race (`RequestCorrelator` settlement, `PendingRequestNode` cancellation vs pooling, encryption upgrade vs disconnect, session broadcast) is solved structurally.
-   - **One narrow BCL boundary adapter:** `.NET 11`'s `AesGcm.Decrypt` / `ChaCha20Poly1305.Decrypt` offers no `TryDecrypt` API and throws `CryptographicException` (`AuthenticationTagMismatchException`) on tampered tags. `AesGcmPacketCipher.TryDecryptInPlace` isolates that single call catching strictly `CryptographicException` → returns `false` (reporting `PacketDropReason.DecryptFailed` and disconnecting the peer).
+   - **One narrow BCL boundary adapter:** `.NET 11`'s `AesGcm.Decrypt` / `ChaCha20Poly1305.Decrypt` offers no `TryDecrypt` API and throws `CryptographicException` (`AuthenticationTagMismatchException`) on tampered tags. `DatagramAesGcmPacketCipher.TryDecryptInPlace` (and `AesGcmPacketCipher.TryDecryptInPlace`) isolates that single call catching strictly `CryptographicException` → returns `false` (reporting `PacketDropReason.DecryptFailed`; on UDP `DisconnectOnDecryptFailed` defaults to `false` so forged/replayed packets drop pre-commit without disconnecting).
    - **User `Execute` exceptions belong to the execution thread:** `NetworkWorkItem.Execute()` guarantees `FrameLease.Dispose()` via `try/finally` without swallowing exceptions. Custom `IPacketDispatcher`s and `ManualPumpDispatcher.Pump()` surface exceptions directly to the caller's loop; built-in `ShardedWorkerDispatcher` wraps `item.Execute()` in a single worker-thread boundary reporting to `OnHandlerException` (+ `HandlerExceptionPolicy`) so one buggy packet cannot silently kill a managed worker thread.
 4. **No Silent Drops:** Every rejected packet (decryption failure, malformed header, unknown `PacketId`, deserialization failure, unmatched correlation, dispatcher rejection, serialization failure, or send `BufferFull`) is reported via a zero-allocation `PacketDropInfo` callback.
 
@@ -354,7 +356,7 @@ public interface IPacketCipher : IDisposable
 
     /// <summary>
     /// Encrypts buffer[0..plaintextLength) in-place into buffer[0..plaintextLength + OverheadBytes).
-    /// Invoked inside Layer 1's _sendLock immediately as the frame is committed in TCP wire order.
+    /// Invoked inside the per-peer send lock for the effective UdpDeliveryMode lane.
     /// </summary>
     bool TryEncryptInPlace(Span<byte> buffer, int plaintextLength, out int ciphertextLength);
 
@@ -371,7 +373,7 @@ public interface IPacketCipher : IDisposable
   - Uses dedicated `_encryptGcm` and `_decryptGcm` instances (`new AesGcm(key, TagSizeBytes)`, `16`-byte tag, avoiding obsolete `SYSLIB0053`, `OverheadBytes = 16`, `0` wire nonce bytes) for lock-free full-duplex safety across OpenSSL/CNG/CryptoKit.
   - Requires a **per-connection unique `(key, 12-byte salt)`** (never reuse the same `(key, salt)` across connections or reconnects!).
   - Stack-allocates a 12-byte directional nonce (`[4B DirectionPrefix XOR Salt][8B LE Sequence XOR Salt]`) and 12-byte AAD (`[4B LE PlaintextLength][8B LE Sequence]`), authenticating frame length and stream order.
-  - `TryDecryptInPlace` isolates `AesGcm.Decrypt` in a single `catch (CryptographicException)` → returns `false` (mandatory BCL boundary; Layer 2 **always** disconnects on `DecryptFailed` because implicit sequence counters cannot continue after a corrupted frame).
+  - `TryDecryptInPlace` isolates `AesGcm.Decrypt` in a single `catch (CryptographicException)` → returns `false` (mandatory BCL boundary; on UDP `DatagramAesGcmPacketCipher` uses per-`UdpDeliveryMode` lanes and `DisconnectOnDecryptFailed` defaults to `false`).
   - Verified exact-offset in-place aliasing on Linux `.NET` (`AesGcm.Encrypt` / `Decrypt`); cross-OS unit test pins this behavior on every build target.
 - **Race-Free Mid-Connection Encryption Upgrade (Handshake Flow):**
   - Supports **both** static `CipherFactory` (at connect) **and** one-time plaintext → encrypted upgrade per connection:
@@ -488,7 +490,7 @@ public enum HandlerExceptionPolicy : byte
 ```
 
 #### 4.6.2 `DuneServer<TApp>`
-- Owns `NetworkHost`, `TcpServerListener`, `PeerTable<TApp>`, `SessionManager<TApp>`, `IPacketDispatcher<TApp>`, and shared correlation sweep timer.
+- Owns `UdpNetworkHost`, `UdpServerListener`, `PeerTable<TApp>`, `SessionManager<TApp>`, `IPacketDispatcher<TApp>`, and shared correlation sweep timer.
 - `Start()` freezes `PacketRegistry<TApp>` and binds the listener (`BoundEndPoint` exposed immediately).
 - Lifecycle hooks on `DuneServerOptions<TApp>` (invoked on the dispatcher's execution thread for Connected/Disconnected, never on I/O threads!):
   - `Action<DunePeer<TApp>>? OnPeerConnected`
@@ -512,7 +514,8 @@ public enum HandlerExceptionPolicy : byte
 | `Transport` (`NetworkHostOptions`) | Both | Layer 1 defaults (`128 KiB` slabs, `2B` LE header, `16` in-flight slabs) | `DuneClient` defaults `MaxConnections = 1`, `PreAllocatedConnections = 1`. |
 | `Listener` (`ListenerOptions`) | Server | `Backlog = 2,048`, `DualMode = true` | Passed directly to `NetworkHost.StartListener`. |
 | `CipherFactory` | Both | `null` (plaintext or handshake upgrade) | Optional static per-connection factory; alternatively upgrade mid-connection via `ReplyAndEnableEncryption` / `EnableEncryption`. |
-| `DisconnectOnInvalidInbound` | Server / Client | `true` | Applies to `MalformedEnvelope` and `DeserializeFailed`. (`DecryptFailed` **always** disconnects to prevent cipher stream desync.) |
+| `DisconnectOnInvalidInbound` | Server / Client | `true` | Applies to `MalformedEnvelope` and `DeserializeFailed`. |
+| `DisconnectOnDecryptFailed` | Server / Client | `false` | Pre-commit `TryAuthenticateFrame` drops & reports `DecryptFailed` without disconnecting unless set to `true`. |
 | `MaxConsecutiveSendDrops` | Server / Client | `0` (drop + report only) | Set `> 0` to auto-disconnect slow peers with `DisconnectReason.SendBackpressure`. |
 | `CorrelationSweepInterval` | Both | `100 ms` | Shared lightweight timer scanning active correlators only. |
 | `MaxPendingRequestsPerPeer` | Both | `256` | Bounded waiting table per peer; overflow fails immediately with `CorrelationFailure.QueueFull`. |

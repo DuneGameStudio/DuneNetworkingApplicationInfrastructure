@@ -8,12 +8,13 @@ A practical handbook for configuring `DuneNetworkingInfrastructure` on top of `D
 | :--- | :--- | :--- | :--- | :--- |
 | **`DefaultDeliveryMode`** | `UnreliableSequenced` | `UnreliableSequenced` | `Unreliable` | `UnreliableSequenced` |
 | **`Cipher`** | `DatagramAesGcmPacketCipher` *(+24 B)* | `DatagramAesGcmPacketCipher` | `DatagramAesGcmPacketCipher` or plaintext | Optional (`DatagramAesGcmPacketCipher` / `XorPacketCipher`) |
-| **`SendBatch` budget** | `≤ 1,100 B` *(with 24 B cipher overhead)* | `≤ 1,100 B` | Per-frame payload | Up to `NegotiatedMaxPayload - overhead` |
+| **`SendBatch` budget** | `≤ 1,159 B` *(encrypted; `1,100 B` safe headroom)* | `≤ 1,159 B` | Per-frame payload | Up to `NegotiatedMaxPayload - 4 - overhead` |
 | **`Dispatcher`** | `ManualPumpDispatcher` *(tick)* or `ShardedWorkerDispatcher(spinIterations: 2048)` | `ManualPumpDispatcher` or `ShardedWorkerDispatcher(spinIterations: 0)` | `ShardedWorkerDispatcher(spinIterations: 0)` | `ShardedWorkerDispatcher(spinIterations: 1024–4096)` |
 | **`MaxDatagramBytes`** | `1,200` (`1,187 B` payload) | `1,200` | `512`–`1,200` | `1,200`–`1,472` |
 | **`ReusePortSockets`** *(Linux)* | `Math.Clamp(cores, 2, 8)` | `Math.Clamp(cores, 2, 8)` | `2`–`4` | `2`–`4` |
 | **`RequireHandshakeCookie`** | `true` | `true` | `true` | `false` |
 | **`AllowAddressMigration`** | `true` | `true` | `true` | `false` |
+| **`DisconnectOnDecryptFailed`** | `false` *(drop + report)* | `false` | `false` | `false` *(opt-in `true` for strict fail-close)* |
 | **`MaxConsecutiveSendDrops`** | `10–25` | `20–50` | `0` or tuned | `0` |
 | **`CorrelationSweepInterval`** | `100 ms` | `100–250 ms` | `Zero` if unused | `50–100 ms` |
 
@@ -21,8 +22,12 @@ A practical handbook for configuring `DuneNetworkingInfrastructure` on top of `D
 
 ### 1. Always Use `DatagramAesGcmPacketCipher` Over UDP
 - Stream-sequential `AesGcmPacketCipher` expects every frame to arrive in exact order with zero drops.
-- **`DatagramAesGcmPacketCipher`** appends an explicit 8-byte wire sequence number + 16-byte GCM tag (`24 B` total overhead) and checks a 64-packet sliding replay window inside a dedicated `_decryptLock` — surviving packet loss, duplication, and reordering with full-duplex `Encrypt`/`Decrypt` concurrency and **`0 B`** steady-state allocations.
-- Reserve **`1,200 - 13 - 24 = 1,163 B`** max plaintext per datagram when encryption is enabled on the default MTU.
+- **`DatagramAesGcmPacketCipher`** appends an explicit 8-byte wire sequence number + 16-byte GCM tag (`24 B` total overhead) with **independent per-`UdpDeliveryMode` lanes** (`UnreliableSequenced` and `Unreliable` each have their own outbound sequence counter, 64-packet sliding replay window, nonce direction bit, and 13-byte AAD) — surviving packet loss, duplication, reordering, and mixed delivery modes on the same session with **`0 B`** steady-state allocations and zero cross-lane replay.
+- Reserve **`1,200 - 13 - 24 = 1,163 B`** max plaintext per datagram (**`1,159 B`** usable `SendBatch` body after the 4-byte batch header) when encryption is enabled on the default MTU.
+
+### 1b. Pre-Commit Authentication (`TryAuthenticateFrame` & `DisconnectOnDecryptFailed`)
+- Layer 2 overrides `IUdpTransportCallbacks.TryAuthenticateFrame` so cipher authentication/decryption runs **before** Layer 1 commits `ReplayWindow64`, address migration, or `IdleTimeout` refreshes.
+- `DisconnectOnDecryptFailed` defaults to **`false`** on UDP: forged, replayed, or `>64`-late datagrams drop and report `PacketDropReason.DecryptFailed` without disconnecting, migrating, or advancing the replay window. Opt in to `DisconnectOnDecryptFailed = true` only when fail-close behavior is explicitly desired.
 
 ### 2. Idempotent Control Actions & Retries
 - UDP has **no retransmission queue** (that is why it never suffers Head-of-Line stalls).

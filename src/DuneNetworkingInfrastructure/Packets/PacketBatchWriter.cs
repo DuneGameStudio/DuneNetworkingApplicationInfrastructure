@@ -130,12 +130,14 @@ internal ref struct PacketBatchFrameWriter<TState> : IUdpFrameWriter
     private ref TState _state;
     private readonly PacketBatchAction<TState> _action;
     private readonly IPacketCipher? _cipher;
+    private readonly UdpDeliveryMode _deliveryMode;
 
-    internal PacketBatchFrameWriter(ref TState state, PacketBatchAction<TState> action, IPacketCipher? cipher)
+    internal PacketBatchFrameWriter(ref TState state, PacketBatchAction<TState> action, IPacketCipher? cipher, UdpDeliveryMode deliveryMode)
     {
         _state = ref state;
         _action = action;
         _cipher = cipher;
+        _deliveryMode = deliveryMode;
     }
 
     internal bool SerializeFailed { get; private set; }
@@ -166,7 +168,7 @@ internal ref struct PacketBatchFrameWriter<TState> : IUdpFrameWriter
             return plainLen;
         }
 
-        if (!_cipher.TryEncryptInPlace(destination.Slice(0, plainLen + overhead), plainLen, out int cipherLen))
+        if (!_cipher.TryEncryptInPlace(destination.Slice(0, plainLen + overhead), plainLen, _deliveryMode, out int cipherLen))
         {
             EncryptFailed = true;
             return -1;
@@ -180,11 +182,13 @@ internal ref struct PacketBatchSimpleFrameWriter : IUdpFrameWriter
 {
     private readonly PacketBatchAction _action;
     private readonly IPacketCipher? _cipher;
+    private readonly UdpDeliveryMode _deliveryMode;
 
-    internal PacketBatchSimpleFrameWriter(PacketBatchAction action, IPacketCipher? cipher)
+    internal PacketBatchSimpleFrameWriter(PacketBatchAction action, IPacketCipher? cipher, UdpDeliveryMode deliveryMode)
     {
         _action = action;
         _cipher = cipher;
+        _deliveryMode = deliveryMode;
     }
 
     internal bool SerializeFailed { get; private set; }
@@ -215,7 +219,7 @@ internal ref struct PacketBatchSimpleFrameWriter : IUdpFrameWriter
             return plainLen;
         }
 
-        if (!_cipher.TryEncryptInPlace(destination.Slice(0, plainLen + overhead), plainLen, out int cipherLen))
+        if (!_cipher.TryEncryptInPlace(destination.Slice(0, plainLen + overhead), plainLen, _deliveryMode, out int cipherLen))
         {
             EncryptFailed = true;
             return -1;

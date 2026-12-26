@@ -27,8 +27,11 @@ public sealed class DuneClient<TApp> : IAsyncDisposable, IDisposable
     private DunePeer<TApp>? _activePeer;
     private ClientConnectionState _state = ClientConnectionState.Disconnected;
     private ReconnectRun? _reconnectRun;
+    private ReconnectRun? _claimedReconnectRun;
+    private ConnectAttempt? _activeConnectAttempt;
     private TaskCompletionSource? _disconnectTcs;
     private Task? _disposeCoreTask;
+    private long _connectAttemptId;
     private bool _deliberateDisconnect;
     private bool _disposed;
     private int _isSweeping;
@@ -60,13 +63,24 @@ public sealed class DuneClient<TApp> : IAsyncDisposable, IDisposable
             throw new ArgumentOutOfRangeException(nameof(options), "MaxConsecutiveSendDrops cannot be negative.");
         }
 
-        if (_options.CorrelationSweepInterval < TimeSpan.Zero)
+        if (_options.CorrelationSweepInterval < TimeSpan.Zero ||
+            _options.CorrelationSweepInterval.TotalMilliseconds > uint.MaxValue - 1)
         {
-            throw new ArgumentOutOfRangeException(nameof(options), "CorrelationSweepInterval cannot be negative.");
+            throw new ArgumentOutOfRangeException(
+                nameof(options),
+                $"CorrelationSweepInterval must be between TimeSpan.Zero and {uint.MaxValue - 1} ms.");
+        }
+
+        if (_options.Transport.MaxConnections < 1)
+        {
+            throw new ArgumentOutOfRangeException(nameof(options), "Transport.MaxConnections must be at least 1.");
         }
 
         _effectiveMaxPayloadLength = _options.Transport.MaxPayloadBytes;
-        _host = new UdpNetworkHost(_options.Transport, new TransportBridge(this));
+        UdpNetworkHostOptions resolvedTransport = InboundFrameProcessor.BuildResolvedTransportOptions(
+            _options.Transport,
+            _options.OnPacketDropped);
+        _host = new UdpNetworkHost(resolvedTransport, new TransportBridge(this));
 
         if (_options.CorrelationSweepInterval > TimeSpan.Zero)
         {
@@ -102,7 +116,8 @@ public sealed class DuneClient<TApp> : IAsyncDisposable, IDisposable
     /// <summary>Freezes the packet registry and establishes the initial UDP handshake to the remote endpoint.</summary>
     public async Task<UdpConnectResult> ConnectAsync(CancellationToken cancellationToken = default)
     {
-        _registry.Freeze();
+        long attemptId;
+        ConnectAttempt attempt;
 
         using (_stateLock.EnterScope())
         {
@@ -112,17 +127,55 @@ public sealed class DuneClient<TApp> : IAsyncDisposable, IDisposable
                 throw new InvalidOperationException($"Cannot call ConnectAsync while client is in state {_state}.");
             }
 
+            _registry.Freeze();
             _deliberateDisconnect = false;
+            attemptId = ++_connectAttemptId;
+            attempt = new ConnectAttempt(
+                cancellationToken.CanBeCanceled
+                    ? CancellationTokenSource.CreateLinkedTokenSource(cancellationToken)
+                    : new CancellationTokenSource());
+            _activeConnectAttempt = attempt;
             SetStateLocked(ClientConnectionState.Connecting);
         }
 
-        UdpConnectResult result = await DialAsync(cancellationToken).ConfigureAwait(false);
-        if (!result.IsSuccess)
+        UdpConnectResult result;
+        try
+        {
+            result = await DialAsync(attempt.Cts.Token).ConfigureAwait(false);
+        }
+        finally
+        {
+            using (_stateLock.EnterScope())
+            {
+                if (ReferenceEquals(_activeConnectAttempt, attempt))
+                {
+                    _activeConnectAttempt = null;
+                }
+            }
+
+            attempt.Release();
+        }
+
+        if (result.IsSuccess)
+        {
+            bool stale;
+            using (_stateLock.EnterScope())
+            {
+                stale = _disposed || _deliberateDisconnect || _connectAttemptId != attemptId;
+            }
+
+            if (stale)
+            {
+                _host.Disconnect(result.Handle, UdpDisconnectReason.LocalDisconnect);
+                return result;
+            }
+        }
+        else
         {
             bool notifyFailed = false;
             using (_stateLock.EnterScope())
             {
-                if (!_disposed && _state == ClientConnectionState.Connecting)
+                if (!_disposed && _state == ClientConnectionState.Connecting && _connectAttemptId == attemptId)
                 {
                     SetStateLocked(ClientConnectionState.FailedInitial);
                     notifyFailed = true;
@@ -226,6 +279,8 @@ public sealed class DuneClient<TApp> : IAsyncDisposable, IDisposable
     public async Task DisconnectAsync()
     {
         ReconnectRun? reconnectRun;
+        Task? alreadyClaimedTask = null;
+        ConnectAttempt? connectAttempt = null;
         DunePeer<TApp>? peerToClose;
         Task? waitForClose = null;
         bool stateChanged = false;
@@ -238,11 +293,22 @@ public sealed class DuneClient<TApp> : IAsyncDisposable, IDisposable
             }
 
             _deliberateDisconnect = true;
+            _connectAttemptId++;
+
+            connectAttempt = _activeConnectAttempt;
+            _activeConnectAttempt = null;
+            connectAttempt?.AddRef();
+
             reconnectRun = _reconnectRun;
             _reconnectRun = null;
             if (reconnectRun is not null)
             {
                 reconnectRun.ClaimedByTeardown = true;
+                _claimedReconnectRun = reconnectRun;
+            }
+            else
+            {
+                alreadyClaimedTask = _claimedReconnectRun?.LoopTask;
             }
 
             peerToClose = _activePeer;
@@ -259,15 +325,44 @@ public sealed class DuneClient<TApp> : IAsyncDisposable, IDisposable
             }
         }
 
+        if (connectAttempt is not null)
+        {
+            try
+            {
+                connectAttempt.Cts.Cancel();
+            }
+            finally
+            {
+                connectAttempt.Release();
+            }
+        }
+
         if (reconnectRun is not null)
         {
-            await reconnectRun.Cts.CancelAsync().ConfigureAwait(false);
-            if (reconnectRun.LoopTask is not null)
+            try
             {
-                await reconnectRun.LoopTask.ConfigureAwait(false);
+                await reconnectRun.Cts.CancelAsync().ConfigureAwait(false);
+                if (reconnectRun.LoopTask is not null)
+                {
+                    await reconnectRun.LoopTask.ConfigureAwait(false);
+                }
             }
+            finally
+            {
+                using (_stateLock.EnterScope())
+                {
+                    if (ReferenceEquals(_claimedReconnectRun, reconnectRun))
+                    {
+                        _claimedReconnectRun = null;
+                    }
+                }
 
-            reconnectRun.Cts.Dispose();
+                reconnectRun.Cts.Dispose();
+            }
+        }
+        else if (alreadyClaimedTask is not null)
+        {
+            await alreadyClaimedTask.ConfigureAwait(false);
         }
 
         if (peerToClose is not null)
@@ -301,17 +396,30 @@ public sealed class DuneClient<TApp> : IAsyncDisposable, IDisposable
     private async Task DisposeCoreAsync()
     {
         ReconnectRun? reconnectRun;
+        Task? alreadyClaimedTask = null;
+        ConnectAttempt? connectAttempt = null;
         bool stateChanged = false;
 
         using (_stateLock.EnterScope())
         {
             _disposed = true;
             _deliberateDisconnect = true;
+            _connectAttemptId++;
+
+            connectAttempt = _activeConnectAttempt;
+            _activeConnectAttempt = null;
+            connectAttempt?.AddRef();
+
             reconnectRun = _reconnectRun;
             _reconnectRun = null;
             if (reconnectRun is not null)
             {
                 reconnectRun.ClaimedByTeardown = true;
+                _claimedReconnectRun = reconnectRun;
+            }
+            else
+            {
+                alreadyClaimedTask = _claimedReconnectRun?.LoopTask;
             }
 
             if (_state != ClientConnectionState.Disposed)
@@ -324,6 +432,18 @@ public sealed class DuneClient<TApp> : IAsyncDisposable, IDisposable
         if (stateChanged)
         {
             _options.OnStateChanged?.Invoke(ClientConnectionState.Disposed);
+        }
+
+        if (connectAttempt is not null)
+        {
+            try
+            {
+                connectAttempt.Cts.Cancel();
+            }
+            finally
+            {
+                connectAttempt.Release();
+            }
         }
 
         if (reconnectRun is not null)
@@ -340,12 +460,29 @@ public sealed class DuneClient<TApp> : IAsyncDisposable, IDisposable
 
         if (reconnectRun is not null)
         {
-            if (reconnectRun.LoopTask is not null)
+            try
             {
-                await reconnectRun.LoopTask.ConfigureAwait(false);
+                if (reconnectRun.LoopTask is not null)
+                {
+                    await reconnectRun.LoopTask.ConfigureAwait(false);
+                }
             }
+            finally
+            {
+                using (_stateLock.EnterScope())
+                {
+                    if (ReferenceEquals(_claimedReconnectRun, reconnectRun))
+                    {
+                        _claimedReconnectRun = null;
+                    }
+                }
 
-            reconnectRun.Cts.Dispose();
+                reconnectRun.Cts.Dispose();
+            }
+        }
+        else if (alreadyClaimedTask is not null)
+        {
+            await alreadyClaimedTask.ConfigureAwait(false);
         }
     }
 
@@ -479,6 +616,22 @@ public sealed class DuneClient<TApp> : IAsyncDisposable, IDisposable
         }
     }
 
+    private sealed class ConnectAttempt(CancellationTokenSource cts)
+    {
+        public readonly CancellationTokenSource Cts = cts;
+        private int _refCount = 1;
+
+        public void AddRef() => Interlocked.Increment(ref _refCount);
+
+        public void Release()
+        {
+            if (Interlocked.Decrement(ref _refCount) == 0)
+            {
+                Cts.Dispose();
+            }
+        }
+    }
+
     private sealed class ReconnectRun(CancellationTokenSource cts)
     {
         public readonly CancellationTokenSource Cts = cts;
@@ -509,23 +662,34 @@ public sealed class DuneClient<TApp> : IAsyncDisposable, IDisposable
                 client._options.OnDisconnected,
                 client._options.OnPacketDropped);
 
-            ctx.Tag = peer;
-
+            bool rejected = false;
             bool stateChanged = false;
             using (client._stateLock.EnterScope())
             {
-                if (client._disposed || client._deliberateDisconnect)
+                if (client._disposed ||
+                    client._deliberateDisconnect ||
+                    client._activePeer is not null ||
+                    client._state is not (ClientConnectionState.Connecting or ClientConnectionState.Reconnecting))
                 {
-                    peer.Disconnect(UdpDisconnectReason.LocalDisconnect);
-                    return;
+                    rejected = true;
                 }
+                else
+                {
+                    ctx.Tag = peer;
+                    Volatile.Write(ref client._activePeer, peer);
+                    if (client._state != ClientConnectionState.Connected)
+                    {
+                        client.SetStateLocked(ClientConnectionState.Connected);
+                        stateChanged = true;
+                    }
+                }
+            }
 
-                Volatile.Write(ref client._activePeer, peer);
-                if (client._state != ClientConnectionState.Connected)
-                {
-                    client.SetStateLocked(ClientConnectionState.Connected);
-                    stateChanged = true;
-                }
+            if (rejected)
+            {
+                peer.OnTransportDisconnected();
+                peer.Disconnect(UdpDisconnectReason.LocalDisconnect);
+                return;
             }
 
             if (stateChanged)
@@ -533,16 +697,28 @@ public sealed class DuneClient<TApp> : IAsyncDisposable, IDisposable
                 client._options.OnStateChanged?.Invoke(ClientConnectionState.Connected);
             }
 
-            if (!client._dispatcher.TryEnqueue(NetworkWorkItem<TApp>.CreateConnected(peer)))
+            if (client._dispatcher.TryEnqueue(NetworkWorkItem<TApp>.CreateConnected(peer)))
+            {
+                peer.MarkConnectedEnqueued();
+            }
+            else
             {
                 peer.ReportDrop(PacketDirection.Inbound, PacketDropReason.DispatcherRejected, 0);
                 peer.Disconnect(UdpDisconnectReason.LocalDisconnect);
             }
         }
 
+        public bool TryAuthenticateFrame(UdpConnectionContext ctx, Span<byte> payload, UdpDeliveryMode mode, out int authenticatedLength) =>
+            InboundFrameProcessor.TryAuthenticate<TApp>(
+                ctx,
+                payload,
+                mode,
+                client._options.DisconnectOnDecryptFailed,
+                out authenticatedLength);
+
         public void OnFrame(UdpConnectionContext ctx, UdpFrameLease lease, UdpDeliveryMode mode)
         {
-            InboundFrameProcessor.Process(
+            InboundFrameProcessor.ProcessDecrypted(
                 ctx,
                 lease,
                 client._registry,
@@ -597,19 +773,26 @@ public sealed class DuneClient<TApp> : IAsyncDisposable, IDisposable
                 }
             }
 
-            if (!client._dispatcher.TryEnqueue(NetworkWorkItem<TApp>.CreateDisconnected(peer, reason)))
+            if (peer.ConnectedEnqueued)
+            {
+                if (!client._dispatcher.TryEnqueue(NetworkWorkItem<TApp>.CreateDisconnected(peer, reason)))
+                {
+                    peer.FailPendingCorrelations();
+                }
+            }
+            else
             {
                 peer.FailPendingCorrelations();
             }
 
-            disconnectTcs?.TrySetResult();
-
-            // Publish Reconnecting BEFORE launching the reconnect task so OnStateChanged(Reconnecting)
-            // always happens-before OnStateChanged(Connected) even when InitialDelay == TimeSpan.Zero.
+            // Publish state transitions (including Disconnected/Reconnecting) BEFORE completing disconnectTcs
+            // or launching the reconnect task so callers awaiting DisconnectAsync observe final state immediately.
             if (nextStateToNotify.HasValue)
             {
                 client._options.OnStateChanged?.Invoke(nextStateToNotify.Value);
             }
+
+            disconnectTcs?.TrySetResult();
 
             if (pendingReconnectRun is not null)
             {

@@ -8,6 +8,7 @@ namespace DuneNetworkingInfrastructure.Security;
 /// </summary>
 public sealed class XorPacketCipher : IPacketCipher
 {
+    private readonly Lock _lock = new();
     private readonly byte[] _key;
     private int _disposed;
 
@@ -28,13 +29,23 @@ public sealed class XorPacketCipher : IPacketCipher
     /// <inheritdoc />
     public bool TryEncryptInPlace(Span<byte> buffer, int plaintextLength, out int ciphertextLength)
     {
-        if (Volatile.Read(ref _disposed) != 0 || plaintextLength < 0 || buffer.Length < plaintextLength)
+        if (plaintextLength < 0 || buffer.Length < plaintextLength)
         {
             ciphertextLength = 0;
             return false;
         }
 
-        ApplyXor(buffer.Slice(0, plaintextLength));
+        using (_lock.EnterScope())
+        {
+            if (_disposed != 0)
+            {
+                ciphertextLength = 0;
+                return false;
+            }
+
+            ApplyXor(buffer.Slice(0, plaintextLength));
+        }
+
         ciphertextLength = plaintextLength;
         return true;
     }
@@ -42,13 +53,17 @@ public sealed class XorPacketCipher : IPacketCipher
     /// <inheritdoc />
     public bool TryDecryptInPlace(Span<byte> buffer, out int plaintextLength)
     {
-        if (Volatile.Read(ref _disposed) != 0)
+        using (_lock.EnterScope())
         {
-            plaintextLength = 0;
-            return false;
+            if (_disposed != 0)
+            {
+                plaintextLength = 0;
+                return false;
+            }
+
+            ApplyXor(buffer);
         }
 
-        ApplyXor(buffer);
         plaintextLength = buffer.Length;
         return true;
     }
@@ -56,12 +71,16 @@ public sealed class XorPacketCipher : IPacketCipher
     /// <inheritdoc />
     public void Dispose()
     {
-        if (Interlocked.Exchange(ref _disposed, 1) != 0)
+        using (_lock.EnterScope())
         {
-            return;
-        }
+            if (_disposed != 0)
+            {
+                return;
+            }
 
-        CryptographicOperations.ZeroMemory(_key);
+            _disposed = 1;
+            CryptographicOperations.ZeroMemory(_key);
+        }
     }
 
     private void ApplyXor(Span<byte> data)

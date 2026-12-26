@@ -10,7 +10,83 @@ namespace DuneNetworkingInfrastructure;
 
 internal static class InboundFrameProcessor
 {
-    internal static void Process<TApp>(
+    internal static UdpNetworkHostOptions BuildResolvedTransportOptions(
+        UdpNetworkHostOptions source,
+        Action<PacketDropInfo>? onPacketDropped)
+    {
+        if (onPacketDropped is null)
+        {
+            return source;
+        }
+
+        Action? existingPoolExhausted = source.OnDatagramPoolExhausted;
+        return new UdpNetworkHostOptions
+        {
+            MaxConnections = source.MaxConnections,
+            MaxDatagramBytes = source.MaxDatagramBytes,
+            MaxDatagramSlots = source.MaxDatagramSlots,
+            PreAllocatedDatagramSlots = source.PreAllocatedDatagramSlots,
+            RequireHandshakeCookie = source.RequireHandshakeCookie,
+            CookieRotationInterval = source.CookieRotationInterval,
+            AllowAddressMigration = source.AllowAddressMigration,
+            AllowHeartbeatMigration = source.AllowHeartbeatMigration,
+            OnDatagramPoolExhausted = () =>
+            {
+                existingPoolExhausted?.Invoke();
+                onPacketDropped(new PacketDropInfo(
+                    UdpConnectionHandle.Invalid,
+                    PacketDirection.Inbound,
+                    PacketDropReason.TransportPoolExhausted,
+                    0));
+            },
+            HandshakeRetryInterval = source.HandshakeRetryInterval,
+            ReaperInterval = source.ReaperInterval,
+            IdleTimeout = source.IdleTimeout,
+            HeartbeatInterval = source.HeartbeatInterval,
+            SocketReceiveBufferBytes = source.SocketReceiveBufferBytes,
+            SocketSendBufferBytes = source.SocketSendBufferBytes,
+            DontFragment = source.DontFragment,
+        };
+    }
+
+    internal static bool TryAuthenticate<TApp>(
+        UdpConnectionContext ctx,
+        Span<byte> payload,
+        UdpDeliveryMode mode,
+        bool disconnectOnDecryptFailed,
+        out int authenticatedLength)
+    {
+        DunePeer<TApp>? peer = Unsafe.As<DunePeer<TApp>>(ctx.Tag);
+        if (peer is null)
+        {
+            authenticatedLength = 0;
+            return false;
+        }
+
+        IPacketCipher? cipher = peer.InboundCipher;
+        if (cipher is null)
+        {
+            authenticatedLength = payload.Length;
+            return true;
+        }
+
+        if (!cipher.TryDecryptInPlace(payload, mode, out authenticatedLength) ||
+            (uint)authenticatedLength > (uint)payload.Length)
+        {
+            authenticatedLength = 0;
+            peer.ReportDrop(PacketDirection.Inbound, PacketDropReason.DecryptFailed, 0);
+            if (disconnectOnDecryptFailed)
+            {
+                peer.Disconnect(UdpDisconnectReason.ProtocolError);
+            }
+
+            return false;
+        }
+
+        return true;
+    }
+
+    internal static void ProcessDecrypted<TApp>(
         UdpConnectionContext ctx,
         UdpFrameLease lease,
         PacketRegistry<TApp> registry,
@@ -25,19 +101,6 @@ internal static class InboundFrameProcessor
         }
 
         int plaintextLen = lease.Length;
-        IPacketCipher? cipher = peer.InboundCipher;
-        if (cipher is not null && !cipher.TryDecryptInPlace(lease.Payload, out plaintextLen))
-        {
-            lease.Dispose();
-            peer.ReportDrop(PacketDirection.Inbound, PacketDropReason.DecryptFailed, 0);
-            if (disconnectOnInvalidInbound)
-            {
-                peer.Disconnect(UdpDisconnectReason.ProtocolError);
-            }
-
-            return;
-        }
-
         if (plaintextLen < 2)
         {
             lease.Dispose();

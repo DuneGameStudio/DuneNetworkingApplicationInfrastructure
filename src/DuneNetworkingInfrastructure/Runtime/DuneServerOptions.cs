@@ -25,6 +25,13 @@ public sealed class DuneServerOptions<TApp>
     public bool DisconnectOnInvalidInbound { get; init; } = true;
 
     /// <summary>
+    /// Gets or initializes whether inbound cipher decryption/authentication failures disconnect the peer.
+    /// Defaults to <see langword="false"/> on UDP so forged, replayed, or &gt;64-late datagrams drop and report
+    /// <see cref="PacketDropReason.DecryptFailed"/> without terminating the session.
+    /// </summary>
+    public bool DisconnectOnDecryptFailed { get; init; }
+
+    /// <summary>
     /// Gets or initializes consecutive outbound <see cref="UdpSendStatus.BufferFull"/> drops before auto-disconnecting
     /// a slow peer (0 = drop + report only).
     /// </summary>
