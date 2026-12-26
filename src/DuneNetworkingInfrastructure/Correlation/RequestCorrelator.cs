@@ -34,7 +34,7 @@ internal sealed class RequestCorrelator
         out CorrelationFailure failure)
     {
         long now = Stopwatch.GetTimestamp();
-        long deadline = now + ToStopwatchTicks(timeout);
+        long deadline = ComputeDeadlineTicks(now, timeout);
 
         using (_lock.EnterScope())
         {
@@ -70,7 +70,7 @@ internal sealed class RequestCorrelator
         out CorrelationFailure failure)
     {
         long now = Stopwatch.GetTimestamp();
-        long deadline = now + ToStopwatchTicks(timeout);
+        long deadline = ComputeDeadlineTicks(now, timeout);
 
         using (_lock.EnterScope())
         {
@@ -170,7 +170,7 @@ internal sealed class RequestCorrelator
             while (i < _table.Length)
             {
                 PendingRequestEntry? entry = _table[i];
-                if (entry is not null && nowTicks - entry.DeadlineTicks >= 0)
+                if (entry is not null && entry.DeadlineTicks != long.MaxValue && nowTicks - entry.DeadlineTicks >= 0)
                 {
                     expired ??= [];
                     expired.Add(entry);
@@ -184,10 +184,21 @@ internal sealed class RequestCorrelator
 
         if (expired is not null)
         {
+            List<Exception>? exceptions = null;
             for (int i = 0; i < expired.Count; i++)
             {
-                expired[i].Fail(CorrelationFailure.TimedOut);
+                try
+                {
+                    expired[i].Fail(CorrelationFailure.TimedOut);
+                }
+                catch (Exception ex)
+                {
+                    exceptions ??= [];
+                    exceptions.Add(ex);
+                }
             }
+
+            ThrowIfAny(exceptions);
         }
     }
 
@@ -216,10 +227,21 @@ internal sealed class RequestCorrelator
 
         if (toFail is not null)
         {
+            List<Exception>? exceptions = null;
             for (int i = 0; i < toFail.Count; i++)
             {
-                toFail[i].Fail(failure);
+                try
+                {
+                    toFail[i].Fail(failure);
+                }
+                catch (Exception ex)
+                {
+                    exceptions ??= [];
+                    exceptions.Add(ex);
+                }
             }
+
+            ThrowIfAny(exceptions);
         }
     }
 
@@ -288,14 +310,40 @@ internal sealed class RequestCorrelator
         }
     }
 
-    private static long ToStopwatchTicks(TimeSpan timeout)
+    private static void ThrowIfAny(List<Exception>? exceptions)
     {
-        if (timeout <= TimeSpan.Zero)
+        if (exceptions is null)
         {
-            return 0L;
+            return;
+        }
+
+        if (exceptions.Count == 1)
+        {
+            System.Runtime.ExceptionServices.ExceptionDispatchInfo.Throw(exceptions[0]);
+        }
+
+        throw new AggregateException(exceptions);
+    }
+
+    private static long ComputeDeadlineTicks(long nowTicks, TimeSpan timeout)
+    {
+        if (timeout == Timeout.InfiniteTimeSpan)
+        {
+            return long.MaxValue;
+        }
+
+        if (timeout < TimeSpan.Zero)
+        {
+            throw new ArgumentOutOfRangeException(nameof(timeout), timeout, "Timeout must be non-negative or Timeout.InfiniteTimeSpan.");
+        }
+
+        if (timeout == TimeSpan.Zero)
+        {
+            return nowTicks;
         }
 
         double ticks = timeout.TotalSeconds * Stopwatch.Frequency;
-        return ticks >= long.MaxValue / 2.0 ? long.MaxValue / 2 : (long)ticks;
+        long delta = ticks >= long.MaxValue / 2.0 ? long.MaxValue / 2 : (long)ticks;
+        return delta >= long.MaxValue - nowTicks ? long.MaxValue - 1 : nowTicks + delta;
     }
 }

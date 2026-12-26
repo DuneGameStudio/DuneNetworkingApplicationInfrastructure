@@ -54,9 +54,14 @@ public sealed class DuneServer<TApp> : IAsyncDisposable, IDisposable
             throw new ArgumentOutOfRangeException(nameof(options), "MaxConsecutiveSendDrops cannot be negative.");
         }
 
-        if (_options.CorrelationSweepInterval < TimeSpan.Zero)
+        if (_options.CorrelationSweepInterval < TimeSpan.Zero || _options.CorrelationSweepInterval.TotalMilliseconds > uint.MaxValue - 1)
         {
-            throw new ArgumentOutOfRangeException(nameof(options), "CorrelationSweepInterval cannot be negative.");
+            throw new ArgumentOutOfRangeException(nameof(options), "CorrelationSweepInterval must be non-negative and at most uint.MaxValue - 1 milliseconds.");
+        }
+
+        if (_options.Transport.MaxConnections < 1)
+        {
+            throw new ArgumentOutOfRangeException(nameof(options), "Transport.MaxConnections must be at least 1.");
         }
 
         Peers = new PeerTable<TApp>(_options.Transport.MaxConnections);
@@ -82,7 +87,7 @@ public sealed class DuneServer<TApp> : IAsyncDisposable, IDisposable
     public IPEndPoint? BoundEndPoint => _listener?.BoundEndPoint;
 
     /// <summary>Gets a value indicating whether the server is actively listening.</summary>
-    public bool IsRunning => _listener?.IsListening == true;
+    public bool IsRunning => Volatile.Read(ref _started) && !Volatile.Read(ref _stopped) && _listener?.IsListening == true;
 
     /// <summary>Gets the number of currently active peers.</summary>
     public int ActivePeerCount => Peers.Count;
@@ -100,7 +105,7 @@ public sealed class DuneServer<TApp> : IAsyncDisposable, IDisposable
 
             _registry.Freeze();
             _listener = _host.StartListener(_options.BindEndPoint, _options.Listener);
-            _started = true;
+            Volatile.Write(ref _started, true);
 
             if (_options.CorrelationSweepInterval > TimeSpan.Zero)
             {
@@ -124,7 +129,7 @@ public sealed class DuneServer<TApp> : IAsyncDisposable, IDisposable
         Task core;
         using (_lifecycleLock.EnterScope())
         {
-            _stopped = true;
+            Volatile.Write(ref _stopped, true);
             _stopCoreTask ??= StopCoreAsync();
             core = _stopCoreTask;
         }
@@ -200,8 +205,10 @@ public sealed class DuneServer<TApp> : IAsyncDisposable, IDisposable
             ctx.Tag = peer;
             server.Peers.Register(peer);
 
+            peer.MarkConnectedEnqueued();
             if (!server._dispatcher.TryEnqueue(NetworkWorkItem<TApp>.CreateConnected(peer)))
             {
+                peer.ClearConnectedEnqueued();
                 peer.ReportDrop(PacketDirection.Inbound, PacketDropReason.DispatcherRejected, 0);
                 peer.Disconnect(DisconnectReason.LocalDisconnect);
             }
@@ -227,7 +234,8 @@ public sealed class DuneServer<TApp> : IAsyncDisposable, IDisposable
             peer.OnTransportDisconnected();
             server.Peers.Unregister(peer);
             server.Sessions.LeaveSession(peer);
-            if (!server._dispatcher.TryEnqueue(NetworkWorkItem<TApp>.CreateDisconnected(peer, reason)))
+            if (!peer.ConnectedEnqueued ||
+                !server._dispatcher.TryEnqueue(NetworkWorkItem<TApp>.CreateDisconnected(peer, reason)))
             {
                 peer.FailPendingCorrelations();
             }

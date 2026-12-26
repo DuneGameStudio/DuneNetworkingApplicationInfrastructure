@@ -93,6 +93,16 @@ internal sealed class PendingRequestNode<TResponse> : PendingRequestEntry, IValu
         _ctr = cancellationToken.Register(static state => ((PendingRequestNode<TResponse>)state!).OnCancelled(), this);
     }
 
+    internal void UnregisterCancellation()
+    {
+        if (_hasCancellation)
+        {
+            _ctr.Unregister();
+            _ctr = default;
+            _hasCancellation = false;
+        }
+    }
+
     internal bool TryComplete(in TResponse response)
     {
         if (!TryClaim())

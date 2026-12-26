@@ -130,15 +130,15 @@ public sealed class ShardedWorkerDispatcher<TApp> : IPacketDispatcher<TApp>, IAs
     private void ExecuteWithContainment(ref NetworkWorkItem<TApp> item)
     {
         DunePeer<TApp> peer = item.Peer;
-        ushort packetId = item.PacketId;
+        ushort failedPacketId = item.PacketId;
 
         try
         {
-            item.Execute();
+            item.ExecuteCore(out failedPacketId);
         }
         catch (Exception ex)
         {
-            _onHandlerException?.Invoke(peer, packetId, ex);
+            _onHandlerException?.Invoke(peer, failedPacketId, ex);
             if (_exceptionPolicy == HandlerExceptionPolicy.DisconnectPeer)
             {
                 peer.Disconnect(DisconnectReason.ProtocolError);

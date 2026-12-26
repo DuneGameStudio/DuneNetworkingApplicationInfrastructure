@@ -99,10 +99,13 @@ public struct NetworkWorkItem<TApp>
     /// Executes this item on the caller's execution thread and guarantees release of any underlying
     /// <see cref="FrameLease"/> via <see langword="finally"/> even if user logic throws.
     /// </summary>
-    public void Execute()
+    public void Execute() => ExecuteCore(out _);
+
+    internal void ExecuteCore(out ushort failedPacketId)
     {
         FrameLease lease = _lease;
         _lease = default;
+        failedPacketId = _packetId;
 
         try
         {
@@ -122,7 +125,7 @@ public struct NetworkWorkItem<TApp>
                     break;
                 }
                 case NetworkWorkKind.PacketBatch:
-                    ExecuteBatch(lease.Payload.Slice(0, _plaintextLength));
+                    ExecuteBatch(lease.Payload.Slice(0, _plaintextLength), ref failedPacketId);
                     break;
                 case NetworkWorkKind.Disconnected:
                     _peer?.InvokeOnPeerDisconnected(_reason);
@@ -135,7 +138,7 @@ public struct NetworkWorkItem<TApp>
         }
     }
 
-    private void ExecuteBatch(ReadOnlySpan<byte> payload)
+    private void ExecuteBatch(ReadOnlySpan<byte> payload, ref ushort failedPacketId)
     {
         DunePeer<TApp> peer = _peer!;
         PacketRegistry<TApp> registry = _registry!;
@@ -184,11 +187,13 @@ public struct NetworkWorkItem<TApp>
 
                 int wireCorrelationId = BinaryPrimitives.ReadInt32LittleEndian(subFrame.Slice(2, 4));
                 ReadOnlySpan<byte> body = subLen > 6 ? subFrame.Slice(6, subLen - 6) : ReadOnlySpan<byte>.Empty;
+                failedPacketId = subPacketId;
                 ok = entry.Trampoline!(peer, body, wireCorrelationId);
             }
             else
             {
                 ReadOnlySpan<byte> body = subLen > 2 ? subFrame.Slice(2, subLen - 2) : ReadOnlySpan<byte>.Empty;
+                failedPacketId = subPacketId;
                 ok = entry.Trampoline!(peer, body, 0);
             }
 

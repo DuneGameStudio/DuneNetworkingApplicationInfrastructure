@@ -183,7 +183,8 @@ public sealed class TcpReviewRegressionTests
             Reconnect = new ReconnectPolicy
             {
                 Enabled = true,
-                MaxAttempts = 30,
+                // InitialDelay=Zero always yields 0ms backoff, so avoid exhausting retries while server2 binds ep.
+                MaxAttempts = 0,
                 InitialDelay = TimeSpan.Zero,
                 MaxDelay = TimeSpan.FromMilliseconds(20),
             },

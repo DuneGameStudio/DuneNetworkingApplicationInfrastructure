@@ -37,6 +37,9 @@ A quick reference for choosing dispatcher, batching, backpressure, and transport
 ### 4. Security & Handshake Reminder
 - Always generate a **unique `(key, 12-byte salt)`** per connection and per reconnect for `AesGcmPacketCipher`.
 - For mid-connection encryption upgrade (`ReplyAndEnableEncryption` / `EnableEncryption`), wait for the client's first encrypted packet before sending server-initiated encrypted messages.
+- **`OneByte` header + `AesGcmPacketCipher`:** The `16 B` authentication tag reduces the `255 B` framed payload limit to **`237 B`** for single fire-and-forget packets (`2 B` packet ID) and **`233 B`** for correlated packets (`6 B` header) or batch payload budget (`4 B` envelope + `2 B` sub-frame length prefix).
+- **`PacketBatchWriter` & `FourBytes` limits:** Each sub-packet inside `PacketBatchWriter` is capped at **`65,535 B`** (`ushort` length prefix). When using `HeaderWidth = FourBytes`, `DuneServer`/`DuneClient` default `MaxPayloadLength` to **`65,535 B`** unless explicitly overridden via `NetworkHostOptions.MaxPayloadLength`.
+- **Cancelled connects:** `DuneClient.ConnectAsync(cancellationToken)` returns a failed `ConnectResult` with `SocketError.OperationAborted` on cancellation without throwing `OperationCanceledException`.
 
 ### 5. Transport-Level Tuning
 For raw socket options (`HeaderWidth`, slab sizes, `TcpNoDelay`, `TimeoutReaper`, and Linux limits like `nf_conntrack_max` and `DOTNET_GCHeapHardLimit`), see the standalone [`DuneNetworking` Tuning Guide](../../DuneNetworking/docs/TUNING-GUIDE.md).

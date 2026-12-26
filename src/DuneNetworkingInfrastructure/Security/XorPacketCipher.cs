@@ -8,8 +8,9 @@ namespace DuneNetworkingInfrastructure.Security;
 /// </summary>
 public sealed class XorPacketCipher : IPacketCipher
 {
+    private readonly Lock _lock = new();
     private readonly byte[] _key;
-    private int _disposed;
+    private bool _disposed;
 
     /// <summary>Initializes a new <see cref="XorPacketCipher"/> with a non-empty repeating key.</summary>
     public XorPacketCipher(ReadOnlySpan<byte> key)
@@ -28,40 +29,50 @@ public sealed class XorPacketCipher : IPacketCipher
     /// <inheritdoc />
     public bool TryEncryptInPlace(Span<byte> buffer, int plaintextLength, out int ciphertextLength)
     {
-        if (Volatile.Read(ref _disposed) != 0 || plaintextLength < 0 || buffer.Length < plaintextLength)
+        using (_lock.EnterScope())
         {
-            ciphertextLength = 0;
-            return false;
-        }
+            if (_disposed || plaintextLength < 0 || buffer.Length < plaintextLength)
+            {
+                ciphertextLength = 0;
+                return false;
+            }
 
-        ApplyXor(buffer.Slice(0, plaintextLength));
-        ciphertextLength = plaintextLength;
-        return true;
+            ApplyXor(buffer.Slice(0, plaintextLength));
+            ciphertextLength = plaintextLength;
+            return true;
+        }
     }
 
     /// <inheritdoc />
     public bool TryDecryptInPlace(Span<byte> buffer, out int plaintextLength)
     {
-        if (Volatile.Read(ref _disposed) != 0)
+        using (_lock.EnterScope())
         {
-            plaintextLength = 0;
-            return false;
-        }
+            if (_disposed)
+            {
+                plaintextLength = 0;
+                return false;
+            }
 
-        ApplyXor(buffer);
-        plaintextLength = buffer.Length;
-        return true;
+            ApplyXor(buffer);
+            plaintextLength = buffer.Length;
+            return true;
+        }
     }
 
     /// <inheritdoc />
     public void Dispose()
     {
-        if (Interlocked.Exchange(ref _disposed, 1) != 0)
+        using (_lock.EnterScope())
         {
-            return;
-        }
+            if (_disposed)
+            {
+                return;
+            }
 
-        CryptographicOperations.ZeroMemory(_key);
+            _disposed = true;
+            CryptographicOperations.ZeroMemory(_key);
+        }
     }
 
     private void ApplyXor(Span<byte> data)
